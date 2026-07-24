@@ -566,7 +566,7 @@ public class SingleExtensionEvalFunction implements SkyFunction {
 
   private static final class SingleExtensionEvalFunctionException extends SkyFunctionException {
     SingleExtensionEvalFunctionException(ExternalDepsException cause) {
-      this(cause, Transience.PERSISTENT);
+      this(cause, cause.getTransience());
     }
 
     SingleExtensionEvalFunctionException(ExternalDepsException cause, Transience transience) {
