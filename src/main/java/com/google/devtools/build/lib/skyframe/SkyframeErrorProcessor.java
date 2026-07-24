@@ -66,6 +66,7 @@ import com.google.devtools.build.lib.skyframe.TargetCompletionValue.TargetComple
 import com.google.devtools.build.lib.skyframe.TestCompletionValue.TestCompletionKey;
 import com.google.devtools.build.lib.util.DetailedExitCode;
 import com.google.devtools.build.lib.util.DetailedExitCode.DetailedExitCodeComparator;
+import com.google.devtools.build.lib.util.ExitCode;
 import com.google.devtools.build.skyframe.CycleInfo;
 import com.google.devtools.build.skyframe.CyclesReporter;
 import com.google.devtools.build.skyframe.ErrorInfo;
@@ -222,6 +223,13 @@ public final class SkyframeErrorProcessor {
 
     static ClassifiedError analysis(
         SkyKey normalizedKey, @Nullable Exception cause, NestedSet<Cause> analysisRootCauses) {
+      DetailedExitCode analysisDetailedExitCode = DetailedException.getDetailedExitCode(cause);
+      for (Cause rootCause : analysisRootCauses.toList()) {
+        if (ExitCode.REMOTE_CACHE_EVICTED.equals(rootCause.getDetailedExitCode().getExitCode())) {
+          analysisDetailedExitCode = rootCause.getDetailedExitCode();
+          break;
+        }
+      }
       return new ClassifiedError(
           normalizedKey,
           cause,
@@ -229,7 +237,7 @@ public final class SkyframeErrorProcessor {
               ? ReportingPriority.ASPECT_ANALYSIS
               : ReportingPriority.TARGET_ANALYSIS,
           /* executionDetailedExitCode= */ null,
-          DetailedException.getDetailedExitCode(cause),
+          analysisDetailedExitCode,
           analysisRootCauses,
           analysisRootCauses.toList().stream().anyMatch(LoadingFailedCause.class::isInstance));
     }
