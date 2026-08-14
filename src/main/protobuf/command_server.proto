@@ -85,6 +85,9 @@ message RunRequest {
   // startup options, a version mismatch, batch mode, or a recreated workspace
   // directory).
   bool preserve_output_base = 11;
+
+  // Whether this command should interrupt any command that is already running.
+  bool force_preempt = 12;
 }
 
 // Contains the a startup option with its source file. Uses bytes to preserve
