@@ -97,7 +97,11 @@ public class SingleToolchainResolutionFunction implements SkyFunction {
           (RegisteredToolchainsValue)
               env.getValueOrThrow(
                   RegisteredToolchainsValue.key(
-                      key.configurationKey(), key.toolchainTypeInfo().typeLabel(), debug, typeOwner),
+                      key.configurationKey(),
+                      key.toolchainTypeInfo().typeLabel(),
+                      key.targetPlatformKey(),
+                      debug,
+                      typeOwner),
                   InvalidToolchainLabelException.class);
       if (toolchains == null) {
         return null;
