@@ -22,6 +22,7 @@ import com.google.common.collect.ImmutableTable;
 import com.google.devtools.build.lib.analysis.platform.DeclaredToolchainInfo;
 import com.google.devtools.build.lib.bazel.bzlmod.ModuleKey;
 import com.google.devtools.build.lib.cmdline.Label;
+import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.lib.skyframe.serialization.VisibleForSerialization;
@@ -61,9 +62,12 @@ public record RegisteredToolchainsValue(
    *     than this one, the root module and modules added with {@code --inject_module}
    */
   public static Key key(
-      BuildConfigurationKey configurationKey, Label toolchainType, boolean debug,
+      BuildConfigurationKey configurationKey,
+      Label toolchainType,
+      ConfiguredTargetKey targetPlatformKey,
+      boolean debug,
       @Nullable ModuleKey restrictToModule) {
-    return Key.of(configurationKey, toolchainType, debug, restrictToModule);
+    return Key.of(configurationKey, toolchainType, targetPlatformKey, debug, restrictToModule);
   }
 
   /** A {@link SkyKey} for {@code RegisteredToolchainsValue}. */
@@ -73,21 +77,30 @@ public record RegisteredToolchainsValue(
 
     private final BuildConfigurationKey configurationKey;
     private final Label toolchainType;
+    private final ConfiguredTargetKey targetPlatformKey;
     private final boolean debug;
     @Nullable private final ModuleKey restrictToModule;
 
-    private Key(BuildConfigurationKey configurationKey, Label toolchainType, boolean debug,
+    private Key(
+        BuildConfigurationKey configurationKey,
+        Label toolchainType,
+        ConfiguredTargetKey targetPlatformKey,
+        boolean debug,
       @Nullable ModuleKey restrictToModule) {
       this.configurationKey = configurationKey;
       this.toolchainType = requireNonNull(toolchainType);
+      this.targetPlatformKey = requireNonNull(targetPlatformKey);
       this.debug = debug;
       this.restrictToModule = restrictToModule;
     }
 
     private static Key of(
-        BuildConfigurationKey configurationKey, Label toolchainType, boolean debug,
+        BuildConfigurationKey configurationKey,
+        Label toolchainType,
+        ConfiguredTargetKey targetPlatformKey,
+        boolean debug,
       @Nullable ModuleKey restrictToModule) {
-      return interner.intern(new Key(configurationKey, toolchainType, debug, restrictToModule));
+      return interner.intern(new Key(configurationKey, toolchainType, targetPlatformKey, debug, restrictToModule));
     }
 
     @VisibleForSerialization
@@ -109,6 +122,10 @@ public record RegisteredToolchainsValue(
       return toolchainType;
     }
 
+    ConfiguredTargetKey targetPlatformKey() {
+      return targetPlatformKey;
+    }
+
     @Nullable
     ModuleKey restrictToModule() {
       return restrictToModule;
@@ -125,6 +142,8 @@ public record RegisteredToolchainsValue(
           + configurationKey
           + ", toolchainType: "
           + toolchainType
+          + ", targetPlatformKey: "
+          + targetPlatformKey
           + ", debug: "
           + debug
           + ", restrictToModule: "
@@ -139,13 +158,14 @@ public record RegisteredToolchainsValue(
       }
       return Objects.equals(this.configurationKey, that.configurationKey)
           && this.toolchainType.equals(that.toolchainType)
+          && this.targetPlatformKey.equals(that.targetPlatformKey)
           && this.debug == that.debug
           && Objects.equals(this.restrictToModule, that.restrictToModule);
     }
 
     @Override
     public int hashCode() {
-      return Objects.hash(configurationKey, toolchainType, debug, restrictToModule);
+      return Objects.hash(configurationKey, toolchainType, targetPlatformKey, debug, restrictToModule);
     }
 
     @Override

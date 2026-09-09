@@ -72,6 +72,7 @@ public final class ToolchainCycleReporterTest extends ToolchainTestCase {
         RegisteredToolchainsValue.key(
             targetConfigKey,
             testToolchainTypeLabel,
+            platformKey,
             /* debug= */ false,
             /* restrictToModule= */ null);
     ToolchainContextKey toolchainContextKey =
@@ -150,6 +151,7 @@ public final class ToolchainCycleReporterTest extends ToolchainTestCase {
         RegisteredToolchainsValue.key(
             targetConfigKey,
             testToolchainTypeLabel,
+            depKey,
             /* debug= */ false,
             /* restrictToModule= */ null);
     SkyKey registeredExecPlatformsKey =
@@ -213,6 +215,7 @@ public final class ToolchainCycleReporterTest extends ToolchainTestCase {
         RegisteredToolchainsValue.key(
             targetConfigKey,
             testToolchainTypeLabel,
+            targetKey,
             /* debug= */ false,
             /* restrictToModule= */ null);
 
