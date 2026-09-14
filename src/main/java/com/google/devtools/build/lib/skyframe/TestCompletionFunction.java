@@ -98,7 +98,8 @@ public final class TestCompletionFunction implements SkyFunction {
 
   @Override
   public String extractTag(SkyKey skyKey) {
-    return Label.print(((ConfiguredTargetKey) skyKey.argument()).getLabel());
+    return Label.print(
+        ((TestCompletionValue.TestCompletionKey) skyKey.argument()).configuredTargetKey().getLabel());
   }
 
   /**
