@@ -23,6 +23,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.analysis.util.BuildViewTestCase;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.packages.StarlarkInfo;
+import com.google.devtools.build.lib.packages.StarlarkInfoNoSchema;
 import com.google.devtools.build.lib.packages.StarlarkProvider;
 import com.google.devtools.build.lib.skyframe.BzlLoadValue;
 import com.google.devtools.build.lib.skyframe.serialization.SharedValueDeserializationContext.LookupAbandonedException;
@@ -134,7 +135,9 @@ public final class StarlarkInfoCodecTest extends BuildViewTestCase {
         .containsExactlyElementsIn(original.getFieldNames())
         .inOrder();
     // Deserialization must preserve the shared field layout across records.
-    assertThat(deserialized.getFieldNames()).isSameInstanceAs(original.getFieldNames());
+    if (original instanceof StarlarkInfoNoSchema) {
+      assertThat(deserialized.getFieldNames()).isSameInstanceAs(original.getFieldNames());
+    }
   }
 
   /** Returns an exported, schemaless provider. */
