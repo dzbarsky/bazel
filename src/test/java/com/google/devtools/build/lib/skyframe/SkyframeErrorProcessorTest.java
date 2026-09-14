@@ -3263,7 +3263,9 @@ public class SkyframeErrorProcessorTest {
     return new ArtifactNestedSetEvalException(
         message,
         NestedSetBuilder.<Pair<SkyKey, Exception>>emptySet(Order.STABLE_ORDER),
-        catastrophic);
+        catastrophic,
+        /* hasMissingInputs= */ false,
+        /* cacheProbeMiss= */ null);
   }
 
   private static ActionConflictException actionConflictException(String message) {

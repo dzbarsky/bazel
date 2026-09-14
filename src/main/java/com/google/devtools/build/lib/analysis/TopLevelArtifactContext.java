@@ -25,6 +25,7 @@ import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
  * @param failOnUnknownOutputGroups value of --incompatible_fail_on_unknown_output_groups
  * @param forRunCommand whether this build is for a `run` command
  * @param forcedActionMnemonics action mnemonics whose outputs should be built on top-level targets
+ * @param cacheProbe whether completion nodes report provisional cache misses as outputs settle
  */
 @AutoCodec
 public record TopLevelArtifactContext(
@@ -32,7 +33,8 @@ public record TopLevelArtifactContext(
     ImmutableSortedSet<String> outputGroups,
     boolean failOnUnknownOutputGroups,
     boolean forRunCommand,
-    ImmutableSortedSet<String> forcedActionMnemonics) {
+    ImmutableSortedSet<String> forcedActionMnemonics,
+    boolean cacheProbe) {
 
   public TopLevelArtifactContext(
       boolean runTestsExclusively,
@@ -44,7 +46,8 @@ public record TopLevelArtifactContext(
         outputGroups,
         failOnUnknownOutputGroups,
         forRunCommand,
-        ImmutableSortedSet.of());
+        ImmutableSortedSet.of(),
+        /* cacheProbe= */ false);
   }
 
   @AutoCodec.Instantiator
@@ -53,12 +56,14 @@ public record TopLevelArtifactContext(
       ImmutableSortedSet<String> outputGroups,
       boolean failOnUnknownOutputGroups,
       boolean forRunCommand,
-      ImmutableSortedSet<String> forcedActionMnemonics) {
+      ImmutableSortedSet<String> forcedActionMnemonics,
+      boolean cacheProbe) {
     return new TopLevelArtifactContext(
         runTestsExclusively,
         outputGroups,
         failOnUnknownOutputGroups,
         forRunCommand,
-        forcedActionMnemonics);
+        forcedActionMnemonics,
+        cacheProbe);
   }
 }

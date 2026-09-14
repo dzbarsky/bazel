@@ -415,7 +415,8 @@ public class BuildRequest implements OptionsProvider {
             /* shouldRunTests= */ shouldRunTests()),
         buildOptions.getIncompatibleFailOnUnknownOutputGroups(),
         /* forRunCommand= */ commandName.equals("run"),
-        ImmutableSortedSet.copyOf(buildOptions.getBuildActionsWithMnemonic()));
+        ImmutableSortedSet.copyOf(buildOptions.getBuildActionsWithMnemonic()),
+        /* cacheProbe= */ getOptions(ExecutionOptions.class).getCacheProbeOutput() != null);
   }
 
   public ImmutableList<String> getAspects() {
