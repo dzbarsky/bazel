@@ -444,6 +444,16 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
     }
 
     runtime.setMostRecentInvocationId(env.getCommandId());
+    ExecutionOptions probeExecutionOptions = options.getOptions(ExecutionOptions.class);
+    if (probeExecutionOptions != null && probeExecutionOptions.getCacheProbeOutput() != null) {
+      try {
+        CacheProbe.deleteOutput(env, probeExecutionOptions);
+      } catch (IOException e) {
+        storedEventHandler.handle(Event.error(e.getMessage()));
+        earlyExitCode =
+            chooseMoreImportantWithFirstIfTie(earlyExitCode, CacheProbe.error(e.getMessage()));
+      }
+    }
 
     if (attemptNumber > 1) {
       outErr.printErrLn("Found transient remote cache error, retrying the build...");
@@ -850,6 +860,7 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
 
       needToCallAfterCommand = false;
       var newResult = runtime.afterCommand(/* forceKeepStateForTesting= */ false, env, result);
+      result = newResult;
       if (newResult.getExitCode().equals(ExitCode.REMOTE_CACHE_EVICTED)) {
         var executionOptions =
             Preconditions.checkNotNull(options.getOptions(ExecutionOptions.class));
@@ -895,6 +906,17 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
         BlazeCommandResult newResult = runtime.afterCommand(false, env, result);
         if (!newResult.equals(result)) {
           logger.atWarning().log("afterCommand yielded different result: %s %s", result, newResult);
+        }
+      }
+
+      if (!result.getDetailedExitCode().isSuccess()
+          && probeExecutionOptions != null
+          && probeExecutionOptions.getCacheProbeOutput() != null) {
+        try {
+          CacheProbe.deleteOutput(env, probeExecutionOptions);
+        } catch (IOException e) {
+          reporter.handle(
+              Event.error("Cannot remove incomplete cache probe manifest: " + e.getMessage()));
         }
       }
 
