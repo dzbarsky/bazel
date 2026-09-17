@@ -196,6 +196,7 @@ final class AspectFunction implements SkyFunction {
     @Nullable InitialValues initialValues;
 
     final DependencyResolver.State computeDependenciesState;
+    final AspectQueryDependencyRecorder queryDependencies;
 
     /**
      * Computes the {@link UnloadedToolchainContext} collection for the underlying target of the
@@ -216,9 +217,14 @@ final class AspectFunction implements SkyFunction {
     boolean baseTargetHasNoToolchains;
 
     private State(
-        boolean storeTransitivePackages, PrerequisitePackageFunction prerequisitePackages) {
+        boolean storeTransitivePackages,
+        PrerequisitePackageFunction prerequisitePackages,
+        BaseTargetPrerequisitesSupplier baseTargetPrerequisitesSupplier) {
+      this.queryDependencies = new AspectQueryDependencyRecorder(baseTargetPrerequisitesSupplier);
       this.computeDependenciesState =
           new DependencyResolver.State(storeTransitivePackages, prerequisitePackages);
+      this.computeDependenciesState.transitiveState.setQueryDependencyRecorder(
+          queryDependencies::recordOwned);
     }
 
     @Override
@@ -271,7 +277,11 @@ final class AspectFunction implements SkyFunction {
       }
     }
 
-    State state = env.getState(() -> new State(storeTransitivePackages, prerequisitePackages));
+    State state =
+        env.getState(
+            () ->
+                new State(
+                    storeTransitivePackages, prerequisitePackages, baseTargetPrerequisitesSupplier));
     DependencyResolver.State computeDependenciesState = state.computeDependenciesState;
     if (state.initialValues == null) {
       InitialValues initialValues = getInitialValues(computeDependenciesState, key, env);
@@ -407,7 +417,7 @@ final class AspectFunction implements SkyFunction {
           Objects.equals(
                   key.getConfigurationKey(),
                   state.initialValues.baseConfiguredTarget.getConfigurationKey())
-              ? baseTargetPrerequisitesSupplier
+              ? state.queryDependencies
               : null;
       ToolchainCollection<UnloadedToolchainContext> baseTargetUnloadedToolchainContexts = null;
       if (target.isRule()) {
@@ -567,6 +577,13 @@ final class AspectFunction implements SkyFunction {
               starlarkExecTransition.orElse(null),
               requiredConfigFragments);
       if (result != null) {
+        state.queryDependencies.recordOwned(key.getBaseConfiguredTargetKey());
+        if (unloadedToolchainContexts != null) {
+          for (var context : unloadedToolchainContexts.contextMap().values()) {
+            state.queryDependencies.recordOwned(context.key());
+          }
+        }
+        result.initializeQueryDependencyExclusions(key, state.queryDependencies.excludedEdges(env));
         SkyValueRetrieverUtils.tryUploadAsync(remoteCachingDependencies, key, result, env);
       }
       return result;
