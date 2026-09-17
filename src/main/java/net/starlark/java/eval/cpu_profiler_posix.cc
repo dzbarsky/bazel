@@ -96,7 +96,9 @@ void onsigprof(int sig) {
 // static native jint getThreadId();
 extern "C" JNIEXPORT jint JNICALL
 Java_net_starlark_java_eval_CpuProfiler_getThreadId(JNIEnv* env, jclass clazz) {
-  return gettid();
+  // Keep TLS initialization out of gettid(), which the signal handler also uses.
+  static thread_local const pid_t tid = gettid();
+  return tid;
 }
 
 // makeFD: return new FileDescriptor(fd)
