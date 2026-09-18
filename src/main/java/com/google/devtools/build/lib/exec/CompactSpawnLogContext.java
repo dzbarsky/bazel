@@ -227,6 +227,35 @@ public class CompactSpawnLogContext extends SpawnLogContext {
       Predicate<Spawn> logSpawnPredicate,
       boolean expandParamFiles)
       throws IOException, InterruptedException {
+    this(
+        out,
+        displayName,
+        execRoot,
+        workspaceName,
+        remoteOptions,
+        digestHashFunction,
+        xattrProvider,
+        invocationId,
+        reporter,
+        logSpawnPredicate,
+        expandParamFiles,
+        /* flushAfterWrite= */ false);
+  }
+
+  public CompactSpawnLogContext(
+      BufferedOutputStream out,
+      String displayName,
+      PathFragment execRoot,
+      String workspaceName,
+      @Nullable RemoteOptions remoteOptions,
+      DigestHashFunction digestHashFunction,
+      XattrProvider xattrProvider,
+      UUID invocationId,
+      ExtendedEventHandler reporter,
+      Predicate<Spawn> logSpawnPredicate,
+      boolean expandParamFiles,
+      boolean flushAfterWrite)
+      throws IOException, InterruptedException {
     super(logSpawnPredicate, expandParamFiles);
     this.execRoot = execRoot;
     this.remoteOptions = remoteOptions;
@@ -234,17 +263,18 @@ public class CompactSpawnLogContext extends SpawnLogContext {
     this.xattrProvider = xattrProvider;
     this.invocationId = invocationId;
     this.reporter = reporter;
-    this.outputStream = getOutputStream(out, displayName);
+    this.outputStream = getOutputStream(out, displayName, flushAfterWrite);
 
     logInvocation();
   }
 
-  private static MessageOutputStream<ExecLogEntry> getOutputStream(OutputStream out, String name)
+  private static MessageOutputStream<ExecLogEntry> getOutputStream(
+      OutputStream out, String name, boolean flushAfterWrite)
       throws IOException {
     // Use an AsynchronousMessageOutputStream so that compression and I/O occur in a separate
     // thread. This ensures concurrent writes don't tear and avoids blocking execution.
     return new AsynchronousMessageOutputStream<>(
-        name, new ZstdOutputStreamNoFinalizer(out, RecyclingBufferPool.INSTANCE));
+        name, new ZstdOutputStreamNoFinalizer(out, RecyclingBufferPool.INSTANCE), flushAfterWrite);
   }
 
   private void logInvocation() throws IOException, InterruptedException {
