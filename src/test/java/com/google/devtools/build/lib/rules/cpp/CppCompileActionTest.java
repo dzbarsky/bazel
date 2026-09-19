@@ -3139,10 +3139,23 @@ public final class CppCompileActionTest extends BuildViewTestCase {
         .isEmpty();
 
     // Also prune modules when building modules.
-    assertThat(getCompileAction("//test:a", "_objs/a/a.pic.pcm").getMandatoryInputs().toList())
+    CppCompileAction moduleCompile = getCompileAction("//test:a", "_objs/a/a.pic.pcm");
+    Artifact bModule = getBinArtifact("_objs/b/b.pic.pcm", getConfiguredTarget("//test:b"));
+    assertThat(moduleCompile.getMandatoryInputs().toList())
         .containsNoneOf(
-            getBinArtifact("_objs/b/b.pic.pcm", getConfiguredTarget("//test:b")),
-            getBinArtifact("_objs/c/c.pic.pcm", getConfiguredTarget("//test:c")));
+            bModule, getBinArtifact("_objs/c/c.pic.pcm", getConfiguredTarget("//test:c")));
+
+    // Restoring a discovered module from the action cache must not change the analysis report.
+    List<String> analysisArguments = moduleCompile.getArgumentsForAnalysis();
+    assertThat(analysisArguments).containsExactlyElementsIn(moduleCompile.getArguments()).inOrder();
+    String moduleFlag = "module_file:" + bModule.getExecPathString();
+    assertThat(analysisArguments).doesNotContain(moduleFlag);
+    moduleCompile.updateInputs(
+        NestedSetBuilder.fromNestedSet(moduleCompile.getOriginalInputs()).add(bModule).build());
+    assertThat(moduleCompile.getArguments()).contains(moduleFlag);
+    assertThat(moduleCompile.getArgumentsForAnalysis())
+        .containsExactlyElementsIn(analysisArguments)
+        .inOrder();
   }
 
   @Test

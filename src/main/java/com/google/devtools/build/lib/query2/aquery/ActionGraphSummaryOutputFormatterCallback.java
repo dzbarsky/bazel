@@ -39,6 +39,7 @@ import javax.annotation.Nullable;
 class ActionGraphSummaryOutputFormatterCallback extends AqueryThreadsafeCallback {
 
   private final AqueryActionFilter actionFilters;
+  boolean deterministic;
   private final Map<String, Integer> mnemonicToCount = new HashMap<>();
   private final Map<String, Integer> configurationToCount = new HashMap<>();
   private final Map<String, Integer> execPlatformToCount = new HashMap<>();
@@ -90,7 +91,7 @@ class ActionGraphSummaryOutputFormatterCallback extends AqueryThreadsafeCallback
     }
   }
 
-  private void processAction(
+  void processAction(
       ActionAnalysisMetadata action, @Nullable Set<ActionAnalysisMetadata> reachableActions)
       throws InterruptedException {
     if (!AqueryUtils.matchesAqueryFilters(
@@ -152,12 +153,16 @@ class ActionGraphSummaryOutputFormatterCallback extends AqueryThreadsafeCallback
     writer.flush();
   }
 
-  private static void appendSummary(
+  private void appendSummary(
       StringBuilder out, Map<String, Integer> actionsCount, String heading, String lineSep) {
     if (!actionsCount.isEmpty()) {
       out.append(lineSep).append(heading).append(lineSep);
+      Comparator<Entry<String, Integer>> order = Comparator.comparingInt(Entry::getValue);
+      if (deterministic) {
+        order = order.thenComparing(Entry::getKey);
+      }
       actionsCount.entrySet().stream()
-          .sorted(Comparator.comparingInt(Entry::getValue))
+          .sorted(order)
           .forEach(entry ->
               out.append("  ")
                   .append(entry.getKey())
