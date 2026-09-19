@@ -539,6 +539,12 @@ final class AspectFunction implements SkyFunction {
                   toolchainContexts,
                   starlarkExecTransition.orElse(null))
               : null;
+      state.queryDependencies.recordOwned(key.getBaseConfiguredTargetKey());
+      if (unloadedToolchainContexts != null) {
+        for (var context : unloadedToolchainContexts.contextMap().values()) {
+          state.queryDependencies.recordOwned(context.key());
+        }
+      }
       if (enableTrimming && requiredConfigFragments != null) {
         ConfiguredTargetKey trimmedBaseKey =
             AspectBaseKeys.forAspect(
@@ -561,8 +567,13 @@ final class AspectFunction implements SkyFunction {
           view.recordTrimmedDelegation(key);
           // Match ConfiguredTargetFunction by skipping tryUploadAsync for nondeterministic
           // trimmed delegations.
-          return createAliasAspect(
-              env, target, key, aspect, ownerKey, computeDependenciesState.transitiveState);
+          AspectValue alias =
+              createAliasAspect(
+                  env, target, key, aspect, ownerKey, computeDependenciesState.transitiveState);
+          if (alias != null) {
+            alias.initializeQueryDependencyExclusions(key, state.queryDependencies.excludedEdges(env));
+          }
+          return alias;
         }
       }
       AspectValue result =
@@ -584,12 +595,6 @@ final class AspectFunction implements SkyFunction {
               starlarkExecTransition.orElse(null),
               requiredConfigFragments);
       if (result != null) {
-        state.queryDependencies.recordOwned(key.getBaseConfiguredTargetKey());
-        if (unloadedToolchainContexts != null) {
-          for (var context : unloadedToolchainContexts.contextMap().values()) {
-            state.queryDependencies.recordOwned(context.key());
-          }
-        }
         result.initializeQueryDependencyExclusions(key, state.queryDependencies.excludedEdges(env));
         SkyValueRetrieverUtils.tryUploadAsync(remoteCachingDependencies, key, result, env);
       }
