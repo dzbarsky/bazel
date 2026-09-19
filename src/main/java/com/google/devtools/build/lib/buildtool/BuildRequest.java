@@ -406,13 +406,22 @@ public class BuildRequest implements OptionsProvider {
   /** Creates a new TopLevelArtifactContext from this build request. */
   public TopLevelArtifactContext getTopLevelArtifactContext() {
     BuildRequestOptions buildOptions = getBuildOptions();
-    return new TopLevelArtifactContext(
-        getOptions(ExecutionOptions.class).getTestStrategy().equals("exclusive"),
+    var outputGroups =
         OutputGroupInfo.determineOutputGroups(
             buildOptions.getOutputGroups(),
             buildOptions.getExtraDefaultOutputGroups(),
             validationMode(),
-            /* shouldRunTests= */ shouldRunTests()),
+            /* shouldRunTests= */ shouldRunTests());
+    if (commandName.equals("run")) {
+      outputGroups =
+          ImmutableSortedSet.<String>naturalOrder()
+              .addAll(outputGroups)
+              .add(OutputGroupInfo.RUNFILES_FOR_RUN)
+              .build();
+    }
+    return new TopLevelArtifactContext(
+        getOptions(ExecutionOptions.class).getTestStrategy().equals("exclusive"),
+        outputGroups,
         buildOptions.getIncompatibleFailOnUnknownOutputGroups(),
         /* forRunCommand= */ commandName.equals("run"),
         ImmutableSortedSet.copyOf(buildOptions.getBuildActionsWithMnemonic()));
