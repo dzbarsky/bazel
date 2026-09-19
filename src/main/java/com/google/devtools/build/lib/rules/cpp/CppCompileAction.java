@@ -412,9 +412,7 @@ public class CppCompileAction extends AbstractAction
     if (shouldScanIncludes || !useHeaderModules) {
       return;
     }
-    boolean separate =
-        getPrimaryOutput().equals(ccCompilationContext.getSeparateHeaderModule(usePic));
-    NestedSet<Artifact> topLevelModules = ccCompilationContext.getDirectModules(usePic, separate);
+    NestedSet<Artifact> topLevelModules = getDirectHeaderModules();
     this.topLevelModules = topLevelModules;
     if (getPrimaryOutput().isFileType(CppFileTypes.CPP_MODULE)
         && !isCpp20ModuleCompilationAction(actionName)) {
@@ -423,6 +421,12 @@ public class CppCompileAction extends AbstractAction
               .addTransitive(topLevelModules)
               .build();
     }
+  }
+
+  private NestedSet<Artifact> getDirectHeaderModules() {
+    boolean separate =
+        getPrimaryOutput().equals(ccCompilationContext.getSeparateHeaderModule(usePic));
+    return ccCompilationContext.getDirectModules(usePic, separate);
   }
 
   private static ImmutableSet<Artifact> collectOutputs(
@@ -1090,6 +1094,16 @@ public class CppCompileAction extends AbstractAction
   @Override
   public List<String> getArguments() throws CommandLineExpansionException {
     return compileCommandLine.getArguments(getOverwrittenVariables(), PathMapper.NOOP);
+  }
+
+  @Override
+  public List<String> getArgumentsForAnalysis() throws CommandLineExpansionException {
+    return compileCommandLine.getArguments(
+        useHeaderModules
+            ? calculateModuleVariable(
+                shouldScanIncludes ? getOriginalInputs() : getDirectHeaderModules())
+            : CcToolchainVariables.builder().build(),
+        PathMapper.NOOP);
   }
 
   @Override
