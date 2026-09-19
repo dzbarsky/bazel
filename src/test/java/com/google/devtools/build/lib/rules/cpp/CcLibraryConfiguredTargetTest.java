@@ -981,7 +981,10 @@ public class CcLibraryConfiguredTargetTest extends BuildViewTestCase {
         .setupCcToolchainConfig(
             mockToolsConfig,
             CcToolchainConfig.builder()
-                .withFeatures(MockCcSupport.HEADER_MODULES_FEATURES, CppRuleClasses.SUPPORTS_PIC));
+                .withFeatures(
+                    MockCcSupport.HEADER_MODULES_FEATURES,
+                    CppRuleClasses.SUPPORTS_PIC,
+                    "parse_showincludes"));
     useConfiguration("--platforms=" + TestConstants.PLATFORM_LABEL);
     setupPackagesForModuleTests(/* useHeaderModules= */ true);
     invalidatePackages();
@@ -1017,6 +1020,13 @@ public class CcLibraryConfiguredTargetTest extends BuildViewTestCase {
             getGenfilesArtifact("d.cppmap", "//nomodule:d"));
     assertThat(getHeaderModules(dObjectAction.getCcCompilationContext().getTransitiveModules(true)))
         .containsExactly(getBinArtifact("_objs/b/b.pic.pcm", getConfiguredTarget("//module:b")));
+    // Only c directly uses b's module. Both analysis command lines must match the compiler.
+    assertThat(getHeaderModuleFlags(cObjectAction.getArgumentsForAnalysis()))
+        .containsExactly("b.pic.pcm");
+    assertThat(getHeaderModuleFlags(dObjectAction.getArgumentsForAnalysis())).isEmpty();
+    assertThat(dObjectAction.getArgumentsForAnalysis())
+        .containsExactlyElementsIn(dObjectAction.getArguments())
+        .inOrder();
   }
 
   private void writeSimpleCcLibrary() throws Exception {
@@ -2158,9 +2168,7 @@ public class CcLibraryConfiguredTargetTest extends BuildViewTestCase {
 
   @Test
   public void testImplementationDepsDebugContextIsPropagated() throws Exception {
-    useConfiguration(
-        "--fission=yes",
-        "--features=per_object_debug_info");
+    useConfiguration("--fission=yes", "--features=per_object_debug_info");
     scratch.file(
         "foo/BUILD",
         """
