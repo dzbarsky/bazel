@@ -134,6 +134,8 @@ public final class SkyFunctions {
       SkyFunctionName.createHermetic("REGISTERED_EXECUTION_PLATFORMS");
   public static final SkyFunctionName REGISTERED_TOOLCHAINS =
       SkyFunctionName.createHermetic("REGISTERED_TOOLCHAINS");
+  public static final SkyFunctionName TOOLCHAIN_DECLARATION_ANALYSIS =
+      SkyFunctionName.createHermetic("TOOLCHAIN_DECLARATION_ANALYSIS");
   public static final SkyFunctionName TOOLCHAIN_DECLARATIONS =
       SkyFunctionName.createHermetic("TOOLCHAIN_DECLARATIONS");
   public static final SkyFunctionName SINGLE_TOOLCHAIN_RESOLUTION =
