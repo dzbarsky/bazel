@@ -240,6 +240,7 @@ import com.google.devtools.build.lib.skyframe.toolchains.RegisteredToolchainsCyc
 import com.google.devtools.build.lib.skyframe.toolchains.RegisteredToolchainsFunction;
 import com.google.devtools.build.lib.skyframe.toolchains.SingleToolchainResolutionFunction;
 import com.google.devtools.build.lib.skyframe.toolchains.ToolchainContextKey;
+import com.google.devtools.build.lib.skyframe.toolchains.ToolchainDeclarationAnalysisFunction;
 import com.google.devtools.build.lib.skyframe.toolchains.ToolchainDeclarationsFunction;
 import com.google.devtools.build.lib.skyframe.toolchains.ToolchainResolutionFunction;
 import com.google.devtools.build.lib.skyframe.toolchains.UnloadedToolchainContext;
@@ -1020,7 +1021,11 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
         new ActionTemplateExpansionFunction(actionKeyContext));
     map.put(
         SkyFunctions.REGISTERED_EXECUTION_PLATFORMS, new RegisteredExecutionPlatformsFunction());
-    map.put(SkyFunctions.REGISTERED_TOOLCHAINS, new RegisteredToolchainsFunction());
+    map.put(
+        SkyFunctions.REGISTERED_TOOLCHAINS,
+        new RegisteredToolchainsFunction(ruleClassProvider.getPrerequisiteValidator()));
+    map.put(
+        SkyFunctions.TOOLCHAIN_DECLARATION_ANALYSIS, new ToolchainDeclarationAnalysisFunction());
     map.put(SkyFunctions.TOOLCHAIN_DECLARATIONS, new ToolchainDeclarationsFunction());
     map.put(SkyFunctions.SINGLE_TOOLCHAIN_RESOLUTION, new SingleToolchainResolutionFunction());
     map.put(SkyFunctions.TOOLCHAIN_RESOLUTION, new ToolchainResolutionFunction());
