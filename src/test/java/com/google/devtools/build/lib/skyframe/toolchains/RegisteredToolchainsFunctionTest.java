@@ -55,9 +55,11 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
 
   private ConfiguredTargetKey targetPlatformKey() {
     return ConfiguredTargetKey.builder()
-            .setLabel(targetConfig.getFragment(PlatformConfiguration.class).getTargetPlatform())
-            .setConfigurationKey(BuildConfigurationKey.create(CommonOptions.EMPTY_OPTIONS))
-            .build();
+        .setLabel(targetConfig.getFragment(PlatformConfiguration.class).getTargetPlatform())
+        .setConfigurationKey(
+            BuildConfigurationKey.create(
+                CommonOptions.noConfigOptions(targetConfig.getOptions())))
+        .build();
   }
 
   @Test
