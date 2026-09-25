@@ -152,6 +152,12 @@ public class DigestUtils {
     return cache.cache().stats();
   }
 
+  /** Gets the digest when no file status is available. */
+  public static byte[] getDigestWithManualFallback(Path path, XattrProvider xattrProvider)
+      throws IOException {
+    return getDigestWithManualFallback(path, xattrProvider, /* status= */ null);
+  }
+
   /**
    * Gets the digest of {@code path}, using a constant-time xattr call if the filesystem supports
    * it, and calculating the digest manually otherwise.
