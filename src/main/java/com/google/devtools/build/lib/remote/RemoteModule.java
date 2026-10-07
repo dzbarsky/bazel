@@ -1147,6 +1147,7 @@ public final class RemoteModule extends BlazeModule {
                   rpcLogFileRef));
     }
 
+    Preconditions.checkNotNull(env);
     if (remoteOutputChecker != null) {
       remoteOutputChecker.clearPreviousCommand();
     }
@@ -1464,6 +1465,12 @@ public final class RemoteModule extends BlazeModule {
   }
 
   @VisibleForTesting
+  @Nullable
+  RemoteOutputChecker getRemoteOutputChecker() {
+    return remoteOutputChecker;
+  }
+
+  @VisibleForTesting
   void setChannelFactory(ChannelFactory channelFactory) {
     this.channelFactory = channelFactory;
   }
@@ -1476,11 +1483,6 @@ public final class RemoteModule extends BlazeModule {
   @VisibleForTesting
   Set<Digest> getKnownMissingCasDigests() {
     return knownMissingCasDigests;
-  }
-
-  @VisibleForTesting
-  RemoteOutputChecker getRemoteOutputChecker() {
-    return remoteOutputChecker;
   }
 
   @VisibleForTesting
