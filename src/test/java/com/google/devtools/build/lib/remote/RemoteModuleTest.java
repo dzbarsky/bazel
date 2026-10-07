@@ -190,11 +190,6 @@ public final class RemoteModuleTest {
   }
 
   private static CommandEnvironment initCommand(
-      BlazeWorkspace workspace, RemoteOptions remoteOptions) throws AbruptExitException {
-    return initCommand(workspace, remoteOptions, BuildCommand.class);
-  }
-
-  private static CommandEnvironment initCommand(
       BlazeWorkspace workspace,
       RemoteOptions remoteOptions,
       Class<? extends BlazeCommand> commandClass)
@@ -218,9 +213,8 @@ public final class RemoteModuleTest {
     when(options.getOptions(ExecutionOptions.class)).thenReturn(executionOptions);
     when(options.getOptions(TestOptions.class)).thenReturn(testOptions);
 
-    Command command = commandClass.getAnnotation(Command.class);
     return workspace.initCommand(
-        command,
+        commandClass.getAnnotation(Command.class),
         options,
         InvocationPolicy.getDefaultInstance(),
         /* warnings= */ new ArrayList<>(),
