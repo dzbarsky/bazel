@@ -18,6 +18,7 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Multimaps.toMultimap;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.skyframe.BzlLoadValue.keyForBuild;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
@@ -56,8 +57,10 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import net.starlark.java.eval.Dict;
+import net.starlark.java.eval.EvalException;
 import net.starlark.java.eval.Starlark;
 import net.starlark.java.eval.StarlarkInt;
+import net.starlark.java.eval.StarlarkList;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -88,6 +91,34 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
         new StarlarkProvider.Key(
             keyForBuild(Label.parseCanonical("//myinfo:myinfo.bzl")), "MyInfo");
     return (StructImpl) configuredTarget.get(key);
+  }
+
+  @Test
+  public void cachedStarlarkAttributeValuesRemainFrozen() throws Exception {
+    scratch.file(
+        "frozen/defs.bzl",
+        """
+        owner = rule(
+            implementation = lambda ctx: [],
+            attrs = {"items": attr.string_list(), "mapping": attr.string_dict()},
+        )
+        """);
+    scratch.file(
+        "frozen/BUILD",
+        """
+        load(":defs.bzl", "owner")
+        owner(name = "test", items = ["one"], mapping = {"key": "value"})
+        """);
+
+    ConfiguredAttributeMapper mapper =
+        getConfiguredTargetAndData("//frozen:test").getAttributeMapperForTesting();
+    ImmutableMap<String, Object> attributes = mapper.getStarlarkAttributeValues();
+    StarlarkList<?> items = (StarlarkList<?>) attributes.get("items");
+    Dict<?, ?> mapping = (Dict<?, ?>) attributes.get("mapping");
+
+    assertThrows(EvalException.class, items::clearElements);
+    assertThrows(EvalException.class, mapping::clearEntries);
+    assertThat(mapper.getStarlarkAttributeValues()).isSameInstanceAs(attributes);
   }
 
   private void writeBasicTestFiles() throws Exception {
