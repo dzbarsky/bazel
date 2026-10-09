@@ -18,6 +18,7 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Multimaps.toMultimap;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.skyframe.BzlLoadValue.keyForBuild;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
@@ -67,8 +68,10 @@ import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
 import net.starlark.java.eval.Dict;
+import net.starlark.java.eval.EvalException;
 import net.starlark.java.eval.Starlark;
 import net.starlark.java.eval.StarlarkInt;
+import net.starlark.java.eval.StarlarkList;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -289,6 +292,24 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
     assertThat(first.isExecTransition()).isFalse();
     assertThat(second.isExecTransition()).isTrue();
     assertThat(createTransition(exec, mapper)).isSameInstanceAs(second);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void transitionInstances_attributesRemainFrozen() throws Exception {
+    writeTransitionCacheFixture();
+    ConfiguredTargetAndData target = getConfiguredTargetAndData("//transition_cache:test");
+    ConfiguredAttributeMapper mapper = target.getAttributeMapperForTesting();
+    ConfigurationTransition transition =
+        createTransition(transitionProvider(mapper, "dep"), mapper);
+    ImmutableMap<String, Object> attributes = mapper.getStarlarkAttributeValues();
+    StarlarkList<String> values = (StarlarkList<String>) attributes.get("many");
+    Dict<String, String> mapping =
+        Dict.cast(attributes.get("mapping"), String.class, String.class, "mapping");
+    assertThrows(EvalException.class, () -> values.addElement("changed"));
+    assertThrows(EvalException.class, () -> mapping.putEntry("key", "changed"));
+    assertThat(createTransition(transitionProvider(mapper, "dep"), mapper))
+        .isSameInstanceAs(transition);
   }
 
   @Test
