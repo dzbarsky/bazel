@@ -267,7 +267,7 @@ public abstract class StarlarkBaseExternalContext implements AutoCloseable, Star
   @Nullable
   protected String getValueAndRecordInput(RepoRecordedInput input)
       throws InterruptedException, NeedsSkyframeRestartException, IOException {
-    return recordInput(input, input.getValue(env, directories));
+    return recordInput(input, input.getValueForRecording(env, directories));
   }
 
   @CanIgnoreReturnValue
