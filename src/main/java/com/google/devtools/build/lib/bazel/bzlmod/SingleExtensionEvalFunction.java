@@ -180,7 +180,7 @@ public class SingleExtensionEvalFunction implements SkyFunction {
     Facts lockfileFacts = Facts.EMPTY;
     // Store workspace lockfile facts separately for validation in ERROR mode
     Facts workspaceLockfileFacts = Facts.EMPTY;
-    if (!lockfileMode.equals(LockfileMode.OFF)) {
+    if (!lockfileMode.equals(LockfileMode.OFF) && !extensionId.isInnate()) {
       BazelLockFileValue workspaceLockfile =
           (BazelLockFileValue) env.getValue(BazelLockFileValue.KEY);
       if (workspaceLockfile == null) {
