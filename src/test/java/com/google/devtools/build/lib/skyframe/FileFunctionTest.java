@@ -607,6 +607,20 @@ public class FileFunctionTest {
   }
 
   @Test
+  public void buildFileWithManuallyComputedDigestTracksExecutableBit() throws Exception {
+    fastDigest = false;
+    Path p = file("pkg/BUILD", "some contents");
+    p.setExecutable(false);
+    FileValue before = valueForPath(p);
+    assertThat(before.getDigest()).isNotNull();
+
+    p.setExecutable(true);
+    FileValue after = valueForPath(p);
+    assertThat(after.getDigest()).isEqualTo(before.getDigest());
+    assertThat(after).isNotEqualTo(before);
+  }
+
+  @Test
   public void testLoadingPhaseFilesWithNoFastDigestHaveDigest() throws Exception {
     fastDigest = false;
     for (String name : ImmutableList.of("BUILD", "BUILD.bazel", "defs.bzl", "defs.scl")) {
