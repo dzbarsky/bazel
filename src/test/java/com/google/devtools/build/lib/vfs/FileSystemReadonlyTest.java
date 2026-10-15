@@ -51,6 +51,7 @@ public final class FileSystemReadonlyTest {
             () -> fs.deleteTree(PATH),
             () -> fs.deleteTreesBelow(PATH),
             () -> fs.setLastModifiedTimeNanos(PATH, 0L),
+            () -> fs.setLastModifiedTimeNanosIfExists(PATH, 0L),
             () -> fs.createSymbolicLink(PATH, PATH, SymlinkTargetType.UNSPECIFIED),
             () -> fs.setReadable(PATH, true),
             () -> fs.setWritable(PATH, true),
