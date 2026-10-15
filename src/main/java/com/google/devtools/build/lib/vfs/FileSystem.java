@@ -376,11 +376,22 @@ public abstract class FileSystem {
   /**
    * Sets the last modification time of the file, in nanoseconds since the UNIX epoch, of the file
    * denoted by {@code path}. See {@link Path#setLastModifiedTimeNanos} for specification.
+   */
+  @SuppressWarnings("GoodTime") // performance-sensitive
+  public final void setLastModifiedTimeNanos(PathFragment path, long newTime) throws IOException {
+    if (!setLastModifiedTimeNanosIfExists(path, newTime)) {
+      throw new FileNotFoundException(path + ERR_NO_SUCH_FILE_OR_DIR);
+    }
+  }
+
+  /**
+   * Like {@link #setLastModifiedTimeNanos}, but returns false if the file does not exist.
    *
    * <p>The default implementation throws an {@link IOException}.
    */
   @SuppressWarnings("GoodTime") // performance-sensitive
-  public void setLastModifiedTimeNanos(PathFragment path, long newTime) throws IOException {
+  public boolean setLastModifiedTimeNanosIfExists(PathFragment path, long newTime)
+      throws IOException {
     throw modificationException();
   }
 
