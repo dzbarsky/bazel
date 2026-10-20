@@ -379,14 +379,14 @@ public class ActionExecutionFunction implements SkyFunction {
               previousExecution,
               actionStartTime);
     } catch (LostInputsActionExecutionException e) {
-      ImmutableSet<SkyKey> inputDepKeys =
-          getInputDepKeys(
-              /* consumedArtifactsTracker= */ null,
-              allInputs,
-              action.getSchedulingDependencies(),
-              /* state= */ null);
       ActionInputMap inputArtifactData = state.inputArtifactData;
       if (inputArtifactData == null) {
+        ImmutableSet<SkyKey> inputDepKeys =
+            getInputDepKeys(
+                /* consumedArtifactsTracker= */ null,
+                allInputs,
+                action.getSchedulingDependencies(),
+                /* state= */ null);
         // Reconstitute inputArtifactData if it was not present in `state`.
         //
         // This can happen after Skyframe restarts inside `handleLostInputs`, when remote analysis
@@ -409,48 +409,7 @@ public class ActionExecutionFunction implements SkyFunction {
           throw new ActionExecutionFunctionException(e2);
         }
       }
-      NestedSet<Artifact> discoveredInputs = null;
-      Set<ArtifactNestedSetKey> requestedDiscoveredInputNestedSets = null;
-      if (action.discoversInputs()) {
-        if (state.discoveredInputs != null) {
-          discoveredInputs = state.discoveredInputs;
-          requestedDiscoveredInputNestedSets = state.requestedDiscoveredInputNestedSets;
-        } else if (action.inputsKnown()) {
-          discoveredInputs = action.getInputs();
-          // SkyKeyComputeState may have been evicted, so only include non-leaf
-          // ArtifactNestedSetKeys from discoveredInputs that are done in Skyframe.
-          List<ArtifactNestedSetKey> candidateNestedSets = new ArrayList<>();
-          ArtifactNestedSetKey.visitDirectDeps(
-              discoveredInputs,
-              leaf -> {},
-              nonLeafKey -> {
-                if (!inputDepKeys.contains(nonLeafKey)) {
-                  candidateNestedSets.add(nonLeafKey);
-                }
-              });
-          for (ArtifactNestedSetKey candidate : candidateNestedSets) {
-            NodeEntry entry =
-                evaluator.get().getExistingEntryAtCurrentlyEvaluatingVersion(candidate);
-            if (entry != null && entry.isDone()) {
-              if (requestedDiscoveredInputNestedSets == null) {
-                requestedDiscoveredInputNestedSets = CompactHashSet.create();
-              }
-              requestedDiscoveredInputNestedSets.add(candidate);
-            }
-          }
-        }
-      }
-
-      return handleLostInputs(
-          e,
-          actionLookupData,
-          action,
-          actionStartTime,
-          env,
-          inputDepKeys,
-          discoveredInputs,
-          requestedDiscoveredInputNestedSets,
-          inputArtifactData);
+      return handleLostInputs(e, actionLookupData, action, actionStartTime, env, inputArtifactData);
     } catch (ActionExecutionException e) {
       // In this case we do not report the error to the action reporter because we have already
       // done it in SkyframeActionExecutor.reportErrorIfNotAbortingMode() method. That method
@@ -539,10 +498,6 @@ public class ActionExecutionFunction implements SkyFunction {
       Action action,
       long actionStartTimeNanos,
       Environment env,
-      ImmutableSet<SkyKey> inputDepKeys,
-      @Nullable // non-null if the Action discovers inputs and input discovery succeeded
-          NestedSet<Artifact> discoveredInputs,
-      @Nullable Set<ArtifactNestedSetKey> requestedDiscoveredInputNestedSets,
       ActionInputMap inputArtifactData)
       throws InterruptedException, ActionExecutionFunctionException {
     checkState(
@@ -551,30 +506,18 @@ public class ActionExecutionFunction implements SkyFunction {
         actionLookupData,
         e);
 
-    // inputDepKeys only contains keys in the initial, pre-input-discovery Skyframe request. If the
-    // action discovers inputs, we must combine them with discovered input keys.
-    ImmutableSet<SkyKey> failedActionDeps;
+    // Use the actual requested keys, including nested sets, even if input-discovery state was
+    // evicted.
+    ImmutableSet.Builder<SkyKey> failedActionDeps =
+        ImmutableSet.<SkyKey>builder()
+            .addAll(checkNotNull(env.getTemporaryDirectDeps()).getAllElementsAsIterable())
+            .addAll(env.getNewlyRequestedDeps());
     if (e.isFromInputDiscovery()) {
       // The action failed during input discovery. We don't know the discovered inputs, so just add
       // keys of lost inputs in case any of them were discovered.
-      failedActionDeps =
-          ImmutableSet.<SkyKey>builder()
-              .addAll(inputDepKeys)
-              .addAll(
-                  Collections2.transform(
-                      e.getLostInputs().values(), input -> Artifact.key((Artifact) input)))
-              .build();
-    } else if (discoveredInputs != null) {
-      ImmutableSet.Builder<SkyKey> depsBuilder =
-          ImmutableSet.<SkyKey>builder()
-              .addAll(inputDepKeys)
-              .addAll(Artifact.keys(discoveredInputs.toList()));
-      if (requestedDiscoveredInputNestedSets != null) {
-        depsBuilder.addAll(requestedDiscoveredInputNestedSets);
-      }
-      failedActionDeps = depsBuilder.build();
-    } else {
-      failedActionDeps = inputDepKeys;
+      failedActionDeps.addAll(
+          Collections2.transform(
+              e.getLostInputs().values(), input -> Artifact.key((Artifact) input)));
     }
 
     RewindPlanResult rewindPlanResult = null;
@@ -583,7 +526,7 @@ public class ActionExecutionFunction implements SkyFunction {
           actionRewindStrategy.prepareRewindPlanForLostInputs(
               actionLookupData,
               action,
-              failedActionDeps,
+              failedActionDeps.build(),
               e,
               inputArtifactData,
               env,
@@ -983,36 +926,12 @@ public class ActionExecutionFunction implements SkyFunction {
             ? ArtifactNestedSetKey.create(schedulingDependencies)
             : null;
 
-    if (schedulingDepsKey == null) {
-      // Actions without scheduling dependencies (e.g., Starlark actions with unused_inputs_list
-      // and LtoBackendAction) do not benefit from requesting ArtifactNestedSetKey non-leaves here
-      // and doing so can add redundant Skyframe edges/nodes when discoveredInputs overlaps with
-      // already-known inputs.
-      List<Artifact> unknownLeaves = new ArrayList<>();
-      for (Artifact input : discoveredInputs.toList()) {
-        if (state.getKnownDiscoveredInputMetadata(input) == null) {
-          unknownLeaves.add(input);
-        }
-      }
-      if (unknownLeaves.isEmpty()) {
-        return;
-      }
-      ActionInputMap inputData =
-          afterExecution
-              ? state.getOrCreateLateDiscoveredInputArtifactData(unknownLeaves.size())
-              : state.inputArtifactData;
-      populateDirectDiscoveredInputs(
-          unknownLeaves,
-          env.getValuesAndExceptions(Artifact.keys(unknownLeaves)),
-          inputData,
-          env,
-          action);
-      return;
-    }
-
     NestedSet<Artifact> mandatoryInputs = action.getMandatoryInputs();
     ArtifactNestedSetKey mandatoryInputsKey =
-        !action.prunedInputs() && !mandatoryInputs.isEmpty() && !mandatoryInputs.isSingleton()
+        schedulingDepsKey != null
+                && !action.prunedInputs()
+                && !mandatoryInputs.isEmpty()
+                && !mandatoryInputs.isSingleton()
             ? ArtifactNestedSetKey.create(mandatoryInputs)
             : null;
     if (mandatoryInputsKey != null
@@ -1026,7 +945,8 @@ public class ActionExecutionFunction implements SkyFunction {
     Set<Artifact> directUnknownLeaves = CompactHashSet.create();
     List<ArtifactNestedSetKey> nonLeafKeys = new ArrayList<>(1);
     List<SkyKey> keysToRequest = new ArrayList<>();
-    if (!discoveredInputs.isSingleton()
+    if (schedulingDepsKey != null
+        && !discoveredInputs.isSingleton()
         && ArtifactNestedSetKey.create(discoveredInputs).equals(schedulingDepsKey)) {
       // Reuse the already-requested ArtifactNestedSetKey(schedulingDependencies) instead of
       // unwrapping its leaves into individual Skyframe requests.
@@ -1076,9 +996,6 @@ public class ActionExecutionFunction implements SkyFunction {
 
     SkyframeLookupResult nonMandatoryDiscovered =
         keysToRequest.isEmpty() ? null : env.getValuesAndExceptions(keysToRequest);
-    if (!keysToRequest.isEmpty() && !nonLeafKeys.isEmpty()) {
-      state.recordRequestedDiscoveredInputNestedSets(nonLeafKeys, schedulingDepsKey);
-    }
 
     SkyframeLookupResult previouslyRequestedDeps = null;
     List<Artifact> indirectUnknownLeaves = new ArrayList<>();
@@ -1595,14 +1512,6 @@ public class ActionExecutionFunction implements SkyFunction {
     Token token = null;
     NestedSet<Artifact> discoveredInputs = null;
 
-    /**
-     * Non-leaf {@link ArtifactNestedSetKey}s requested in {@link #addDiscoveredInputs} beyond
-     * {@link Action#getSchedulingDependencies()}. Tracked so {@link #handleLostInputs} only passes
-     * {@link ArtifactNestedSetKey}s that actually exist in Skyframe to {@link
-     * ActionRewindStrategy}.
-     */
-    @Nullable Set<ArtifactNestedSetKey> requestedDiscoveredInputNestedSets = null;
-
     FileSystem actionFileSystem = null;
     boolean preparedInputDiscovery = false;
     boolean actionInputsCollectedNotified = false;
@@ -1649,18 +1558,6 @@ public class ActionExecutionFunction implements SkyFunction {
           ? inputMetadataProvider
           : new DelegatingPairInputMetadataProvider(
               lateDiscoveredInputMetadataProvider, inputMetadataProvider);
-    }
-
-    void recordRequestedDiscoveredInputNestedSets(
-        List<ArtifactNestedSetKey> nonLeafKeys, ArtifactNestedSetKey schedulingDepsKey) {
-      for (ArtifactNestedSetKey nonLeafKey : nonLeafKeys) {
-        if (!nonLeafKey.equals(schedulingDepsKey)) {
-          if (requestedDiscoveredInputNestedSets == null) {
-            requestedDiscoveredInputNestedSets = CompactHashSet.create();
-          }
-          requestedDiscoveredInputNestedSets.add(nonLeafKey);
-        }
-      }
     }
 
     boolean hasCheckedActionCache() {
