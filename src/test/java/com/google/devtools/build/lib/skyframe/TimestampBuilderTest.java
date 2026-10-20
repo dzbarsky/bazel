@@ -95,6 +95,41 @@ public class TimestampBuilderTest extends TimestampBuilderTestCase {
   }
 
   @Test
+  public void sharedDiscoveredInputs_preserveNestedDependencies() throws Exception {
+    Artifact first = createSourceFile("first.h");
+    Artifact second = createSourceFile("second.h");
+    NestedSet<Artifact> shared = asNestedSet(first, second);
+    Artifact one = createDerivedArtifact("one");
+    Artifact two = createDerivedArtifact("two");
+    Counter executions = new Counter();
+    for (Artifact output : ImmutableList.of(one, two)) {
+      Artifact unique = createSourceFile(output.getFilename() + ".h");
+      NestedSet<Artifact> discovered =
+          NestedSetBuilder.<Artifact>stableOrder().add(unique).addTransitive(shared).build();
+      registerAction(
+          new SchedulingDependencyDiscoveringAction(executions, emptyNestedSet, discovered, output));
+    }
+
+    BuilderWithResult builder = recordingBuilder();
+    buildArtifacts(builder, one, two);
+    assertThat(executions.count).isEqualTo(2);
+    for (Artifact output : ImmutableList.of(one, two)) {
+      ImmutableSet<SkyKey> deps = actionDeps.get(Artifact.key(output));
+      assertThat(deps)
+          .containsAtLeast(
+              ArtifactNestedSetKey.create(shared),
+              Artifact.key(createSourceArtifact(output.getFilename() + ".h")));
+      assertThat(deps).containsNoneOf(Artifact.key(first), Artifact.key(second));
+    }
+
+    buildArtifacts(builder, one, two);
+    assertThat(executions.count).isEqualTo(2);
+    modifySourceFile(first);
+    buildArtifacts(builder, one, two);
+    assertThat(executions.count).isEqualTo(4);
+  }
+
+  @Test
   public void testAmnesiacBuilderAlwaysRebuilds() throws Exception {
     // [action] -> hello
     Artifact hello = createDerivedArtifact("hello");
@@ -510,10 +545,8 @@ public class TimestampBuilderTest extends TimestampBuilderTestCase {
     NestedSet<Artifact> schedulingDeps =
         hasSchedulingDeps ? asNestedSet(other, createGeneratedFile("other2.h")) : emptyNestedSet;
 
-    // With empty schedulingDependencies, addDiscoveredInputs() takes the leaf-only fallback path
-    // and never requests ArtifactNestedSetKey(subSet); rewinding must not include that nonexistent
-    // key. With non-empty schedulingDependencies, addDiscoveredInputs() requests
-    // ArtifactNestedSetKey(subSet) directly, so rewinding must dirty it along with `a`'s producer.
+    // The non-leaf discovered inputs are requested through subSet in both cases. Rewinding must
+    // dirty subSet along with the producer of the lost input.
     NestedSet<Artifact> subSet = asNestedSet(a, b);
     NestedSet<Artifact> discoveredInputs =
         NestedSetBuilder.<Artifact>stableOrder().addTransitive(subSet).add(other).build();
@@ -531,13 +564,9 @@ public class TimestampBuilderTest extends TimestampBuilderTestCase {
     assertThat(bExecutions.count).isEqualTo(1);
     assertThat(consumerAttempts.count).isEqualTo(2);
     ArtifactNestedSetKey subSetKey = ArtifactNestedSetKey.create(subSet);
-    if (hasSchedulingDeps) {
-      assertThat(actionDeps.get(Artifact.key(out))).contains(subSetKey);
-      assertThat(actionDeps.get(Artifact.key(out))).doesNotContain(Artifact.key(a));
-      assertThat(rewoundKeys).contains(subSetKey);
-    } else {
-      assertThat(rewoundKeys).doesNotContain(subSetKey);
-    }
+    assertThat(actionDeps.get(Artifact.key(out))).contains(subSetKey);
+    assertThat(actionDeps.get(Artifact.key(out))).doesNotContain(Artifact.key(a));
+    assertThat(rewoundKeys).contains(subSetKey);
   }
 
   private BuilderWithResult recordingBuilder() throws Exception {
