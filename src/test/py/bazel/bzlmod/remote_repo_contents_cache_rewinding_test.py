@@ -84,7 +84,7 @@ class RemoteRepoContentsCacheRewindingTest(
     # Lose all remote files.
     self.ClearRemoteCache()
 
-    # Build the other target: fails due to the lost input
+    # Building the other target recovers the lost input by retrying.
     _, _, stderr = self.RunBazel(['build', '@my_repo//sub:sub'])
     # The restart recovers @my_repo. @platforms//host, whose BUILD file is also
     # lost, isn't reloaded since nothing it depends on has changed.
@@ -194,22 +194,25 @@ class RemoteRepoContentsCacheRewindingTest(
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
     self.assertTrue(os.path.exists(blob_path))
 
-    # Build the other target: fails due to the lost file and retries once after
-    # invalidating the repo in the replaced evaluator.
+    # The retry must invalidate @my_repo in the replacement evaluator.
     _, _, stderr = self.RunBazel(['build', '@deleter//:sub'])
     self.assertEqual(
-        1,
-        stderr.count(
-            'Found transient remote cache error, retrying the build...'
-        ),
+        1, stderr.count('Found transient remote cache error, retrying the build...')
     )
     stderr = '\n'.join(stderr)
+    self.assertIn('JUST FETCHED', stderr)
     self.assertIn(
         'sub/BUILD with digest %s/%d is no longer available in the remote cache'
         % (digest, len(sub_build)),
         stderr,
     )
-    self.assertIn('JUST FETCHED', stderr)
+
+    self.assertTrue(os.path.exists(os.path.join(repo_dir, 'sub/BUILD')))
+
+    # Recovery must not leave the new evaluator with a stale @my_repo.
+    _, _, stderr = self.RunBazel(['build', '@deleter//:sub'])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+    self.assertNotIn('Found transient remote cache error, retrying the build...', stderr)
     self.assertTrue(os.path.exists(os.path.join(repo_dir, 'sub/BUILD')))
 
   def testLostRemoteFile_bazelignore(self):
