@@ -86,6 +86,8 @@ public class ActionCacheChecker {
      */
     abstract boolean storeOutputMetadata();
 
+    abstract boolean checkOutputFiles();
+
     /**
      * Whether to reconstruct missing cached file metadata for {@link SymlinkOutputAction} instances
      * from their primary input during cache checks. Only takes effect when {@link
@@ -105,6 +107,7 @@ public class ActionCacheChecker {
     public static Builder builder() {
       return new AutoValue_ActionCacheChecker_CacheConfig.Builder()
           .setReconstructOutputMetadata(false)
+          .setCheckOutputFiles(true)
           .setBustActionCachesTargets(ImmutableSet.of());
     }
 
@@ -116,6 +119,7 @@ public class ActionCacheChecker {
       public abstract Builder setStoreOutputMetadata(boolean value);
 
       public abstract Builder setReconstructOutputMetadata(boolean value);
+      public abstract Builder setCheckOutputFiles(boolean value);
 
       public abstract Builder setBustActionCachesTargets(ImmutableSet<Label> value);
 
@@ -341,9 +345,9 @@ public class ActionCacheChecker {
    * The currently cached outputs when output metadata is stored (i.e., {@code
    * CacheConfig#shouldStoreOutputMetadata}).
    *
-   * <p>Metadata retrieved from the filesystem overrides the cached metadata. This way, an action
-   * will not be rerun if the cached metadata is still valid, unless the filesystem state needs to
-   * be updated.
+   * <p>When checked, metadata from the filesystem overrides the cached metadata. This way, an
+   * action will not be rerun if the cached metadata is still valid, unless the filesystem state
+   * needs to be updated.
    */
   private record CachedOutputMetadata(
       ImmutableMap<Artifact, FileArtifactValue> fileMetadata,
@@ -353,7 +357,8 @@ public class ActionCacheChecker {
       Action action,
       ActionCache.Entry entry,
       InputMetadataProvider inputMetadataProvider,
-      OutputMetadataStore outputMetadataStore)
+      OutputMetadataStore outputMetadataStore,
+      @Nullable OutputChecker outputChecker)
       throws InterruptedException {
     ImmutableMap.Builder<Artifact, FileArtifactValue> mergedFileMetadata = ImmutableMap.builder();
     ImmutableMap.Builder<TreeArtifact, TreeArtifactValue> mergedTreeMetadata =
@@ -444,6 +449,15 @@ public class ActionCacheChecker {
         }
 
         if (cachedMetadata == null) {
+          continue;
+        }
+
+        // Trusted remote files need no local counterpart when output checks are disabled.
+        if (!cacheConfig.checkOutputFiles()
+            && cachedMetadata.isRemote()
+            && outputChecker != null
+            && outputChecker.shouldTrustCachedMetadata(artifact, cachedMetadata)) {
+          mergedFileMetadata.put(artifact, cachedMetadata);
           continue;
         }
 
@@ -548,7 +562,8 @@ public class ActionCacheChecker {
     CachedOutputMetadata cachedOutputMetadata = null;
     if (entry != null && !entry.isCorrupted() && cacheConfig.storeOutputMetadata()) {
       cachedOutputMetadata =
-          loadCachedOutputMetadata(action, entry, inputMetadataProvider, outputMetadataStore);
+          loadCachedOutputMetadata(
+              action, entry, inputMetadataProvider, outputMetadataStore, outputChecker);
     }
 
     Token token = new Token(action);
