@@ -975,6 +975,7 @@ public class ExecutionTool {
                     outputService.shouldStoreRemoteOutputMetadataInActionCache())
                 .setReconstructOutputMetadata(
                     !outputService.actionFileSystemType().shouldDoEagerActionPrep())
+                .setCheckOutputFiles(request.getPackageOptions().getCheckOutputFiles())
                 .setBustActionCachesTargets(options.getBustActionCachesTargets())
                 .build()),
         actionExecutionSalt,
