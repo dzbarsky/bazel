@@ -1,0 +1,31 @@
+--- a/src/main/native/decompress/zstd_decompress.c
++++ b/src/main/native/decompress/zstd_decompress.c
+@@ -1027,6 +1027,7 @@
+             RETURN_ERROR(corruption_detected, "invalid block type");
+         }
+         FORWARD_IF_ERROR(decodedSize, "Block decompression failure");
++        RETURN_ERROR_IF(decodedSize > dctx->fParams.blockSizeMax, corruption_detected, "Decompressed Block Size Exceeds Maximum");
+         DEBUGLOG(5, "Decompressed block of dSize = %u", (unsigned)decodedSize);
+         if (dctx->validateChecksum) {
+             XXH64_update(&dctx->xxhState, op, decodedSize);
+--- a/src/main/native/decompress/zstd_decompress_block.c
++++ b/src/main/native/decompress/zstd_decompress_block.c
+@@ -887,4 +887,7 @@
+-    if (op <= oend - WILDCOPY_OVERLENGTH && diff < -WILDCOPY_VECLEN) {
++    /* ZSTD_wildcopy() may write up to WILDCOPY_OVERLENGTH-1 bytes past its length.
++     * Those bytes must not land on source bytes the leftover loop has yet to read,
++     * so src must be at least WILDCOPY_OVERLENGTH bytes ahead of dst. */
++    if (op <= oend - WILDCOPY_OVERLENGTH && diff <= -WILDCOPY_OVERLENGTH) {
+         ZSTD_wildcopy(op, ip, oend - WILDCOPY_OVERLENGTH - op, ZSTD_no_overlap);
+         ip += oend - WILDCOPY_OVERLENGTH - op;
+         op += oend - WILDCOPY_OVERLENGTH - op;
+@@ -972,5 +975,8 @@
++    /* The literals still to be read live in dst at [*litPtr, litLimit).
++     * The output of this sequence must not run past the literals it consumes. */
++    RETURN_ERROR_IF(op + sequenceLength > iLitEnd, dstSize_tooSmall, "output should not catch up to and overwrite literal buffer");
++
+     /* copy literals */
+-    RETURN_ERROR_IF(op > *litPtr && op < *litPtr + sequence.litLength, dstSize_tooSmall, "output should not catch up to and overwrite literal buffer");
+     ZSTD_safecopyDstBeforeSrc(op, *litPtr, sequence.litLength);
+     op = oLitEnd;
+     *litPtr = iLitEnd;

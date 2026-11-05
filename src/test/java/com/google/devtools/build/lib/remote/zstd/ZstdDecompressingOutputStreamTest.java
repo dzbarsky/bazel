@@ -47,6 +47,40 @@ public class ZstdDecompressingOutputStreamTest {
     assertDecompressesAtEverySplit("28b52ffd40502a4d1800000000003b710200", new byte[20010]);
   }
 
+  @Test
+  public void rejectsBlockLargerThanWindowAtEverySplit() throws IOException {
+    // One RLE block in a frame with a 1 KiB window.
+    assertRejectedAtEverySplit("28b52ffd4000001f0300015a"); // 8 KiB block
+    assertRejectedAtEverySplit("28b52ffd4000007f0300045a"); // 32 KiB block
+  }
+
+  private static void assertRejectedAtEverySplit(String encoded) throws IOException {
+    byte[] frame = HexFormat.of().parseHex(encoded);
+    for (int split = 0; split <= frame.length; split++) {
+      int length = split;
+      try (var decoder = new ZstdDecompressingOutputStream(OutputStream.nullOutputStream())) {
+        assertThrows(
+            "split at byte " + split,
+            IOException.class,
+            () -> {
+              decoder.write(frame, 0, length);
+              decoder.write(frame, length, frame.length - length);
+            });
+      }
+    }
+  }
+
+  @Test
+  public void acceptsBlocksAsLargeAsWindow() throws IOException {
+    byte[] expected = new byte[32768];
+    Arrays.fill(expected, (byte) 0x5a);
+    // One 32 KiB block with a 32 KiB window.
+    assertDecompressesAtEverySplit("28b52ffd4028007f0300045a", expected);
+    // Thirty-two 1 KiB blocks with a 1 KiB window.
+    assertDecompressesAtEverySplit(
+        "28b52ffd4000007f" + "0220005a".repeat(31) + "0320005a", expected);
+  }
+
   private static void assertDecompressesAtEverySplit(String frame, byte[] expected)
       throws IOException {
     byte[] bytes = HexFormat.of().parseHex(frame);
