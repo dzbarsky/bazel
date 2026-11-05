@@ -278,6 +278,7 @@ public class BuildTool {
                 env.getRelativeWorkingDirectory(),
                 request.getKeepGoing(),
                 request.getTargets(),
+                request.targetsAreLabels(),
                 request.getLoadingOptions(),
                 request.getLoadingPhaseThreadCount(),
                 request.shouldRunTests(),
@@ -298,6 +299,7 @@ public class BuildTool {
                   env.getRelativeWorkingDirectory(),
                   request.getKeepGoing(),
                   targetsForProjectResolution,
+                  /* targetsAreLabels= */ false,
                   request.getLoadingOptions(),
                   request.getLoadingPhaseThreadCount(),
                   request.shouldRunTests(),
@@ -540,6 +542,7 @@ public class BuildTool {
       PathFragment relativeWorkingDirectory,
       boolean keepGoing,
       List<String> targets,
+      boolean targetsAreLabels,
       LoadingOptions loadingOptions,
       int loadingPhaseThreadCount,
       boolean shouldRunTests,
@@ -555,7 +558,8 @@ public class BuildTool {
               loadingOptions,
               loadingPhaseThreadCount,
               keepGoing,
-              shouldRunTests);
+              shouldRunTests,
+              targetsAreLabels);
     } catch (TargetParsingException e) {
       if (e.getTargetPattern() != null) {
         parsingFailedListener.accept(e.getTargetPattern(), Strings.nullToEmpty(e.getMessage()));
