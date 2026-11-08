@@ -3782,6 +3782,8 @@ java_library(
     srcs = ["TargetPatternPhaseFunction.java"],
     deps = [
         ":environment_backed_recursive_package_provider",
+        ":ignored_subdirectories_value",
+        ":package_value",
         ":pattern_expanding_error",
         ":repository_mapping_value",
         ":target_pattern_error_function",
