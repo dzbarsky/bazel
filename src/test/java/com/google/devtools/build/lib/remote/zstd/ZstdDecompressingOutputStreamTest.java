@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.remote.zstd;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.github.luben.zstd.Zstd;
@@ -22,6 +23,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.util.HexFormat;
 import java.util.Random;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -30,6 +32,31 @@ import org.junit.runners.JUnit4;
 /** Tests for {@link ZstdDecompressingOutputStream}. */
 @RunWith(JUnit4.class)
 public class ZstdDecompressingOutputStreamTest {
+  @Test
+  public void splitHeaderWith12KiBFrame() throws IOException {
+    assertDecompressesAtEverySplit(
+        "28b52ffd4428b52ffd0000050100105401022d0739c8410e7290831ce4200739c84110821084200421019b1cdff3",
+        new byte[12469]);
+  }
+
+  @Test
+  public void splitHeaderWith20KiBFrame() throws IOException {
+    assertDecompressesAtEverySplit("28b52ffd40502a4d1800000000003b710200", new byte[20010]);
+  }
+
+  private static void assertDecompressesAtEverySplit(String frame, byte[] expected)
+      throws IOException {
+    byte[] bytes = HexFormat.of().parseHex(frame);
+    for (int split = 0; split <= bytes.length; split++) {
+      var output = new ByteArrayOutputStream();
+      try (var decoder = new ZstdDecompressingOutputStream(output)) {
+        decoder.write(bytes, 0, split);
+        decoder.write(bytes, split, bytes.length - split);
+      }
+      assertWithMessage("split at byte %s", split).that(output.toByteArray()).isEqualTo(expected);
+    }
+  }
+
   @Test
   public void decompressionWorks() throws IOException {
     Random rand = new Random();
