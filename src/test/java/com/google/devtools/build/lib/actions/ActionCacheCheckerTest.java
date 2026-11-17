@@ -34,6 +34,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.devtools.build.lib.actions.ActionCacheChecker.Token;
 import com.google.devtools.build.lib.actions.Artifact.ArchivedTreeArtifact;
 import com.google.devtools.build.lib.actions.Artifact.ConstantMetadataArtifact;
+import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
 import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
 import com.google.devtools.build.lib.actions.FileArtifactValue.ProxyFileArtifactValue;
@@ -2402,6 +2403,81 @@ public final class ActionCacheCheckerTest {
             .set(MissReason.NOT_CACHED, 1)
             .set(MissReason.DIGEST_MISMATCH, 2)
             .build());
+  }
+
+  @Test
+  public void getCachedInputs_returnsOnlyCachedDerivedInputs() throws Exception {
+    Artifact mandatoryInput = createArtifact(artifactRoot, "bin/mandatory");
+    Artifact discoveredInput = createArtifact(artifactRoot, "bin/discovered");
+    Artifact schedulingDepInput = createArtifact(artifactRoot, "bin/scheduling_dep");
+    Artifact unusedInput = createArtifact(artifactRoot, "bin/unused");
+    Artifact output = createArtifact(artifactRoot, "bin/discovers_output");
+
+    writeContentAsLatin1(mandatoryInput.getPath(), "mandatory");
+    writeContentAsLatin1(discoveredInput.getPath(), "discovered");
+    writeContentAsLatin1(schedulingDepInput.getPath(), "scheduling dep");
+    writeContentAsLatin1(output.getPath(), "output");
+
+    Action action =
+        new NullAction(
+            ImmutableList.of(mandatoryInput, discoveredInput, schedulingDepInput), output) {
+          @Override
+          public boolean discoversInputs() {
+            return true;
+          }
+
+          @Override
+          protected boolean inputsDiscovered() {
+            return true;
+          }
+
+          @Override
+          public NestedSet<Artifact> getMandatoryInputs() {
+            return NestedSetBuilder.create(Order.STABLE_ORDER, mandatoryInput);
+          }
+
+          @Override
+          public NestedSet<Artifact> getSchedulingDependencies() {
+            return NestedSetBuilder.create(Order.STABLE_ORDER, schedulingDepInput, unusedInput);
+          }
+
+          @Override
+          public ActionResult execute(ActionExecutionContext unused) {
+            return ActionResult.create(ImmutableList.of(), ImmutableSet.of(schedulingDepInput));
+          }
+
+          @Override
+          public NestedSet<Artifact> getAllowedDerivedInputs() {
+            return NestedSetBuilder.create(
+                Order.STABLE_ORDER, unusedInput, schedulingDepInput, mandatoryInput, discoveredInput);
+          }
+        };
+    runAction(action);
+
+    ActionCacheChecker checker =
+        new ActionCacheChecker(
+            cache,
+            new FakeArtifactResolverBase() {
+              @Override
+              public Map<PathFragment, SourceArtifact> resolveSourceArtifacts(
+                  Iterable<PathFragment> execPaths, PackageRootResolver resolver) {
+                Map<PathFragment, SourceArtifact> result = new HashMap<>();
+                execPaths.forEach(execPath -> result.put(execPath, null));
+                return result;
+              }
+            },
+            new ActionKeyContext(),
+            unused -> true,
+            proxyMetadataFactory,
+            ActionCacheChecker.CacheConfig.builder()
+                .setEnabled(true)
+                .setStoreOutputMetadata(false)
+                .build());
+
+    ActionCacheChecker.CachedInputs cachedInputs =
+        checker.getCachedInputs(action, /* resolver= */ null);
+    assertThat(cachedInputs.directInputs()).containsExactly(discoveredInput);
+    assertThat(cachedInputs.schedulingDepInputs()).containsExactly(schedulingDepInput);
   }
 
   // TODO(tjgq): Add tests for cached tree artifacts with a materialization path. They should take
