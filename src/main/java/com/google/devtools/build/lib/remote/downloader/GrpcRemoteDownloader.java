@@ -211,6 +211,14 @@ public class GrpcRemoteDownloader implements AutoCloseable, Downloader {
         throw StatusProto.toStatusRuntimeException(response.getStatus());
       }
       final Digest blobDigest = response.getBlobDigest();
+      // When the CAS digest is the requested checksum, the gRPC client's verification covers it.
+      var streamChecksum =
+          checksum.filter(
+              value ->
+                  !(blobDigest.getSizeBytes() > 0
+                      && cacheClient.verifiesDownloadDigest(digestFunction)
+                      && value.getKeyType().getHashName().equalsIgnoreCase(digestFunction.name())
+                      && value.toString().equals(blobDigest.getHash())));
 
       try (var span =
           Profiler.instance().profile(ProfilerTask.REMOTE_NETWORK, "Remote Asset CAS read")) {
@@ -219,7 +227,7 @@ public class GrpcRemoteDownloader implements AutoCloseable, Downloader {
               HttpDownloader.stageAndRename(
                   destination,
                   tempDestination -> {
-                    try (OutputStream out = newOutputStream(tempDestination, checksum)) {
+                    try (OutputStream out = newOutputStream(tempDestination, streamChecksum)) {
                       getFromFuture(
                           cacheClient.downloadBlob(remoteActionExecutionContext, blobDigest, out));
                     } catch (OutputDigestMismatchException e) {
