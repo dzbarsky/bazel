@@ -1352,6 +1352,10 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
 
   /** Sets a listener notified when a remotely cached action execution is injected. */
   public void setActionInjectionListener(Consumer<Action> listener) {}
+  /** Returns the duration of source diff checking from the most recent sync. */
+  public final Duration getSourceDiffCheckingDuration() {
+    return sourceDiffCheckingDuration;
+  }
 
   /**
    * Notifies the executor that the command is complete.
