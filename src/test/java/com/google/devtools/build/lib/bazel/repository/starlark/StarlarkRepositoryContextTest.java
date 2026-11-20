@@ -289,7 +289,13 @@ public final class StarlarkRepositoryContextTest {
     when(results.get(first)).thenReturn(missingFile);
     when(results.get(second)).thenReturn(missingFile);
 
+    // The extension can change the filesystem after Skyframe evaluates the paths.
+    scratch.dir("/wsRoot/first");
     context.watchForStarlark(Tuple.of("/wsRoot/first", "/wsRoot/second", "/wsRoot/first"), thread);
+
+    assertThat(context.getRecordedInputs().stream().map(RepoRecordedInput.WithValue::value))
+        .containsExactly("DIR", "ENOENT")
+        .inOrder();
 
     verify(environment)
         .getValuesAndExceptions(

@@ -595,9 +595,12 @@ public abstract sealed class RepoRecordedInput {
     public MaybeValue getValueForRecording(Environment env, BlazeDirectories directories)
         throws InterruptedException {
       var skyKey = getSkyKey(directories);
-      // Keep the Skyframe dependency, but an extension may modify a watched file after Skyframe
-      // evaluated its FileValue. Check the original path so a changed symlink is followed, too.
-      if (env.getValue(skyKey) == null) {
+      return getValueForRecording(skyKey, env.getValue(skyKey));
+    }
+
+    public MaybeValue getValueForRecording(SkyKey skyKey, @Nullable SkyValue value) {
+      // An extension may have modified this path since Skyframe evaluated its FileValue.
+      if (value == null) {
         return MaybeValue.VALUES_MISSING;
       }
       var watchedPath = ((RootedPath) skyKey.argument()).asPath();
