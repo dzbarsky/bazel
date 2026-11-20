@@ -2144,18 +2144,26 @@ Strip the given number of leading components from file paths on extraction. Only
       useStarlarkThread = true)
   public void watchForStarlark(Tuple paths, StarlarkThread thread)
       throws RepositoryFunctionException, EvalException, InterruptedException {
+    watchPaths(paths, thread, /* workspaceOnly= */ false);
+  }
+
+  protected final void watchPaths(Sequence<?> paths, StarlarkThread thread, boolean workspaceOnly)
+      throws RepositoryFunctionException, EvalException, InterruptedException {
     if (paths.isEmpty()) {
       return;
     }
-    if (paths.size() == 1) {
+    if (!workspaceOnly && paths.size() == 1) {
       maybeWatch(getPath(paths.get(0), thread), ShouldWatch.YES);
       return;
     }
     var inputs = LinkedHashMap.<RepoRecordedInput.File, SkyKey>newLinkedHashMap(paths.size());
     for (Object path : paths) {
-      var input =
-          new RepoRecordedInput.File(
-              toRepoCacheFriendlyPath(getPath(path, thread).getPath(), ShouldWatch.YES));
+      var cachePath = toRepoCacheFriendlyPath(getPath(path, thread).getPath(), ShouldWatch.YES);
+      if (workspaceOnly
+          && (cachePath == null || !RepositoryName.MAIN.equals(cachePath.repoName().orElse(null)))) {
+        throw Starlark.errorf("watch_all paths must be in the main workspace: %s", path);
+      }
+      var input = new RepoRecordedInput.File(cachePath);
       inputs.computeIfAbsent(input, file -> file.getSkyKey(directories));
     }
     var results = env.getValuesAndExceptions(inputs.values());
@@ -2163,7 +2171,7 @@ Strip the given number of leading components from file paths on extraction. Only
       for (var entry : inputs.entrySet()) {
         var input = entry.getKey();
         var key = entry.getValue();
-        recordInput(input, input.toMarkerValue(key, results.get(key)));
+        recordInput(input, input.getValueForRecording(key, results.get(key)));
       }
     } catch (IOException e) {
       throw new RepositoryFunctionException(e, Transience.TRANSIENT);
