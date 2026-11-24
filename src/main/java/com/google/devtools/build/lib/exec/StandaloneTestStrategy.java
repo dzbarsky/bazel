@@ -483,15 +483,19 @@ public class StandaloneTestStrategy extends TestStrategy {
   private static Spawn createXmlGeneratingSpawn(
       TestRunnerAction action, Spawn testSpawn, SpawnResult result, BlazeTestStatus testStatus) {
     PathMapper pathMapper = testSpawn.getPathMapper();
-    ImmutableList<String> args =
-        ImmutableList.of(
-            pathMapper
-                .map(action.getTestXmlGeneratorScript().getExecPath())
-                .getCallablePathStringForOs(action.getExecutionSettings().getExecutionOs()),
-            pathMapper.getMappedExecPathString(action.getTestLog()),
-            pathMapper.getMappedExecPathString(action.getTestXml()),
-            Integer.toString(result.getWallTimeInMs() / 1000),
-            Integer.toString(result.exitCode()));
+    ImmutableList.Builder<String> args = ImmutableList.builder();
+    args.add(
+        pathMapper
+            .map(action.getTestXmlGeneratorScript().getExecPath())
+            .getCallablePathStringForOs(action.getExecutionSettings().getExecutionOs()));
+    if (action.usesNativePosixXmlGenerator()) {
+      args.add("--generate-xml");
+    }
+    args.add(
+        pathMapper.getMappedExecPathString(action.getTestLog()),
+        pathMapper.getMappedExecPathString(action.getTestXml()),
+        Integer.toString(result.getWallTimeInMs() / 1000),
+        Integer.toString(result.exitCode()));
     ImmutableMap<String, String> testEnv = testSpawn.getEnvironment();
     ImmutableMap.Builder<String, String> envBuilder = ImmutableMap.builder();
     // "PATH" and "TEST_BINARY" are also required, they should always be set in testEnv.
@@ -509,7 +513,7 @@ public class StandaloneTestStrategy extends TestStrategy {
     }
     return new SimpleSpawn(
         action,
-        args,
+        args.build(),
         envBuilder.buildKeepingLast(),
         // Pass the execution info of the action which is identical to the supported tags set on
         // the test target. In particular, this does not set the test timeout on the spawn.
