@@ -39,6 +39,7 @@ import com.google.devtools.build.lib.profiler.Profiler;
 import com.google.devtools.build.lib.profiler.ProfilerTask;
 import com.google.devtools.build.lib.profiler.SilentCloseable;
 import com.google.devtools.build.lib.util.OS;
+import com.google.devtools.build.lib.util.regex.BazelPatterns;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.gson.FieldNamingPolicy;
@@ -58,7 +59,6 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
 
@@ -124,8 +124,6 @@ public class IndexRegistry implements Registry {
       ImmutableList.of("https://", "ssh://", "git://", "file://", "git@");
 
   /** A full SHA-1 or SHA-256 Git object name. */
-  private static final Pattern FULL_GIT_COMMIT_HASH =
-      Pattern.compile("[0-9a-fA-F]{40}|[0-9a-fA-F]{64}");
 
   /** Reads JSON strings, which are Unicode, as internal strings. */
   private static final TypeAdapter<String> INTERNAL_STRING_ADAPTER =
@@ -667,7 +665,7 @@ public class IndexRegistry implements Registry {
     // MODULE.bazel.lock only records the hashes of registry files such as source.json, so only a
     // full commit hash pins the fetched contents. Abbreviated hashes are resolved against whatever
     // the remote serves.
-    if (!FULL_GIT_COMMIT_HASH.matcher(sourceJson.commit).matches()) {
+    if (!BazelPatterns.isGitCommit(sourceJson.commit)) {
       throw new IOException(
           String.format(
               "Invalid commit: \"%s\" for module %s. Must be a full 40- or 64-character commit"
