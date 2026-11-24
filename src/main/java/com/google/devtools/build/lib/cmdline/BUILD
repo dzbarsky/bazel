@@ -140,6 +140,7 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib:build_lib",
     ],
     deps = [
+        "//src/main/java/com/google/devtools/build/lib/util/regex:bazel_patterns",
         "//third_party/java/guava:base",
         "//third_party/java/jsr305_annotations",
     ],
