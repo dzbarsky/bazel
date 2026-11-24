@@ -69,8 +69,10 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.WorkerSkyKeyComputeState;
+import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.ExtensionRegistryLite;
+import com.google.protobuf.InvalidProtocolBufferException;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -116,6 +118,10 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
   private static final String MARKER_FILE_PATH = ".recorded_inputs";
   private static final String REPO_DIRECTORY_PATH = "repo_contents";
   private static final int MAX_INLINE_RECORDED_INPUT_BYTES = 4096;
+
+  private static final int MAX_INLINE_TERMINAL_TREE_BYTES = 4096;
+  private static final boolean INLINE_TERMINAL_TREE =
+      Boolean.getBoolean("bazel.repo_cache_inline_terminal_tree");
   private static final Splitter SPLIT_ON_SPACE = Splitter.on(' ');
   private static final Splitter SPLIT_ON_NEWLINE = Splitter.on('\n').omitEmptyStrings();
 
@@ -228,6 +234,9 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
                 /* wallTimeInMs= */ 0,
                 /* preserveExecutableBit= */ true);
       }
+      if (INLINE_TERMINAL_TREE) {
+        manifest.inlineSingleOutputTree(MAX_INLINE_TERMINAL_TREE_BYTES);
+      }
       ActionResult result;
       try (var span = profile(repoName, "Upload repository contents")) {
         result = manifest.upload(context, cache, reporter, /* force= */ false);
@@ -320,8 +329,13 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       }
       // A local action-cache lookup already read and parsed the tree to refresh its blobs.
       var repoDirectory = finalEntry.repoDirectory();
-      if (finalEntry.diskTree() != null) {
-        repoDirectoryContentFuture = immediateFuture(finalEntry.diskTree());
+      Tree tree = finalEntry.diskTree();
+      if (tree == null && INLINE_TERMINAL_TREE) {
+        tree =
+            readInlineTerminalTree(repoDirectory.getTreeDigest(), finalEntry.auxiliaryMetadata());
+      }
+      if (tree != null) {
+        repoDirectoryContentFuture = immediateFuture(tree);
       } else {
         repoDirectoryContentFuture =
             transformAsync(
@@ -386,6 +400,30 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     try (var span = profile(repoName, "Install cached repository")) {
       return remoteFs.injectRemoteRepo(repoName, repoContents, markerFileContent, env);
     }
+  }
+
+  @Nullable
+  private Tree readInlineTerminalTree(Digest digest, List<Any> metadata) {
+    if (digest.getSizeBytes() <= 0 || digest.getSizeBytes() > MAX_INLINE_TERMINAL_TREE_BYTES) {
+      return null;
+    }
+    for (var hint : metadata) {
+      if (!hint.getTypeUrl().equals(UploadManifest.INLINE_TREE_TYPE_URL)) {
+        continue;
+      }
+      ByteString bytes = hint.getValue();
+      if (bytes.size() != digest.getSizeBytes()
+          || !digest.equals(cache.digestUtil().compute(bytes))) {
+        continue;
+      }
+      try {
+        return Tree.parseFrom(bytes, ExtensionRegistryLite.getEmptyRegistry());
+      } catch (InvalidProtocolBufferException e) {
+        // The advisory copy is unavailable. Let the ordinary CAS read determine the result.
+        return null;
+      }
+    }
+    return null;
   }
 
   private static SilentCloseable profile(RepositoryName repo, String phase) {
@@ -551,8 +589,13 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
      * @param repoDirectory the contents of the repository directory
      * @param markerFile the contents of the repository's marker file
      * @param diskTree the tree parsed by the disk cache, if available
+     * @param auxiliaryMetadata any advisory repository metadata returned by the action cache
      */
-    record Final(OutputDirectory repoDirectory, OutputFile markerFile, @Nullable Tree diskTree)
+    record Final(
+        OutputDirectory repoDirectory,
+        OutputFile markerFile,
+        @Nullable Tree diskTree,
+        List<Any> auxiliaryMetadata)
         implements CacheEntry {}
 
     /**
@@ -649,7 +692,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       return new CacheEntry.Final(
           actionResult.getOutputDirectories(0),
           actionResult.getOutputFiles(0),
-          cachedActionResult.cacheName().equals("disk") ? diskTree.get() : null);
+          cachedActionResult.cacheName().equals("disk") ? diskTree.get() : null,
+          actionResult.getExecutionMetadata().getAuxiliaryMetadataList());
     }
     if (!(actionResult.getOutputFilesCount() == 0
         && actionResult.getOutputDirectoriesCount() == 0
