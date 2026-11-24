@@ -15,7 +15,7 @@
 package com.google.devtools.build.lib.cmdline;
 
 import com.google.common.base.CharMatcher;
-import java.util.regex.Pattern;
+import com.google.devtools.build.lib.util.regex.BazelPatterns;
 import javax.annotation.Nullable;
 
 /**
@@ -34,14 +34,6 @@ public final class RepositoryNameValidator {
           .or(CharMatcher.inRange('0', '9'))
           .or(CharMatcher.anyOf("_-.+"))
           .precomputed();
-
-  // Must start with an ASCII letter or digit. Can contain ASCII letters, digits, underscore, dash,
-  // and dot.
-  private static final Pattern VALID_USER_PROVIDED_NAME = Pattern.compile("[a-zA-Z0-9][-.\\w]*$");
-
-  // A valid module name must: 1) begin with a lowercase letter; 2) end with a lowercase letter or a
-  // digit; 3) contain only lowercase letters, digits, or one of '._-'.
-  private static final Pattern VALID_MODULE_NAME = Pattern.compile("[a-z]([a-z0-9._-]*[a-z0-9])?");
 
   private RepositoryNameValidator() {}
 
@@ -75,7 +67,7 @@ public final class RepositoryNameValidator {
    */
   @Nullable
   public static String validateUserProvidedRepoName(String name) {
-    if (!VALID_USER_PROVIDED_NAME.matcher(name).matches()) {
+    if (!BazelPatterns.isUserProvidedRepositoryName(name)) {
       return "valid names may contain only A-Z, a-z, 0-9, '-', '_', '.', and must start with a"
           + " letter or a number";
     }
@@ -87,7 +79,7 @@ public final class RepositoryNameValidator {
    */
   @Nullable
   public static String validateModuleName(String name) {
-    if (!VALID_MODULE_NAME.matcher(name).matches()) {
+    if (!BazelPatterns.isModuleName(name)) {
       return "valid names must 1) only contain lowercase letters (a-z), digits (0-9), dots (.),"
           + " hyphens (-), and underscores (_); 2) begin with a lowercase letter; 3) end with a"
           + " lowercase letter or digit.";
