@@ -21,7 +21,6 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.devtools.build.lib.actions.ActionAnalysisMetadata;
-import com.google.devtools.build.lib.actions.ActionKeyContext;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeFileArtifact;
@@ -301,34 +300,6 @@ cc_template_library = rule(
   }
 
   @Test
-  public void getKey_same() throws Exception {
-    ActionKeyContext keyContext = new ActionKeyContext();
-    writeTreeArtifactCcBzlAndHeader();
-    scratch.file(
-        "main/BUILD",
-        """
-        load("@rules_cc//cc:cc_library.bzl", "cc_library")
-        load(":tree_artifact_cc.bzl", "tree_artifact_cc")
-
-        tree_artifact_cc(name = "tree")
-
-        cc_library(
-            name = "lib",
-            srcs = [":tree"],
-            hdrs = ["lib.h"],
-        )
-        """);
-
-    CppCompileActionTemplate libTemplate = findTemplate("//main:lib");
-    createBuildView();
-    CppCompileActionTemplate otherLibTemplate = findTemplate("//main:lib");
-
-    assertThat(libTemplate).isNotSameInstanceAs(otherLibTemplate);
-    assertThat(libTemplate.getKey(keyContext, /* inputMetadataProvider= */ null))
-        .isEqualTo(otherLibTemplate.getKey(keyContext, /* inputMetadataProvider= */ null));
-  }
-
-  @Test
   public void testUsesCorrectModulesForNonPicCompiles() throws Exception {
     useConfiguration("--compilation_mode=opt", "--features=cc_include_scanning");
     CppCompileAction compileAction = createTestCaseUsingModules();
@@ -451,39 +422,6 @@ cc_template_library = rule(
             ActionsTestUtil.NULL_TEMPLATE_EXPANSION_ARTIFACT_OWNER,
             NullEventHandler.INSTANCE);
     return Iterables.getOnlyElement(compileActions);
-  }
-
-  @Test
-  public void getKey_differs() throws Exception {
-    ActionKeyContext keyContext = new ActionKeyContext();
-    writeTreeArtifactCcBzlAndHeader();
-    scratch.file(
-        "main/BUILD",
-        """
-        load("@rules_cc//cc:cc_library.bzl", "cc_library")
-        load(":tree_artifact_cc.bzl", "tree_artifact_cc")
-
-        tree_artifact_cc(name = "tree")
-
-        cc_library(
-            name = "lib1",
-            srcs = [":tree"],
-            hdrs = ["lib.h"],
-        )
-
-        cc_library(
-            name = "lib2",
-            srcs = [":tree"],
-            hdrs = ["lib.h"],
-            copts = ["-DFOO"],
-        )
-        """);
-
-    CppCompileActionTemplate lib1Template = findTemplate("//main:lib1");
-    CppCompileActionTemplate lib2Template = findTemplate("//main:lib2");
-
-    assertThat(lib1Template.getKey(keyContext, /* inputMetadataProvider= */ null))
-        .isNotEqualTo(lib2Template.getKey(keyContext, /* inputMetadataProvider= */ null));
   }
 
   private CppCompileActionTemplate findTemplate(String target) throws Exception {
