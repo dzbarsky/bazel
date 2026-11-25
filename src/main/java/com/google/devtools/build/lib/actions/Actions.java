@@ -97,14 +97,14 @@ public final class Actions {
       throws InterruptedException {
     if (!(a.getMnemonic().equals(b.getMnemonic())
         // Non-Actions cannot be shared.
-        && a instanceof Action
-        && b instanceof Action)) {
+        && a instanceof Action actionA
+        && b instanceof Action actionB)) {
       return false;
     }
     ActionKeyContext sharingContext = actionKeyContext.forActionSharing();
-    String key = a.getKey(sharingContext, /* inputMetadataProvider= */ null);
+    String key = actionA.getKey(sharingContext, /* inputMetadataProvider= */ null);
     boolean shareable = a.isShareable();
-    if (!key.equals(b.getKey(sharingContext, /* inputMetadataProvider= */ null))
+    if (!key.equals(actionB.getKey(sharingContext, /* inputMetadataProvider= */ null))
         || shareable != b.isShareable()) {
       return false;
     }

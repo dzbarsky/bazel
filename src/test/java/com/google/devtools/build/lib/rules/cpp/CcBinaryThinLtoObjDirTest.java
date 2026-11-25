@@ -2313,8 +2313,6 @@ public class CcBinaryThinLtoObjDirTest extends BuildViewTestCase {
     assertThat(action1.getArguments()).isEqualTo(action2.getArguments());
     assertThat(action1.getPathMapper().map(action1.getPrimaryOutput().getExecPath()))
         .isEqualTo(action2.getPathMapper().map(action2.getPrimaryOutput().getExecPath()));
-    assertThat(template1.getKey(actionKeyContext, /* inputMetadataProvider= */ null))
-        .isNotEqualTo(template2.getKey(actionKeyContext, /* inputMetadataProvider= */ null));
 
     useConfiguration("--fission=yes", "--features=lto_backend_path_mapping");
     ConfiguredTarget fissionPkg = getConfiguredTarget("//pkg:bin_test");
