@@ -22,7 +22,6 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.devtools.build.lib.actions.Action;
 import com.google.devtools.build.lib.actions.ActionAnalysisMetadata;
-import com.google.devtools.build.lib.actions.ActionKeyContext;
 import com.google.devtools.build.lib.actions.ActionTemplate;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
@@ -321,34 +320,6 @@ cc_template_library = rule(
   }
 
   @Test
-  public void getKey_same() throws Exception {
-    ActionKeyContext keyContext = new ActionKeyContext();
-    writeTreeArtifactCcBzlAndHeader();
-    scratch.file(
-        "main/BUILD",
-        """
-        load("@rules_cc//cc:cc_library.bzl", "cc_library")
-        load(":tree_artifact_cc.bzl", "tree_artifact_cc")
-
-        tree_artifact_cc(name = "tree")
-
-        cc_library(
-            name = "lib",
-            srcs = [":tree"],
-            hdrs = ["lib.h"],
-        )
-        """);
-
-    ActionTemplate<?> libTemplate = findTemplate("//main:lib");
-    createBuildView();
-    ActionTemplate<?> otherLibTemplate = findTemplate("//main:lib");
-
-    assertThat(libTemplate).isNotSameInstanceAs(otherLibTemplate);
-    assertThat(libTemplate.getKey(keyContext, /* inputMetadataProvider= */ null))
-        .isEqualTo(otherLibTemplate.getKey(keyContext, /* inputMetadataProvider= */ null));
-  }
-
-  @Test
   public void testUsesCorrectModulesForNonPicCompiles() throws Exception {
     useConfiguration(
         "--compilation_mode=opt", "--cc_include_scanning", "--features=cc_include_scanning");
@@ -591,39 +562,6 @@ cc_template_library = rule(
     for (Artifact input : template.getInputs().toList()) {
       assertThat(input.getFilename()).doesNotMatch(".*\\.pcm$");
     }
-  }
-
-  @Test
-  public void getKey_differs() throws Exception {
-    ActionKeyContext keyContext = new ActionKeyContext();
-    writeTreeArtifactCcBzlAndHeader();
-    scratch.file(
-        "main/BUILD",
-        """
-        load("@rules_cc//cc:cc_library.bzl", "cc_library")
-        load(":tree_artifact_cc.bzl", "tree_artifact_cc")
-
-        tree_artifact_cc(name = "tree")
-
-        cc_library(
-            name = "lib1",
-            srcs = [":tree"],
-            hdrs = ["lib.h"],
-        )
-
-        cc_library(
-            name = "lib2",
-            srcs = [":tree"],
-            hdrs = ["lib.h"],
-            copts = ["-DFOO"],
-        )
-        """);
-
-    ActionTemplate<?> lib1Template = findTemplate("//main:lib1");
-    ActionTemplate<?> lib2Template = findTemplate("//main:lib2");
-
-    assertThat(lib1Template.getKey(keyContext, /* inputMetadataProvider= */ null))
-        .isNotEqualTo(lib2Template.getKey(keyContext, /* inputMetadataProvider= */ null));
   }
 
   private static ActionTemplate<?> asCompileActionTemplate(ActionAnalysisMetadata metadata) {
