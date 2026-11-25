@@ -16,7 +16,7 @@ package com.google.devtools.build.lib.analysis.actions;
 
 
 import com.google.devtools.build.lib.actions.AbstractAction;
-import com.google.devtools.build.lib.actions.ActionAnalysisMetadata;
+import com.google.devtools.build.lib.actions.ActionExecutionMetadata;
 import com.google.devtools.build.lib.actions.ActionKeyContext;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.CommandLineExpansionException;
@@ -42,7 +42,7 @@ public final class PathMappers {
 
   /**
    * Actions that support path mapping should call this method from {@link
-   * ActionAnalysisMetadata#getKey(ActionKeyContext,
+   * ActionExecutionMetadata#getKey(ActionKeyContext,
    * com.google.devtools.build.lib.actions.InputMetadataProvider)}.
    *
    * <p>Compared to {@link #create}, this method does not flatten nested sets and thus can't result
@@ -90,7 +90,7 @@ public final class PathMappers {
    * executed in the analysis phase.
    *
    * <p>Actions calling this method should also call {@link #addToFingerprint} from {@link
-   * ActionAnalysisMetadata#getKey(ActionKeyContext,
+   * ActionExecutionMetadata#getKey(ActionKeyContext,
    * com.google.devtools.build.lib.actions.InputMetadataProvider)} to ensure correct incremental
    * builds.
    *
