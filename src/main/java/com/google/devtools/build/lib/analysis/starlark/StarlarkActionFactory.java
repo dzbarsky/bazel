@@ -426,9 +426,10 @@ public class StarlarkActionFactory implements StarlarkActionFactoryApi {
         }
       }
       case String executable -> {
-        // Normalise if needed and then pass as a String; this keeps the reference when
-        // PathFragment is passed from native to Starlark
-        builder.setExecutableAsString(PathFragment.create(executable).getPathString());
+        // Keep the original string when it is already normalized.
+        String normalizedExecutable = PathFragment.create(executable).getPathString();
+        builder.setExecutableAsString(
+            normalizedExecutable.equals(executable) ? executable : normalizedExecutable);
       }
       case FilesToRunProvider executable -> {
         if (useAutoExecGroups
