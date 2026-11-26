@@ -16,6 +16,7 @@ package com.google.devtools.build.lib.vfs;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
+import static com.google.devtools.build.lib.util.StringEncoding.internalToUnicode;
 import static com.google.devtools.build.lib.util.StringEncoding.unicodeToInternal;
 import static com.google.devtools.build.lib.vfs.PathFragment.EMPTY_FRAGMENT;
 import static com.google.devtools.build.lib.vfs.PathFragment.HIERARCHICAL_COMPARATOR;
@@ -216,6 +217,43 @@ public final class PathFragmentTest {
         assertWithMessage("%s is child of %s", path, parent)
             .that(path.isChildOf(parent))
             .isEqualTo(parent.equals(path.getParentDirectory()));
+      }
+    }
+  }
+
+  @Test
+  public void testCompareToIgnoringCase() {
+    ImmutableList<PathFragment> fragments =
+        Stream.of(
+                "",
+                "a",
+                "A",
+                "ab",
+                "aB",
+                "a/b",
+                "A/b",
+                "a/bc",
+                "a/b-c",
+                "a/B-c",
+                "a-c",
+                "/a/b",
+                "/A/B/c.txt",
+                unicodeToInternal("ä"),
+                unicodeToInternal("Ä"),
+                unicodeToInternal("a/ä/😀"),
+                unicodeToInternal("a/Ä/😀"),
+                unicodeToInternal("a/äb"))
+            .map(PathFragment::create)
+            .collect(toImmutableList());
+    for (PathFragment a : fragments) {
+      for (PathFragment b : fragments) {
+        assertWithMessage("%s vs. %s", a, b)
+            .that(Integer.signum(a.compareToIgnoringCase(b)))
+            .isEqualTo(
+                Integer.signum(
+                    String.CASE_INSENSITIVE_ORDER.compare(
+                        internalToUnicode(a.getPathString()),
+                        internalToUnicode(b.getPathString()))));
       }
     }
   }
