@@ -206,6 +206,22 @@ public final class PathFragmentTest {
   }
 
   @Test
+  public void testIsChildOfMatchesGetParentDirectory() {
+    ImmutableList<PathFragment> fragments =
+        Stream.of("", "a", "ab", "a/b", "a/bc", "ab/c", "a/b/c", "a/b/d", "b/a", "/", "/a", "/ab",
+                "/a/b", "/a/bc", "/b/a")
+            .map(PathFragment::create)
+            .collect(toImmutableList());
+    for (PathFragment parent : fragments) {
+      for (PathFragment path : fragments) {
+        assertWithMessage("%s is child of %s", path, parent)
+            .that(path.isChildOf(parent))
+            .isEqualTo(parent.equals(path.getParentDirectory()));
+      }
+    }
+  }
+
+  @Test
   public void testCompareToIgnoringCase() {
     ImmutableList<PathFragment> fragments =
         Stream.of(
