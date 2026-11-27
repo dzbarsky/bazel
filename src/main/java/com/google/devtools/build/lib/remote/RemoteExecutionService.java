@@ -1001,17 +1001,48 @@ public class RemoteExecutionService {
     }
   }
 
+  private void checkSymlinkInExecRoot(SymlinkMetadata symlink) throws IOException {
+    // Defense-in-depth: ensure the symlink is a strict descendant of the exec root even though
+    // parseActionResultMetadata already confines output paths to declared spawn outputs and
+    // single-segment Tree children.
+    if (!symlink.path().startsWith(execRoot) || symlink.path().equals(execRoot)) {
+      throw new IOException(
+          String.format(
+              "Failed to create symlink %s: the output path escapes the output tree %s",
+              symlink.path(), execRoot));
+    }
+  }
+
+  /**
+   * Creates the symlinks whose targets exist on disk, possibly through other symlinks among them,
+   * and returns the others.
+   */
+  private List<SymlinkMetadata> createSymlinksWithExistingTargets(List<SymlinkMetadata> symlinks)
+      throws IOException {
+    List<SymlinkMetadata> remaining = symlinks;
+    while (!remaining.isEmpty()) {
+      List<SymlinkMetadata> resolvable = new ArrayList<>();
+      List<SymlinkMetadata> unresolvable = new ArrayList<>();
+      for (SymlinkMetadata symlink : remaining) {
+        if (symlink.path().getParentDirectory().getRelative(symlink.target()).exists()) {
+          resolvable.add(symlink);
+        } else {
+          unresolvable.add(symlink);
+        }
+      }
+      if (resolvable.isEmpty()) {
+        break;
+      }
+      // Creating these may make the targets of the others exist.
+      createSymlinks(resolvable);
+      remaining = unresolvable;
+    }
+    return remaining;
+  }
+
   private void createSymlinks(Iterable<SymlinkMetadata> symlinks) throws IOException {
     for (SymlinkMetadata symlink : symlinks) {
-      // Defense-in-depth: ensure the symlink is a strict descendant of the exec root even though
-      // parseActionResultMetadata already confines output paths to declared spawn outputs and
-      // single-segment Tree children.
-      if (!symlink.path().startsWith(execRoot) || symlink.path().equals(execRoot)) {
-        throw new IOException(
-            String.format(
-                "Failed to create symlink %s: the output path escapes the output tree %s",
-                symlink.path(), execRoot));
-      }
+      checkSymlinkInExecRoot(symlink);
       Preconditions.checkNotNull(
               symlink.path().getParentDirectory(),
               "Failed creating directory and parents for %s",
@@ -1574,12 +1605,29 @@ public class RemoteExecutionService {
       }
     }
 
-    Iterable<SymlinkMetadata> symlinks =
-        Iterables.concat(metadata.symlinks(), symlinksInDirectories);
-
     // Create the symbolic links after all downloads are finished, because dangling symlinks
     // might not be supported on all platforms.
-    createSymlinks(symlinks);
+    if (remoteActionFileSystem == null) {
+      createSymlinks(Iterables.concat(metadata.symlinks(), symlinksInDirectories));
+    } else {
+      createSymlinks(metadata.symlinks());
+      // A symlink in an output directory whose target wasn't downloaded would dangle on disk and
+      // make the directory look modified on the next build, so it's only kept in the action
+      // filesystem, just like its target.
+      List<SymlinkMetadata> notCreated = createSymlinksWithExistingTargets(symlinksInDirectories);
+      for (SymlinkMetadata symlink : notCreated) {
+        checkSymlinkInExecRoot(symlink);
+        remoteActionFileSystem.injectRemoteSymlink(symlink.path().asFragment(), symlink.target());
+      }
+      // Symlinks that dangle in the action filesystem as well are still created on disk.
+      List<SymlinkMetadata> dangling = new ArrayList<>();
+      for (SymlinkMetadata symlink : notCreated) {
+        if (!remoteActionFileSystem.getPath(symlink.path().asFragment()).exists()) {
+          dangling.add(symlink);
+        }
+      }
+      createSymlinks(dangling);
+    }
 
     if (result.success()) {
       // Check that all mandatory outputs are created.
