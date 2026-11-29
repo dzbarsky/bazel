@@ -366,7 +366,11 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     write("scope/BUILD", "load(':defs.bzl', 'root')", "root(name = 'root')");
     write("queries/BUILD", query);
     String target = consumer ? "//queries:consumer" : "//queries:report";
-    addOptions("--experimental_active_directories=", cacheExecution ? "--build" : "--nobuild");
+    // Exercise ArtifactRoot serialization even when the host's default output root is a constant.
+    addOptions(
+        "--platform_suffix=_custom",
+        "--experimental_active_directories=",
+        cacheExecution ? "--build" : "--nobuild");
     assertUploadSuccess(target);
     getSkyframeExecutor().resetEvaluator();
     addOptions("--build");
@@ -395,11 +399,13 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     assertThat(relocated.getActions(0).getFileContents()).doesNotContain(oldRoot);
     assertThat(relocated.getActions(0).getActionKey())
         .isNotEqualTo(original.getActions(0).getActionKey());
-    assertThat(
-            getCommandEnvironment().getRemoteAnalysisCachingEventListener().getCacheHits().stream()
-                .filter(key -> key instanceof ActionLookupKey)
-                .map(key -> ((ActionLookupKey) key).getLabel()))
-        .doesNotContain(parseCanonicalUnchecked(target));
+    var hits =
+        getCommandEnvironment().getRemoteAnalysisCachingEventListener().getCacheHits().stream()
+            .filter(key -> key instanceof ActionLookupKey)
+            .map(key -> ((ActionLookupKey) key).getLabel())
+            .toList();
+    assertThat(hits).contains(parseCanonicalUnchecked("//scope:root"));
+    assertThat(hits).doesNotContain(parseCanonicalUnchecked(target));
   }
 
   @Test
