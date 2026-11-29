@@ -39,6 +39,7 @@ import com.google.devtools.build.lib.vfs.RootedPath;
 import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.devtools.build.skyframe.SkyFunction.Environment;
+import com.google.devtools.build.skyframe.SkyframeLookupResult;
 import java.io.IOException;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -132,6 +133,27 @@ public class RepoRecordedInputTest extends BuildViewTestCase {
     fv = new FileStateValue.SpecialFileStateValue(FileContentsProxy.create(status));
     assertThat(RepoRecordedInput.File.fileValueToMarkerValue(path, fv, true))
         .isEqualTo(expectedDigest);
+  }
+
+  @Test
+  public void changedInputSkipsReadingLaterSpecialFile() throws Exception {
+    var changed = parse("FILE:@@//changed old").orElseThrow();
+    var fifo = parse("FILE:@@//fifo old").orElseThrow();
+    var changedKey = changed.input().getSkyKey(directories);
+    var fifoKey = fifo.input().getSkyKey(directories);
+    var fifoValue =
+        Mockito.spy(new FileStateValue.SpecialFileStateValue(new FileContentsProxy(1, 2, 3)));
+    var env = Mockito.mock(Environment.class);
+    var lookup = Mockito.mock(SkyframeLookupResult.class);
+    when(env.getValuesAndExceptions(Mockito.any())).thenReturn(lookup);
+    when(lookup.get(changedKey)).thenReturn(FileStateValue.NONEXISTENT_FILE_STATE_NODE);
+    when(lookup.get(fifoKey)).thenReturn(fifoValue);
+    when(env.getValue(changedKey)).thenReturn(FileStateValue.NONEXISTENT_FILE_STATE_NODE);
+
+    assertThat(
+            RepoRecordedInput.isAnyValueOutdated(env, directories, ImmutableList.of(changed, fifo)))
+        .hasValue(changed.input().describeChange(changed.value(), "ENOENT"));
+    Mockito.verify(fifoValue, Mockito.never()).realRootedPath(Mockito.any());
   }
 
   @Test

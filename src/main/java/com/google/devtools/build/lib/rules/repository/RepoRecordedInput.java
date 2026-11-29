@@ -29,6 +29,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.common.io.BaseEncoding;
+import com.google.devtools.build.lib.actions.FileStateType;
 import com.google.devtools.build.lib.actions.FileValue;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.cmdline.LabelConstants;
@@ -672,9 +673,9 @@ public abstract sealed class RepoRecordedInput {
         if (recordedInput.input() instanceof File file) {
           var skyKey = file.getSkyKey(directories);
           var fileValue = (FileValue) prefetched.get(skyKey);
+          // Reading a FIFO can block even if an earlier input is already out of date.
           if (fileValue != null
-              && fileValue.exists()
-              && !fileValue.isDirectory()
+              && fileValue.realFileStateValue().getType() == FileStateType.REGULAR_FILE
               && fileValue.realFileStateValue().getDigest() == null) {
             digestTasks.put(file, () -> file.getValue((RootedPath) skyKey.argument(), fileValue));
           }
