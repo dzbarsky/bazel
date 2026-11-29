@@ -126,6 +126,7 @@ public class CommandEnvironment {
   private final Command command;
   private final OptionsParsingResult options;
   private final InvocationPolicy invocationPolicy;
+  @Nullable private byte[] queryRcOptionsDigest;
   private PathPackageLocator packageLocator;
   private final Path workingDirectory;
   private final PathFragment relativeWorkingDirectory;
@@ -515,6 +516,15 @@ public class CommandEnvironment {
 
   public OptionsParsingResult getOptions() {
     return options;
+  }
+
+  void setQueryRcOptionsDigest(@Nullable byte[] digest) {
+    queryRcOptionsDigest = digest;
+  }
+
+  @Nullable
+  public byte[] getQueryRcOptionsDigest() {
+    return queryRcOptionsDigest;
   }
 
   /** {@code --config} definitions for this invocation. */

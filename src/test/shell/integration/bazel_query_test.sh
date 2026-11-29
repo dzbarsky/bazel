@@ -1661,6 +1661,51 @@ function test_generate_hashes() {
     || fail "Expected the hash of //hashes:b to change"
 }
 
+function test_generate_hashes_build_configuration() {
+  mkdir -p hash_config
+  cat > hash_config/flags.bzl <<'EOF'
+def _impl(ctx):
+    return []
+
+string_flag = rule(implementation = _impl, build_setting = config.string(flag = True))
+EOF
+  cat > hash_config/BUILD <<'EOF'
+load(":flags.bzl", "string_flag")
+string_flag(name = "mode", build_setting_default = "default")
+filegroup(name = "target")
+EOF
+  cat > hash_config.rc <<'EOF'
+common:ci --color=no --repo_env=HASH_CONFIG_CONTEXT
+common:ci --//hash_config:mode=before
+query:ci --order_output=auto
+EOF
+  local -a query=(--bazelrc="$PWD/hash_config.rc" query --experimental_generate_hashes
+    --config=ci //hash_config:target)
+  local flag=--experimental_query_hash_build_configuration
+  bazel "${query[@]}" > raw-before 2> "$TEST_log" || fail "Raw query failed"
+  HASH_CONFIG_CONTEXT=base bazel "${query[@]}" "$flag" > before 2> "$TEST_log" \
+    || fail "Configured query failed"
+  expect_log 'Query build configuration digest: [0-9a-f]\{64\}'
+
+  echo '# comment' >> hash_config.rc
+  echo 'common:unused --//hash_config:mode=unused' >> hash_config.rc
+  echo 'build:ci --//hash_config:mode=build_only' >> hash_config.rc
+  echo 'test:ci --define=test_mode=test_only' >> hash_config.rc
+  HASH_CONFIG_CONTEXT=head bazel "${query[@]}" "$flag" > after 2> "$TEST_log" \
+    || fail "Configured query failed"
+  diff before after || fail "An inactive rc change or inherited CI context changed the hash"
+
+  echo 'common:ci --//hash_config:mode=after' >> hash_config.rc
+  bazel "${query[@]}" "$flag" > after-build 2> "$TEST_log" || fail "Configured query failed"
+  cmp -s before after-build && fail "A changed common Starlark flag did not change the hash"
+
+  echo 'query:ci --order_output=no' >> hash_config.rc
+  bazel "${query[@]}" "$flag" > after-test 2> "$TEST_log" || fail "Configured query failed"
+  cmp -s after-build after-test && fail "A changed query flag did not change the hash"
+  bazel "${query[@]}" > raw-after 2> "$TEST_log" || fail "Raw query failed"
+  diff raw-before raw-after || fail "The default query hashes should be unchanged"
+}
+
 function test_generate_hashes_provenance() {
   mkdir -p provenance
   cat > provenance/BUILD <<'EOF'
