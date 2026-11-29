@@ -1706,6 +1706,50 @@ EOF
   diff raw-before raw-after || fail "The default query hashes should be unchanged"
 }
 
+function test_generate_hashes_build_configuration_rc_import() {
+  mkdir -p hash_config
+  echo 'filegroup(name = "target")' > hash_config/BUILD
+  local -a query=(--bazelrc="$PWD/hash_config.rc" query --experimental_generate_hashes
+    --experimental_query_hash_build_configuration //hash_config:target)
+  cat > hash_config.rc <<'EOF'
+query --color=no
+query --order_output=no
+EOF
+  bazel "${query[@]}" > before 2> "$TEST_log" || fail "Query failed"
+
+  echo 'query --order_output=no' > imported.rc
+  cat > hash_config.rc <<'EOF'
+query --color=no
+import %workspace%/imported.rc
+EOF
+  bazel "${query[@]}" > after 2> "$TEST_log" || fail "Query with imported rc failed"
+  diff before after || fail "Moving an option into an import changed the hash"
+}
+
+function test_generate_hashes_build_configuration_platform_priority() {
+  mkdir -p hash_config
+  echo 'filegroup(name = "target")' > hash_config/BUILD
+  echo 'query:ci --noline_terminator_null' > hash_config.rc
+  local platform
+  for platform in linux macos windows freebsd openbsd; do
+    echo "query:$platform --line_terminator_null" >> hash_config.rc
+  done
+  local -a query=(--bazelrc="$PWD/hash_config.rc" query --experimental_generate_hashes
+    --experimental_query_hash_build_configuration //hash_config:target)
+  bazel "${query[@]}" --config=ci --enable_platform_specific_config > platform-last 2> "$TEST_log" \
+    || fail "Query with platform config last failed"
+  bazel "${query[@]}" --enable_platform_specific_config --config=ci > ci-last 2> "$TEST_log" \
+    || fail "Query with ci config last failed"
+
+  python3 - <<'PYTHON' || fail "The hash did not follow the active configs' priority"
+from pathlib import Path
+platform_last = Path("platform-last").read_bytes()
+ci_last = Path("ci-last").read_bytes()
+assert platform_last.endswith(b"\0") and ci_last.endswith(b"\n")
+assert platform_last[:-1] != ci_last[:-1]
+PYTHON
+}
+
 function test_generate_hashes_provenance() {
   mkdir -p provenance
   cat > provenance/BUILD <<'EOF'

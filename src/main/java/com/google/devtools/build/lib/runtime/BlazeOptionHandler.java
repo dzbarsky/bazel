@@ -235,7 +235,9 @@ public final class BlazeOptionHandler {
       // Get all args defined for this command (or "common"), grouped by rc chunk.
       for (RcChunkOfArgs rcArgs : commandToRcArgs.get(commandToParse)) {
         if (queryRcOptions != null && !rcArgs.getRcFile().equals("client")) {
-          queryRcOptions.addString(commandToParse).addStrings(rcArgs.getArgs());
+          for (String arg : rcArgs.getArgs()) {
+            queryRcOptions.addString(commandToParse).addString(arg);
+          }
         }
         if (!rcArgs.getArgs().isEmpty()) {
           String inherited = commandToParse.equals(commandAnnotation.name()) ? "" : "Inherited ";

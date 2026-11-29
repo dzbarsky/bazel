@@ -154,9 +154,17 @@ final class ConfigExpander {
               getPlatformName(),
               rcFileNotesConsumer,
               fallbackData);
-      addToQueryRcDigest(queryRcOptions, expansion);
       ParsedOptionDescription optionToExpand =
           Iterables.getOnlyElement(enablePlatformSpecificConfigDescription.getCanonicalInstances());
+      if (queryRcOptions != null) {
+        // The parser applies this expansion at the priority of --enable_platform_specific_config.
+        long precedingConfigs =
+            expansionAccumulatedValues.keySet().stream()
+                .filter(config -> config.getPriority().compareTo(optionToExpand.getPriority()) < 0)
+                .count();
+        queryRcOptions.addString("platform-config").addLong(precedingConfigs);
+        addToQueryRcDigest(queryRcOptions, expansion);
+      }
       int unparsedArgs = countUnparsedArgs(optionsParser);
       var ignoredArgs =
           optionsParser.parseArgsAsExpansionOfOption(
