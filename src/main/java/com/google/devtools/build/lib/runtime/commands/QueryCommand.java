@@ -229,6 +229,10 @@ public final class QueryCommand extends QueryEnvironmentBasedCommand {
             hashed.setEventHandler(env.getReporter());
             catalog = hashed;
           }
+          byte[] configurationDigest =
+              queryOptions.getQueryHashBuildConfiguration()
+                  ? env.getQueryRcOptionsDigest()
+                  : null;
           BlazeCommandResult failure =
               outputHashes(
                   env,
@@ -238,7 +242,8 @@ public final class QueryCommand extends QueryEnvironmentBasedCommand {
                   queryEnv.getLabelPrinter(),
                   catalog,
                   evaluationNanos,
-                  sortNanos);
+                  sortNanos,
+                  configurationDigest);
           if (failure != null) {
             return Either.ofLeft(failure);
           }
@@ -294,7 +299,8 @@ public final class QueryCommand extends QueryEnvironmentBasedCommand {
       LabelPrinter labelPrinter,
       @Nullable HashOutputFormatter catalog,
       long evaluationNanos,
-      long sortNanos)
+      long sortNanos,
+      @Nullable byte[] configurationDigest)
       throws IOException, InterruptedException {
     ImmutableSet<Label> labels = targets.stream().map(Target::getLabel).collect(toImmutableSet());
     EvaluationContext evaluationContext =
@@ -326,11 +332,18 @@ public final class QueryCommand extends QueryEnvironmentBasedCommand {
             queryOptions.getQueryHashFailureImpact(),
             queryOptions.getQueryBatchDirectRuleHashes(),
             getHashProvenancePath(env, queryOptions),
-            "1".equals(env.getClientEnv().get("BAZEL_QUERY_HASH_PROVENANCE_EDGES")));
+            "1".equals(env.getClientEnv().get("BAZEL_QUERY_HASH_PROVENANCE_EDGES")),
+            configurationDigest);
     CountingOutputStream binary = null;
     if (catalog instanceof StreamedProtoOutputFormatter) {
       binary = new CountingOutputStream(out);
       out = binary;
+    }
+    if (configurationDigest != null) {
+      env.getReporter()
+          .handle(
+              Event.info(
+                  "Query build configuration digest: " + HEX_FORMAT.formatHex(configurationDigest)));
     }
     String lineTerminator = queryOptions.getLineTerminator();
     long writeStart = System.nanoTime();

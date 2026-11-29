@@ -64,9 +64,22 @@ public abstract class QueryOptions extends CommonQueryOptions {
               + " Two targets with equal hashes are expected to build"
               + " the same, given the same Bazel version, build options and host. Edits inside"
               + " fetched external repos that don't cause a refetch, --extra_toolchains and"
-              + " build options are not taken into account; use cquery"
-              + " --experimental_generate_hashes for the latter two.")
+              + " build options are excluded by default. Use"
+              + " --experimental_query_hash_build_configuration for the resolved query rc options,"
+              + " or cquery --experimental_generate_hashes for configured target hashes.")
   public abstract boolean getGenerateHashes();
+
+  @Option(
+      name = "experimental_query_hash_build_configuration",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.QUERY,
+      effectTags = {OptionEffectTag.TERMINAL_OUTPUT, OptionEffectTag.LOADING_AND_ANALYSIS},
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
+      help =
+          "With --experimental_generate_hashes, include the rc options resolved for query and its"
+              + " active --config expansions in each hash. Changes to these options affect all"
+              + " output hashes.")
+  public abstract boolean getQueryHashBuildConfiguration();
 
   @Option(
       name = "experimental_query_batch_direct_rule_hashes",
