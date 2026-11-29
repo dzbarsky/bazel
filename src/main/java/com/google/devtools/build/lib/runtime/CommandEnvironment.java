@@ -128,6 +128,7 @@ public class CommandEnvironment {
   private final Command command;
   private final OptionsParsingResult options;
   private final InvocationPolicy invocationPolicy;
+  @Nullable private byte[] queryRcOptionsDigest;
   private PathPackageLocator packageLocator;
   private final Path workingDirectory;
   private final PathFragment relativeWorkingDirectory;
@@ -531,6 +532,15 @@ public class CommandEnvironment {
 
   public OptionsParsingResult getOptions() {
     return options;
+  }
+
+  void setQueryRcOptionsDigest(@Nullable byte[] digest) {
+    queryRcOptionsDigest = digest;
+  }
+
+  /** Returns the rc digest collected by BlazeOptionHandler for the query command. */
+  public byte[] getQueryRcOptionsDigest() {
+    return checkNotNull(queryRcOptionsDigest);
   }
 
   /** {@code --config} definitions for this invocation. */

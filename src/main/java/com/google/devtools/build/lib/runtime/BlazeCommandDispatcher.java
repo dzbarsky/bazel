@@ -794,6 +794,7 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
         }
       }
       options = optionHandler.getOptionsResult();
+      env.setQueryRcOptionsDigest(optionHandler.finishQueryRcOptionsDigest());
 
       boolean includeResidueInRunBepEvent =
           env.getOptions().getOptions(BuildEventProtocolOptions.class) != null
