@@ -894,22 +894,29 @@ public final class JavaCompileAction extends AbstractAction implements CommandAc
     PathFragment outputRootExecPath = outputDepsProto.getRoot().getExecPath();
     PathFragment[] pathsOnExecutor = new PathFragment[executorJdeps.getDependencyCount()];
     PathFragment[] originalPaths = new PathFragment[pathsOnExecutor.length];
-    boolean resolved = true;
+    boolean needsIndex = false;
     for (int i = 0; i < pathsOnExecutor.length; i++) {
       PathFragment pathOnExecutor = PathFragment.create(executorJdeps.getDependency(i).getPath());
       pathsOnExecutor[i] = pathOnExecutor;
-      if (!resolved || inputMetadataProvider.getInput(pathOnExecutor) != null) {
+      // The provider may also return a source seen by another action. That source's exec path
+      // can be the root-relative path of a generated jar.
+      if (inputMetadataProvider.getInput(pathOnExecutor) instanceof Artifact artifact
+          && !artifact.isSourceArtifact()
+          && artifact.getExecPath().equals(pathOnExecutor)) {
+        originalPaths[i] = pathOnExecutor;
         continue;
       }
       PathFragment underOutputRoot = outputRootExecPath.getRelative(pathOnExecutor);
-      if (inputMetadataProvider.getInput(underOutputRoot) != null) {
+      if (inputMetadataProvider.getInput(underOutputRoot) instanceof Artifact artifact
+          && artifact.getRoot().equals(outputDepsProto.getRoot())
+          && artifact.getExecPath().equals(underOutputRoot)) {
         originalPaths[i] = underOutputRoot;
       } else {
-        resolved = false;
+        needsIndex = true;
       }
     }
 
-    if (!resolved) {
+    if (needsIndex) {
       // For each of the action's generated inputs, revert its mapped or root-relative path back to
       // its original path.
       HashMap<String, PathFragment> mappedToOriginalPath = new HashMap<>();
@@ -934,6 +941,9 @@ public final class JavaCompileAction extends AbstractAction implements CommandAc
         }
       }
       for (int i = 0; i < pathsOnExecutor.length; i++) {
+        if (originalPaths[i] != null) {
+          continue;
+        }
         PathFragment pathOnExecutor = pathsOnExecutor[i];
         PathFragment originalPath = rootRelativeToOriginalPath.get(pathOnExecutor);
         if (originalPath == null && !pathMapper.isNoop()) {

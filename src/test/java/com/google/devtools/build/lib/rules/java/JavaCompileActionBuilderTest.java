@@ -53,6 +53,7 @@ import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.devtools.build.lib.view.proto.Deps;
 import com.google.devtools.build.lib.view.proto.Deps.Dependency.Kind;
@@ -519,7 +520,13 @@ public final class JavaCompileActionBuilderTest extends BuildViewTestCase {
             .setInMemoryOutput(outputDepsProto, executorJdeps.toByteString())
             .build();
 
+    Artifact sourceAtRootRelativePath =
+        ActionsTestUtil.createArtifactWithRootRelativePath(
+            ArtifactRoot.asSourceRoot(Root.fromPath(execRoot)),
+            depRootRelative.getRootRelativePath());
     InputMetadataProvider inputMetadataProvider = mock(InputMetadataProvider.class);
+    when(inputMetadataProvider.getInput(sourceAtRootRelativePath.getExecPath()))
+        .thenReturn(sourceAtRootRelativePath);
     when(inputMetadataProvider.getInput(depRootRelative.getExecPath())).thenReturn(depRootRelative);
     when(inputMetadataProvider.getInput(depExecPath.getExecPath())).thenReturn(depExecPath);
     ActionExecutionContext actionExecutionContext = mock(ActionExecutionContext.class);
@@ -560,6 +567,16 @@ public final class JavaCompileActionBuilderTest extends BuildViewTestCase {
         ActionsTestUtil.createArtifact(outputRoot, "java/com/google/test/libd-hjar.jar");
     Artifact depAdditionalTransitive =
         ActionsTestUtil.createArtifact(outputRoot, "java/com/google/test/libe-hjar.jar");
+    ArtifactRoot otherOutputRoot =
+        ArtifactRoot.asDerivedRoot(
+            execRoot, RootType.OUTPUT, PathFragment.create("blaze-out/other-opt/bin"));
+    Artifact sameJarInOtherConfiguration =
+        ActionsTestUtil.createArtifactWithRootRelativePath(
+            otherOutputRoot, depRootRelative.getRootRelativePath());
+    Artifact sourceAtTransitiveJarPath =
+        ActionsTestUtil.createArtifactWithRootRelativePath(
+            ArtifactRoot.asSourceRoot(Root.fromPath(execRoot)),
+            depAdditionalTransitive.getRootRelativePath());
 
     PathMapper pathMapper =
         execPath -> {
@@ -600,15 +617,19 @@ public final class JavaCompileActionBuilderTest extends BuildViewTestCase {
     ActionExecutionContext actionExecutionContext = mock(ActionExecutionContext.class);
     when(actionExecutionContext.getInputPath(outputDepsProto))
         .thenReturn(fs.getPath("/nonexistent"));
-    when(actionExecutionContext.getInputMetadataProvider())
-        .thenReturn(mock(InputMetadataProvider.class));
+    InputMetadataProvider inputMetadataProvider = mock(InputMetadataProvider.class);
+    when(inputMetadataProvider.getInput(depRootRelative.getExecPath())).thenReturn(depRootRelative);
+    when(inputMetadataProvider.getInput(sourceAtTransitiveJarPath.getExecPath()))
+        .thenReturn(sourceAtTransitiveJarPath);
+    when(actionExecutionContext.getInputMetadataProvider()).thenReturn(inputMetadataProvider);
 
     Deps.Dependencies fullOutputDeps =
         JavaCompileAction.createFullOutputDeps(
             spawnResult,
             outputDepsProto,
             NestedSetBuilder.create(Order.STABLE_ORDER, depRootRelative, depMapped, depUnmapped),
-            NestedSetBuilder.create(Order.STABLE_ORDER, depAdditionalTransitive),
+            NestedSetBuilder.create(
+                Order.STABLE_ORDER, depAdditionalTransitive, sameJarInOtherConfiguration),
             actionExecutionContext,
             pathMapper);
 
@@ -625,7 +646,8 @@ public final class JavaCompileActionBuilderTest extends BuildViewTestCase {
             spawnResult,
             outputDepsProto,
             NestedSetBuilder.create(Order.STABLE_ORDER, depRootRelative, depMapped, depUnmapped),
-            NestedSetBuilder.create(Order.STABLE_ORDER, depAdditionalTransitive),
+            NestedSetBuilder.create(
+                Order.STABLE_ORDER, depAdditionalTransitive, sameJarInOtherConfiguration),
             actionExecutionContext,
             PathMapper.NOOP);
 
