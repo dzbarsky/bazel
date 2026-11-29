@@ -108,11 +108,13 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
@@ -946,14 +948,29 @@ public class ActionExecutionFunction implements SkyFunction {
     }
 
     Set<Artifact> directUnknownLeaves = CompactHashSet.create();
-    List<ArtifactNestedSetKey> nonLeafKeys = new ArrayList<>(1);
+    Map<ArtifactNestedSetKey, List<Artifact>> unknownLeavesByNestedSet = new LinkedHashMap<>();
     List<SkyKey> keysToRequest = new ArrayList<>();
+    Consumer<ArtifactNestedSetKey> collectUnknownLeaves =
+        nonLeafKey -> {
+          List<Artifact> unknownLeaves = new ArrayList<>();
+          for (Artifact leaf : nonLeafKey.expandToArtifacts()) {
+            if (state.getKnownDiscoveredInputMetadata(leaf) == null) {
+              unknownLeaves.add(leaf);
+            }
+          }
+          if (!unknownLeaves.isEmpty()) {
+            unknownLeavesByNestedSet.put(nonLeafKey, unknownLeaves);
+            if (!nonLeafKey.equals(schedulingDepsKey)) {
+              keysToRequest.add(nonLeafKey);
+            }
+          }
+        };
     if (schedulingDepsKey != null
         && !discoveredInputs.isSingleton()
         && ArtifactNestedSetKey.create(discoveredInputs).equals(schedulingDepsKey)) {
       // Reuse the already-requested ArtifactNestedSetKey(schedulingDependencies) instead of
       // unwrapping its leaves into individual Skyframe requests.
-      nonLeafKeys.add(schedulingDepsKey);
+      collectUnknownLeaves.accept(schedulingDepsKey);
     } else {
       ArtifactNestedSetKey.visitDirectDeps(
           discoveredInputs,
@@ -968,17 +985,10 @@ public class ActionExecutionFunction implements SkyFunction {
               // No point in requesting mandatory inputs again.
               return;
             }
-            if (nonLeafKey.equals(schedulingDepsKey)) {
-              // Already requested in getInputDepKeys().
-              nonLeafKeys.add(schedulingDepsKey);
-              return;
-            }
-            if (!afterExecution) {
-              // For C++ actions with include scanning, this contains
-              // requiredModules.transitivelyUsed(), which is shared across actions, so it makes
-              // sense to request it using ArtifactNestedSetKey.
-              nonLeafKeys.add(nonLeafKey);
-              keysToRequest.add(nonLeafKey);
+            if (!afterExecution || nonLeafKey.equals(schedulingDepsKey)) {
+              // Request shared input sets only when they contain unknown metadata. The scheduling
+              // dependency key, if present, was already requested by getInputDepKeys().
+              collectUnknownLeaves.accept(nonLeafKey);
               return;
             }
             // After execution, C++ actions have the result of .d file parsing here, which is unique
@@ -993,7 +1003,7 @@ public class ActionExecutionFunction implements SkyFunction {
           });
     }
 
-    if (keysToRequest.isEmpty() && nonLeafKeys.isEmpty()) {
+    if (keysToRequest.isEmpty() && unknownLeavesByNestedSet.isEmpty()) {
       return;
     }
 
@@ -1002,7 +1012,8 @@ public class ActionExecutionFunction implements SkyFunction {
 
     SkyframeLookupResult previouslyRequestedDeps = null;
     List<Artifact> indirectUnknownLeaves = new ArrayList<>();
-    for (ArtifactNestedSetKey nonLeafKey : nonLeafKeys) {
+    for (var entry : unknownLeavesByNestedSet.entrySet()) {
+      ArtifactNestedSetKey nonLeafKey = entry.getKey();
       SkyframeLookupResult lookupResult;
       if (nonLeafKey.equals(schedulingDepsKey)) {
         if (previouslyRequestedDeps == null) {
@@ -1037,11 +1048,7 @@ public class ActionExecutionFunction implements SkyFunction {
               "Unexpected exception type: " + inputException + ", key: " + skyKey, inputException);
         }
       }
-      for (Artifact leaf : nonLeafKey.expandToArtifacts()) {
-        if (state.getKnownDiscoveredInputMetadata(leaf) == null) {
-          indirectUnknownLeaves.add(leaf);
-        }
-      }
+      indirectUnknownLeaves.addAll(entry.getValue());
     }
 
     int totalUnknown = directUnknownLeaves.size() + indirectUnknownLeaves.size();
