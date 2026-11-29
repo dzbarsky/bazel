@@ -307,10 +307,11 @@ public final class RemoteAnalysisCacheFactory {
       BlazeDirectories directories,
       BuildOptions topLevelOptions,
       SettablePlatformConfigurationProvider platformConfigurationProvider) {
-    var roots = ImmutableList.<Root>builder().add(Root.fromPath(directories.getWorkspace()));
-    if (directories.isBlaze()) {
-      roots.add(Root.fromPath(directories.getBlazeExecRoot()));
-    }
+    var roots =
+        ImmutableList.of(
+            Root.fromPath(directories.getWorkspace()),
+            Root.fromPath(
+                directories.isBlaze() ? directories.getBlazeExecRoot() : directories.getExecRoot()));
 
     ImmutableClassToInstanceMap.Builder<Object> serializationDeps =
         ImmutableClassToInstanceMap.builder()
@@ -318,7 +319,7 @@ public final class RemoteAnalysisCacheFactory {
                 ArtifactSerializationContext.class,
                 skyframeExecutor.getSkyframeBuildView().getArtifactFactory()::getSourceArtifact)
             .put(RuleClassProvider.class, ruleClassProvider)
-            .put(RootCodecDependencies.class, new RootCodecDependencies(roots.build()))
+            .put(RootCodecDependencies.class, new RootCodecDependencies(roots))
             .put(PackagePathCodecDependencies.class, skyframeExecutor::getPackagePathEntries)
             // This is needed to determine TargetData for a ConfiguredTarget during serialization.
             .put(PrerequisitePackageFunction.class, skyframeExecutor::getExistingPackage)
