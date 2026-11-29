@@ -99,15 +99,22 @@ public class TimestampBuilderTest extends TimestampBuilderTestCase {
     Artifact first = createSourceFile("first.h");
     Artifact second = createSourceFile("second.h");
     NestedSet<Artifact> shared = asNestedSet(first, second);
+    NestedSet<Artifact> known =
+        asNestedSet(createSourceFile("known1.h"), createSourceFile("known2.h"));
     Artifact one = createDerivedArtifact("one");
     Artifact two = createDerivedArtifact("two");
     Counter executions = new Counter();
     for (Artifact output : ImmutableList.of(one, two)) {
       Artifact unique = createSourceFile(output.getFilename() + ".h");
       NestedSet<Artifact> discovered =
-          NestedSetBuilder.<Artifact>stableOrder().add(unique).addTransitive(shared).build();
+          NestedSetBuilder.<Artifact>stableOrder()
+              .add(unique)
+              .addTransitive(shared)
+              .addTransitive(known)
+              .build();
       registerAction(
-          new SchedulingDependencyDiscoveringAction(executions, emptyNestedSet, discovered, output));
+          new SchedulingDependencyDiscoveringAction(
+              executions, known, emptyNestedSet, discovered, output));
     }
 
     BuilderWithResult builder = recordingBuilder();
@@ -119,6 +126,7 @@ public class TimestampBuilderTest extends TimestampBuilderTestCase {
           .containsAtLeast(
               ArtifactNestedSetKey.create(shared),
               Artifact.key(createSourceArtifact(output.getFilename() + ".h")));
+      assertThat(deps).doesNotContain(ArtifactNestedSetKey.create(known));
       assertThat(deps).containsNoneOf(Artifact.key(first), Artifact.key(second));
     }
 
@@ -466,6 +474,100 @@ public class TimestampBuilderTest extends TimestampBuilderTestCase {
     assertThat(twoExecutions.count).isEqualTo(2);
   }
 
+  /**
+   * Discovered inputs must be requested from Skyframe via the direct children of their nested set,
+   * so that a nested set shared between actions doesn't add an edge per action and input. See
+   * https://github.com/bazelbuild/bazel/issues/32456.
+   */
+  @Test
+  public void discoveredInputs_requestedViaDirectChildren() throws Exception {
+    // Like the scheduling dependencies of a C++ compilation, which contain the headers of the
+    // target itself and the shared nested sets of headers of its dependencies.
+    Artifact ownHeader = createSourceFile("own.h");
+    Artifact depFirst = createSourceFile("dep_first.h");
+    Artifact depSecond = createSourceFile("dep_second.h");
+    NestedSet<Artifact> depHeaders =
+        NestedSetBuilder.create(Order.STABLE_ORDER, depFirst, depSecond);
+    NestedSet<Artifact> schedulingDependencies =
+        NestedSetBuilder.<Artifact>stableOrder().add(ownHeader).addTransitive(depHeaders).build();
+    Artifact oneHeader = createSourceFile("one.h");
+    Artifact oneNestedFirst = createSourceFile("one_nested_first.h");
+    Artifact oneNestedSecond = createSourceFile("one_nested_second.h");
+    NestedSet<Artifact> oneNestedHeaders =
+        NestedSetBuilder.create(Order.STABLE_ORDER, oneNestedFirst, oneNestedSecond);
+    Artifact one = createDerivedArtifact("one");
+    Artifact two = createDerivedArtifact("two");
+    Counter oneExecutions = new Counter();
+    Counter twoExecutions = new Counter();
+    // The discovered inputs of "one" consist of its scheduling dependencies, another nested set and
+    // a single artifact, while those of "two" are exactly its scheduling dependencies.
+    registerAction(
+        new SchedulingDependencyDiscoveringAction(
+            oneExecutions,
+            schedulingDependencies,
+            NestedSetBuilder.<Artifact>stableOrder()
+                .addTransitive(schedulingDependencies)
+                .addTransitive(oneNestedHeaders)
+                .add(oneHeader)
+                .build(),
+            one));
+    registerAction(
+        new SchedulingDependencyDiscoveringAction(twoExecutions, schedulingDependencies, two));
+
+    BuilderWithResult builder = recordingBuilder();
+    buildArtifacts(builder, one, two);
+
+    assertThat(oneExecutions.count).isEqualTo(1);
+    assertThat(twoExecutions.count).isEqualTo(1);
+    ImmutableSet<SkyKey> oneDeps = actionDeps.get(Artifact.key(one));
+    assertThat(oneDeps)
+        .containsAtLeast(
+            ArtifactNestedSetKey.create(schedulingDependencies),
+            ArtifactNestedSetKey.create(oneNestedHeaders),
+            Artifact.key(oneHeader));
+    assertThat(oneDeps)
+        .containsNoneOf(
+            Artifact.key(ownHeader),
+            Artifact.key(depFirst),
+            Artifact.key(depSecond),
+            Artifact.key(oneNestedFirst),
+            Artifact.key(oneNestedSecond));
+    ImmutableSet<SkyKey> twoDeps = actionDeps.get(Artifact.key(two));
+    assertThat(twoDeps).contains(ArtifactNestedSetKey.create(schedulingDependencies));
+    assertThat(twoDeps)
+        .containsNoneOf(
+            Artifact.key(ownHeader),
+            Artifact.key(depFirst),
+            Artifact.key(depSecond),
+            ArtifactNestedSetKey.create(depHeaders));
+
+    // Without the direct edges, a change to a discovered input beneath a nested set must still
+    // invalidate the actions in the same Skyframe graph.
+    modifySourceFile(depFirst);
+    buildArtifacts(builder, one, two);
+    assertThat(oneExecutions.count).isEqualTo(2);
+    assertThat(twoExecutions.count).isEqualTo(2);
+
+    modifySourceFile(ownHeader);
+    buildArtifacts(builder, one, two);
+    assertThat(oneExecutions.count).isEqualTo(3);
+    assertThat(twoExecutions.count).isEqualTo(3);
+
+    modifySourceFile(oneHeader);
+    buildArtifacts(builder, one, two);
+    assertThat(oneExecutions.count).isEqualTo(4);
+    assertThat(twoExecutions.count).isEqualTo(3);
+
+    modifySourceFile(oneNestedSecond);
+    buildArtifacts(builder, one, two);
+    assertThat(oneExecutions.count).isEqualTo(5);
+    assertThat(twoExecutions.count).isEqualTo(3);
+
+    buildArtifacts(builder, one, two);
+    assertThat(oneExecutions.count).isEqualTo(5);
+    assertThat(twoExecutions.count).isEqualTo(3);
+  }
+
   @Test
   public void schedulingDependenciesFromActionCache_notRequestedIndividually() throws Exception {
     // The action cache records discovered derived inputs by exec path and resolves them via
@@ -631,7 +733,16 @@ public class TimestampBuilderTest extends TimestampBuilderTestCase {
         NestedSet<Artifact> schedulingDependencies,
         NestedSet<Artifact> discoveredInputs,
         Artifact output) {
-      super(effect, emptyNestedSet, ImmutableSet.of(output));
+      this(effect, emptyNestedSet, schedulingDependencies, discoveredInputs, output);
+    }
+
+    SchedulingDependencyDiscoveringAction(
+        Runnable effect,
+        NestedSet<Artifact> mandatoryInputs,
+        NestedSet<Artifact> schedulingDependencies,
+        NestedSet<Artifact> discoveredInputs,
+        Artifact output) {
+      super(effect, mandatoryInputs, ImmutableSet.of(output));
       this.schedulingDependencies = schedulingDependencies;
       this.discoveredInputs = discoveredInputs;
     }
