@@ -1029,6 +1029,11 @@ public final class BazelBuildEventServiceModuleTest extends BuildIntegrationTest
     // close() returns the same future on repeated calls. Without the crash deadline the
     // transport finishes normally after the server delay instead of being cancelled.
     assertThat(Iterables.getOnlyElement(getBepTransports()).close().isCancelled()).isTrue();
+
+    // The test runtime stays alive after a crash. The next command must not wait on the
+    // cancelled upload or propagate its CancellationException.
+    buildEventService.setDelayBeforeClosingStream(Duration.ZERO);
+    buildTarget("//foo:gen");
   }
 
   @Test

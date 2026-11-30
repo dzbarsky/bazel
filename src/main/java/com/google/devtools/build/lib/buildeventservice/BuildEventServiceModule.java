@@ -574,6 +574,8 @@ public abstract class BuildEventServiceModule<OptionsT extends BuildEventService
       logger.atSevere().withCause(e).log("Failed to close a build event transport");
     } finally {
       cancelAndResetPendingUploads();
+      // A keep-alive crash still runs afterCommand. Do not register the cancelled closes again.
+      streamer = null;
     }
   }
 
@@ -749,9 +751,9 @@ public abstract class BuildEventServiceModule<OptionsT extends BuildEventService
         logger.atWarning().log("Attempting to close BES streamer after command");
         reporter.handle(Event.warn("BES was not properly closed"));
         forceShutdownBuildEventStreamer(AbortReason.INTERNAL);
+      } else {
+        closeBepTransports();
       }
-
-      closeBepTransports();
 
       if (!Strings.isNullOrEmpty(besOptions.getBesBackend())) {
         constructAndMaybeReportInvocationIdUrl();
