@@ -564,10 +564,13 @@ public abstract class BuildEventServiceModule<OptionsT extends BuildEventService
         // then we can preserve that information in the BEP being uploaded to BES.
         besClosedFuture.get(besOptions.getBesOomFinishUploadTimeout().toMillis(), MILLISECONDS);
       } else {
-        Uninterruptibles.getUninterruptibly(besClosedFuture);
+        // The command slot remains occupied until crash cleanup returns. Use the same budget
+        // as shutdown, even when a transport has a long timeout or no timeout at all.
+        Uninterruptibles.getUninterruptibly(
+            besClosedFuture, getMaxWaitForPreviousInvocation().toMillis(), MILLISECONDS);
       }
     } catch (ExecutionException | TimeoutException | InterruptedException e) {
-      // TimeoutException and InterruptedException only thrown while crashing with OUT_OF_MEMORY.
+      // Only the out-of-memory path can throw InterruptedException.
       logger.atSevere().withCause(e).log("Failed to close a build event transport");
     } finally {
       cancelAndResetPendingUploads();
