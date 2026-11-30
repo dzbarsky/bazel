@@ -457,13 +457,15 @@ class BazelModuleTest(test_base.TestBase):
         '    repo(name = "result")',
         'ext = module_extension(implementation = _ext)',
     ])
-    # Isolate in-memory invalidation from the first write of MODULE.bazel.lock.
-    return ['build', '--nobuild', '--lockfile_mode=off', '@result//:all']
+    # Loading @result forces extension evaluation without fetching toolchains.
+    # Avoid invalidation from the first write of MODULE.bazel.lock.
+    return ['build', '--noanalyze', '--lockfile_mode=off', '@result//:all']
 
   def testRetryFailedExtensionAfterFailedTool(self):
     args = self._setupExtensionWithTool(
         'if result.return_code: fail("tool failed")'
     )
+    _, initial_pid, _ = self.RunBazel(['info', 'server_pid'])
     code, _, stderr = self.RunBazel(args, allow_failure=True)
     self.AssertExitCode(code, 48, stderr)
     self.assertIn('tool failed', '\n'.join(stderr))
@@ -474,6 +476,8 @@ class BazelModuleTest(test_base.TestBase):
         (self.tool_dir / 'calls').read_text().splitlines(),
         ['called', 'called'],
     )
+    _, final_pid, _ = self.RunBazel(['info', 'server_pid'])
+    self.assertEqual(initial_pid, final_pid)
 
   def testHandledToolFailureStaysCached(self):
     args = self._setupExtensionWithTool('pass')
