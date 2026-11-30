@@ -35,6 +35,14 @@ public class ExternalDepsException extends Exception implements DetailedExceptio
   private final Transience transience;
 
   private ExternalDepsException(String message, @Nullable Throwable cause, ExternalDeps.Code code) {
+    this(message, cause, code, Transience.PERSISTENT);
+  }
+
+  private ExternalDepsException(
+      String message,
+      @Nullable Throwable cause,
+      ExternalDeps.Code code,
+      Transience defaultTransience) {
     super(message, cause);
     if (cause instanceof DetailedIOException detailedCause) {
       // A DetailedIOException, e.g. due to a file that is no longer available in the remote
@@ -53,7 +61,7 @@ public class ExternalDepsException extends Exception implements DetailedExceptio
                   .setMessage(message)
                   .setExternalDeps(ExternalDeps.newBuilder().setCode(code).build())
                   .build());
-      transience = Transience.PERSISTENT;
+      transience = defaultTransience;
     }
   }
 
@@ -61,6 +69,12 @@ public class ExternalDepsException extends Exception implements DetailedExceptio
   public static ExternalDepsException withMessage(
       ExternalDeps.Code code, @FormatString String format, Object... args) {
     return new ExternalDepsException(String.format(format, args), null, code);
+  }
+
+  @FormatMethod
+  static ExternalDepsException withMessage(
+      ExternalDeps.Code code, Transience transience, @FormatString String format, Object... args) {
+    return new ExternalDepsException(String.format(format, args), null, code, transience);
   }
 
   @FormatMethod

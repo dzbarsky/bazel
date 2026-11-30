@@ -48,6 +48,7 @@ import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.DetailedIOException;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.skyframe.SkyFunction.Environment;
+import com.google.devtools.build.skyframe.SkyFunctionException.Transience;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Map.Entry;
@@ -236,10 +237,11 @@ final class RegularRunnableExtension implements RunnableExtension {
             env,
             env.getListener());
     ModuleExtensionMetadata moduleExtensionMetadata;
+    ModuleExtensionContext moduleContext =
+        createContext(env, usagesValue, starlarkSemantics, extensionId, facts, bzlLoadValue);
     try (Mutability mu =
             Mutability.create("module extension", usagesValue.getExtensionUniqueName());
-        ModuleExtensionContext moduleContext =
-            createContext(env, usagesValue, starlarkSemantics, extensionId, facts, bzlLoadValue)) {
+        moduleContext) {
       StarlarkThread thread =
           StarlarkThread.create(
               mu,
@@ -303,8 +305,11 @@ final class RegularRunnableExtension implements RunnableExtension {
         // ExternalDepsException events should already have been reported.
         env.getListener().handle(Event.error(e.getInnermostLocation(), e.getMessageWithStack()));
       }
+      // A failed tool may have read inputs that the extension would only have learned
+      // about from successful output. Retry next command, when those inputs may be fixed.
       throw ExternalDepsException.withMessage(
           ExternalDeps.Code.EXTENSION_EVAL_ERROR,
+          moduleContext.hadFailedExecution() ? Transience.TRANSIENT : Transience.PERSISTENT,
           "error evaluating module extension %s",
           extensionId);
     } catch (IOException e) {

@@ -431,6 +431,71 @@ class BazelModuleTest(test_base.TestBase):
         stderr,
     )
 
+  def _setupExtensionWithTool(self, on_result):
+    self.ScratchFile('MODULE.bazel', [
+        'ext = use_extension("//:extension.bzl", "ext")',
+        'use_repo(ext, "result")',
+    ])
+    self.ScratchFile('BUILD')
+    # Only the subprocess sees this input. The extension cannot watch it if
+    # the tool fails before it reports which files it read.
+    self.tool_dir = pathlib.Path(tempfile.mkdtemp(dir=self._temp))
+    tool = self.ScratchFile('tool.py', [
+        'import pathlib, sys',
+        'root = pathlib.Path(sys.argv[1])',
+        'with (root / "calls").open("a") as out:',
+        '    out.write("called\\n")',
+        'sys.exit(not (root / "input").exists())',
+    ])
+    self.ScratchFile('extension.bzl', [
+        'def _repo(ctx):',
+        '    ctx.file("BUILD", "filegroup(name=\'ok\')")',
+        'repo = repository_rule(implementation = _repo)',
+        'def _ext(ctx):',
+        '    result = ctx.execute(%r)' % [sys.executable, tool, str(self.tool_dir)],
+        '    ' + on_result,
+        '    repo(name = "result")',
+        'ext = module_extension(implementation = _ext)',
+    ])
+    # Isolate in-memory invalidation from the first write of MODULE.bazel.lock.
+    return ['build', '--nobuild', '--lockfile_mode=off', '@result//:all']
+
+  def testRetryFailedExtensionAfterFailedTool(self):
+    args = self._setupExtensionWithTool(
+        'if result.return_code: fail("tool failed")'
+    )
+    code, _, stderr = self.RunBazel(args, allow_failure=True)
+    self.AssertExitCode(code, 48, stderr)
+    self.assertIn('tool failed', '\n'.join(stderr))
+    (self.tool_dir / 'input').touch()
+    self.RunBazel(args)
+    self.RunBazel(args)
+    self.assertEqual(
+        (self.tool_dir / 'calls').read_text().splitlines(),
+        ['called', 'called'],
+    )
+
+  def testHandledToolFailureStaysCached(self):
+    args = self._setupExtensionWithTool('pass')
+    self.RunBazel(args)
+    self.RunBazel(args)
+    self.assertEqual(
+        (self.tool_dir / 'calls').read_text().splitlines(),
+        ['called'],
+    )
+
+  def testExtensionErrorAfterSuccessfulToolStaysCached(self):
+    args = self._setupExtensionWithTool('fail("invalid configuration")')
+    (self.tool_dir / 'input').touch()
+    for _ in range(2):
+      code, _, stderr = self.RunBazel(args, allow_failure=True)
+      self.AssertExitCode(code, 48, stderr)
+      self.assertIn('invalid configuration', '\n'.join(stderr))
+    self.assertEqual(
+        (self.tool_dir / 'calls').read_text().splitlines(),
+        ['called'],
+    )
+
   def testDownload(self):
     data_path = self.ScratchFile('data.txt', ['some data'])
     data_url = pathlib.Path(data_path).resolve().as_uri()

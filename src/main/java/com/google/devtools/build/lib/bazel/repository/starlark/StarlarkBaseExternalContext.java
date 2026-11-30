@@ -167,6 +167,7 @@ public abstract class StarlarkBaseExternalContext implements AutoCloseable, Star
   private final ExecutorService executorService;
 
   private boolean wasSuccessful = false;
+  private boolean hadFailedExecution = false;
 
   protected StarlarkBaseExternalContext(
       Path workingDirectory,
@@ -2251,6 +2252,26 @@ Strip the given number of leading components from file paths on extraction. Only
       Sequence<?> arguments, // <String> or <StarlarkPath> or <Label> expected
       StarlarkInt timeoutI,
       Dict<?, ?> uncheckedEnvironment, // <String, Object> expected
+      boolean quiet,
+      String overrideWorkingDirectory,
+      StarlarkThread thread)
+      throws EvalException, RepositoryFunctionException, InterruptedException {
+    var result =
+        executeInternal(
+            arguments, timeoutI, uncheckedEnvironment, quiet, overrideWorkingDirectory, thread);
+    hadFailedExecution |= result.getReturnCode() != 0;
+    return result;
+  }
+
+  /** Whether a subprocess returned a nonzero exit code during this evaluation. */
+  public final boolean hadFailedExecution() {
+    return hadFailedExecution;
+  }
+
+  private StarlarkExecutionResult executeInternal(
+      Sequence<?> arguments,
+      StarlarkInt timeoutI,
+      Dict<?, ?> uncheckedEnvironment,
       boolean quiet,
       String overrideWorkingDirectory,
       StarlarkThread thread)
