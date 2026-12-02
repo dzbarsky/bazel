@@ -1,6 +1,12 @@
 --- a/src/main/native/decompress/zstd_decompress.c
 +++ b/src/main/native/decompress/zstd_decompress.c
-@@ -1027,6 +1027,7 @@
+@@ -991,3 +991,5 @@
+         ip += ZSTD_blockHeaderSize;
+         remainingSrcSize -= ZSTD_blockHeaderSize;
+         RETURN_ERROR_IF(cBlockSize > remainingSrcSize, srcSize_wrong, "");
++        /* An RLE block's compressed size is 1 byte, whatever size it regenerates */
++        RETURN_ERROR_IF(cBlockSize > dctx->fParams.blockSizeMax, corruption_detected, "Block Size Exceeds Maximum");
+@@ -1027,6 +1029,7 @@
              RETURN_ERROR(corruption_detected, "invalid block type");
          }
          FORWARD_IF_ERROR(decodedSize, "Block decompression failure");

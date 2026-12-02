@@ -54,6 +54,13 @@ public class ZstdDecompressingOutputStreamTest {
     assertRejectedAtEverySplit("28b52ffd4000007f0300045a"); // 32 KiB block
   }
 
+  @Test
+  public void zeroWindowLimitsCompressedSizeEvenForEmptyOutput() throws IOException {
+    // An empty RLE block occupies one compressed byte. An empty raw block occupies zero.
+    assertRejectedAtEverySplit("28b52ffd200003000061");
+    assertDecompressesAtEverySplit("28b52ffd2000010000", new byte[0]);
+  }
+
   private static void assertRejectedAtEverySplit(String encoded) throws IOException {
     byte[] frame = HexFormat.of().parseHex(encoded);
     for (int split = 0; split <= frame.length; split++) {

@@ -128,8 +128,9 @@ single_version_override(
 )
 
 # TODO: Remove once zstd-jni includes
-# https://github.com/meta/zstd/commit/c0523aa5f3098bf2f6e9105ee585b0178888f3da and
-# https://github.com/meta/zstd/commit/75aeac489ae35d787dc6ba899f302d3f8dfe3f49.
+# https://github.com/meta/zstd/commit/c0523aa5f3098bf2f6e9105ee585b0178888f3da,
+# https://github.com/meta/zstd/commit/75aeac489ae35d787dc6ba899f302d3f8dfe3f49 and
+# https://github.com/meta/zstd/commit/d5cd7f28b3e397d527fb5d74c14f558b940bdc91.
 single_version_override(
     module_name = "zstd-jni",
     patch_strip = 1,
