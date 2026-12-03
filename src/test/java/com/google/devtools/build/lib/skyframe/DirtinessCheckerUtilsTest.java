@@ -33,7 +33,9 @@ import com.google.devtools.build.lib.skyframe.ExternalFilesHelper.ExternalFileAc
 import com.google.devtools.build.lib.skyframe.SkyValueDirtinessChecker.DirtyResult;
 import com.google.devtools.build.lib.testutil.ManualClock;
 import com.google.devtools.build.lib.testutil.TestConstants;
+import com.google.devtools.build.lib.util.io.TimestampGranularityMonitor;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
+import com.google.devtools.build.lib.vfs.FileStateKey;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
@@ -48,8 +50,11 @@ import com.google.devtools.build.skyframe.SkyValue;
 import com.google.testing.junit.testparameterinjector.TestParameter;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.annotation.Nullable;
 import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -243,6 +248,62 @@ public final class DirtinessCheckerUtilsTest {
                     externalFilesHelper, EnumSet.of(ExternalFilesHelper.FileType.EXTERNAL_REPO))));
 
     assertThat(underTest.getMaxTransitiveSourceVersionForNewValue(key, value)).isNull();
+  }
+
+  @Test
+  public void getApplicableFunctionNames_standardCheckers() {
+    assertThat(new DirtinessCheckerUtils.FileDirtinessChecker().getApplicableFunctionNames())
+        .containsExactly(FileStateKey.FILE_STATE);
+    assertThat(new DirtinessCheckerUtils.DirectoryDirtinessChecker().getApplicableFunctionNames())
+        .containsExactly(SkyFunctions.DIRECTORY_LISTING_STATE);
+    assertThat(createMissingDiffChecker().getApplicableFunctionNames())
+        .containsExactly(FileStateKey.FILE_STATE, SkyFunctions.DIRECTORY_LISTING_STATE);
+    assertThat(
+            new DirtinessCheckerUtils.ExternalDirtinessChecker(
+                    externalFilesHelper, EnumSet.of(ExternalFilesHelper.FileType.EXTERNAL_REPO))
+                .getApplicableFunctionNames())
+        .containsExactly(FileStateKey.FILE_STATE, SkyFunctions.DIRECTORY_LISTING_STATE);
+    assertThat(DirtinessCheckerUtils.createBasicFilesystemDirtinessChecker().getApplicableFunctionNames())
+        .containsExactly(FileStateKey.FILE_STATE, SkyFunctions.DIRECTORY_LISTING_STATE);
+  }
+
+  @Test
+  public void unionDirtinessChecker_applicableFunctionNamesAndDefensiveCopy() {
+    assertThat(new UnionDirtinessChecker(ImmutableList.of()).getApplicableFunctionNames())
+        .isEmpty();
+
+    List<SkyValueDirtinessChecker> checkers = new ArrayList<>();
+    checkers.add(new DirtinessCheckerUtils.FileDirtinessChecker());
+    UnionDirtinessChecker fileOnlyUnion = new UnionDirtinessChecker(checkers);
+    // Mutating the caller's list after construction must not affect the union checker.
+    checkers.add(new DirtinessCheckerUtils.DirectoryDirtinessChecker());
+    assertThat(fileOnlyUnion.getApplicableFunctionNames()).containsExactly(FileStateKey.FILE_STATE);
+    assertThat(fileOnlyUnion.applies(makeInternalRootedPath())).isTrue();
+    assertThat(fileOnlyUnion.applies(DirectoryListingStateValue.key(makeInternalRootedPath())))
+        .isFalse();
+
+    SkyValueDirtinessChecker unknownFunctionChecker =
+        new SkyValueDirtinessChecker() {
+          @Override
+          public boolean applies(SkyKey key) {
+            return false;
+          }
+
+          @Override
+          public SkyValue createNewValue(
+              SkyKey key,
+              SyscallCache syscallCache,
+              @Nullable TimestampGranularityMonitor tsgm) {
+            throw new UnsupportedOperationException();
+          }
+        };
+    assertThat(unknownFunctionChecker.getApplicableFunctionNames()).isNull();
+    assertThat(
+            new UnionDirtinessChecker(
+                    ImmutableList.of(
+                        new DirtinessCheckerUtils.FileDirtinessChecker(), unknownFunctionChecker))
+                .getApplicableFunctionNames())
+        .isNull();
   }
 
   private DirtinessCheckerUtils.MissingDiffDirtinessChecker createMissingDiffChecker() {
