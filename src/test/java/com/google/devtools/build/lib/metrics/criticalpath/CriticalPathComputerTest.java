@@ -17,13 +17,17 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
+import com.google.devtools.build.lib.actions.AbstractAction;
 import com.google.devtools.build.lib.actions.Action;
 import com.google.devtools.build.lib.actions.ActionAnalysisMetadata;
+import com.google.devtools.build.lib.actions.ActionExecutionContext;
+import com.google.devtools.build.lib.actions.ActionResult;
 import com.google.devtools.build.lib.actions.ActionChangePrunedEvent;
 import com.google.devtools.build.lib.actions.ActionCompletionEvent;
 import com.google.devtools.build.lib.actions.ActionKeyContext;
@@ -55,6 +59,9 @@ import com.google.devtools.build.lib.actions.util.ActionsTestUtil.MockAction;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil.NullAction;
 import com.google.devtools.build.lib.clock.BlazeClock;
 import com.google.devtools.build.lib.clock.BlazeClock.NanosToMillisSinceEpochConverter;
+import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
+import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.exec.util.FakeActionInputFileCache;
 import com.google.devtools.build.lib.skyframe.ActionTemplateExpansionValue;
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
@@ -62,6 +69,7 @@ import com.google.devtools.build.lib.skyframe.rewinding.ActionRewoundEvent;
 import com.google.devtools.build.lib.testutil.FoundationTestCase;
 import com.google.devtools.build.lib.testutil.ManualClock;
 import com.google.devtools.build.lib.testutil.TestFileOutErr;
+import com.google.devtools.build.lib.util.Fingerprint;
 import com.google.devtools.build.lib.util.Pair;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
@@ -2036,6 +2044,240 @@ public class CriticalPathComputerTest extends FoundationTestCase {
     computer.actionComplete(
         new ActionCompletionEvent(
             startTime, clock.nanoTime(), action, metadataProvider, null, lookupData));
+  }
+
+
+  private static final class NestedSetAction extends AbstractAction {
+    NestedSetAction(NestedSet<Artifact> inputs, ImmutableSet<Artifact> outputs) {
+      super(ActionsTestUtil.NULL_ACTION_OWNER, inputs, outputs);
+    }
+
+    @Override
+    public String getMnemonic() {
+      return "NestedSetAction";
+    }
+
+    @Override
+    protected void computeKey(
+        ActionKeyContext actionKeyContext,
+        @Nullable InputMetadataProvider inputMetadataProvider,
+        Fingerprint fp) {}
+
+    @Override
+    public ActionResult execute(ActionExecutionContext actionExecutionContext) {
+      return ActionResult.EMPTY;
+    }
+
+    @Override
+    protected String getRawProgressMessage() {
+      return "NestedSetAction " + getPrimaryOutput().getFilename();
+    }
+  }
+
+  private void runAction(Action action, int durationMillis, InputMetadataProvider metadataProvider)
+      throws InterruptedException {
+    long startTime = clock.nanoTime();
+    computer.actionStarted(new ActionStartedEvent(action, startTime));
+    clock.advanceMillis(durationMillis);
+    computer.actionComplete(
+        new ActionCompletionEvent(
+            startTime,
+            clock.nanoTime(),
+            action,
+            metadataProvider,
+            null,
+            ActionsTestUtil.NULL_ACTION_LOOKUP_DATA));
+  }
+
+  @Test
+  public void testActionChangePruned_emptyMapShortCircuitsWithoutGraphLookup() throws Exception {
+    WalkableGraph mockGraph = mock(WalkableGraph.class);
+
+    computer = new CriticalPathComputer(new ActionKeyContext(), mockGraph);
+    computer.actionChangePruned(
+        new ActionChangePrunedEvent(ActionsTestUtil.NULL_ACTION_LOOKUP_DATA, clock.nanoTime()));
+
+    verifyNoInteractions(mockGraph);
+    assertThat(computer.getCriticalPathComponentsMap()).isEmpty();
+    assertThat(computer.aggregate()).isEqualTo(AggregatedCriticalPath.EMPTY);
+  }
+
+  @Test
+  public void testSharedNestedSetDagMemoization() throws Exception {
+    FakeActionInputFileCache cache = new FakeActionInputFileCache();
+    Artifact fastOut = artifact("fast.out");
+    Artifact slowOut = artifact("slow.out");
+    Artifact src = artifact("src.in");
+
+    Action fastAction = new MockAction(ImmutableList.of(), ImmutableSet.of(fastOut));
+    Action slowAction = new MockAction(ImmutableList.of(), ImmutableSet.of(slowOut));
+    runAction(fastAction, 100, cache);
+    runAction(slowAction, 500, cache);
+
+    // Build a shared diamond NestedSet DAG (depth 20) over the same base leaf set.
+    NestedSet<Artifact> level =
+        NestedSetBuilder.<Artifact>stableOrder().add(fastOut).add(slowOut).add(src).build();
+    for (int i = 0; i < 20; i++) {
+      Artifact extra = artifact("extra_" + i + ".in");
+      level =
+          NestedSetBuilder.<Artifact>stableOrder()
+              .addTransitive(level)
+              .addTransitive(level)
+              .add(extra)
+              .build();
+    }
+
+    Action consumer1 = new NestedSetAction(level, ImmutableSet.of(artifact("c1.out")));
+    Action consumer2 = new NestedSetAction(level, ImmutableSet.of(artifact("c2.out")));
+    runAction(consumer1, 200, cache);
+    runAction(consumer2, 300, cache);
+
+    // Critical path: slowAction (500ms) -> consumer2 (300ms) = 800ms.
+    assertThat(computer.getMaxCriticalPath().getAggregatedElapsedTime())
+        .isEqualTo(Duration.ofMillis(800));
+    AggregatedCriticalPath criticalPath = computer.aggregate();
+    assertThat(criticalPath.components()).hasSize(2);
+    assertActionMatches(consumer2, criticalPath.components().get(0));
+    assertActionMatches(slowAction, criticalPath.components().get(1));
+  }
+
+  @Test
+  public void testSharedNestedSet_overlappingFinishTimesFallsBackToExactScoring() throws Exception {
+    FakeActionInputFileCache cache = new FakeActionInputFileCache();
+    Artifact outA = artifact("a.out");
+    Artifact outB = artifact("b.out");
+    long t0 = clock.nanoTime();
+
+    // Action A: t=0..100ms (aggregated=100ms, finish=100ms).
+    Action actionA = new MockAction(ImmutableList.of(), ImmutableSet.of(outA));
+    runAction(actionA, 100, cache);
+
+    // Action B: t=150..300ms (aggregated=150ms, finish=300ms).
+    clock.advanceMillis(50);
+    Action actionB = new MockAction(ImmutableList.of(), ImmutableSet.of(outB));
+    runAction(actionB, 150, cache);
+
+    NestedSet<Artifact> sharedInputs =
+        NestedSetBuilder.create(Order.STABLE_ORDER, outA, outB);
+
+    // Consumer C1 starts at t=300ms (no overlap with A or B), finishes at t=400ms.
+    // Should pick B (150 + 100 = 250ms) and cache B as the longest component for sharedInputs.
+    Action consumer1 = new NestedSetAction(sharedInputs, ImmutableSet.of(artifact("c1.out")));
+    runAction(consumer1, 100, cache);
+    assertThat(
+            computer
+                .getCriticalPathComponentsMap()
+                .get(consumer1.getPrimaryOutput())
+                .getChild()
+                .getAction())
+        .isSameInstanceAs(actionB);
+
+    // Consumer C2 shares the exact same NestedSet, but started at t=120ms and finished at t=400ms.
+    // Via B: 150 + 280 - (300 - 120) = 250ms (overlap penalty 180ms).
+    // Via A: 100 + 280 - 0 = 380ms (no overlap).
+    // Must fall back and select A (380ms) despite B being cached as the longest component.
+    Action consumer2 = new NestedSetAction(sharedInputs, ImmutableSet.of(artifact("c2.out")));
+    long c2Start = t0 + Duration.ofMillis(120).toNanos();
+    long c2Finish = t0 + Duration.ofMillis(400).toNanos();
+    computer.actionStarted(new ActionStartedEvent(consumer2, c2Start));
+    computer.actionComplete(
+        new ActionCompletionEvent(
+            c2Start, c2Finish, consumer2, cache, null, ActionsTestUtil.NULL_ACTION_LOOKUP_DATA));
+
+    CriticalPathComponent c2Component =
+        computer.getCriticalPathComponentsMap().get(consumer2.getPrimaryOutput());
+    assertThat(c2Component.getChild().getAction()).isSameInstanceAs(actionA);
+    assertThat(c2Component.getAggregatedElapsedTime()).isEqualTo(Duration.ofMillis(380));
+  }
+
+  @Test
+  public void testSharedNestedSet_runningDepNotCached() throws Exception {
+    FakeActionInputFileCache cache = new FakeActionInputFileCache();
+    Artifact outA = artifact("running_a.out");
+    Artifact outB = artifact("done_b.out");
+
+    Action actionA = new MockAction(ImmutableList.of(), ImmutableSet.of(outA));
+    Action actionB = new MockAction(ImmutableList.of(), ImmutableSet.of(outB));
+
+    // Start actionA (still running), complete actionB (100ms).
+    long aStart = clock.nanoTime();
+    computer.actionStarted(new ActionStartedEvent(actionA, aStart));
+    runAction(actionB, 100, cache);
+
+    NestedSet<Artifact> sharedInputs =
+        NestedSetBuilder.create(Order.STABLE_ORDER, outA, outB);
+
+    // Consumer C1 completes while actionA is still running -> picks actionB, must not cache node.
+    Action consumer1 = new NestedSetAction(sharedInputs, ImmutableSet.of(artifact("c1_r.out")));
+    runAction(consumer1, 50, cache);
+    assertThat(
+            computer
+                .getCriticalPathComponentsMap()
+                .get(consumer1.getPrimaryOutput())
+                .getChild()
+                .getAction())
+        .isSameInstanceAs(actionB);
+
+    // Now actionA completes with 500ms total.
+    clock.advanceMillis(350);
+    computer.actionComplete(
+        new ActionCompletionEvent(
+            aStart, clock.nanoTime(), actionA, cache, null, ActionsTestUtil.NULL_ACTION_LOOKUP_DATA));
+
+    // Consumer C2 reuses the exact same NestedSet -> must see actionA (500ms), not stale actionB.
+    Action consumer2 = new NestedSetAction(sharedInputs, ImmutableSet.of(artifact("c2_r.out")));
+    runAction(consumer2, 50, cache);
+    CriticalPathComponent c2Component =
+        computer.getCriticalPathComponentsMap().get(consumer2.getPrimaryOutput());
+    assertThat(c2Component.getChild().getAction()).isSameInstanceAs(actionA);
+    assertThat(c2Component.getAggregatedElapsedTime()).isEqualTo(Duration.ofMillis(550));
+  }
+
+  @Test
+  public void testSharedNestedSet_templateExpansionParentUpdateInvalidatesCache() throws Exception {
+    TreeArtifact tree =
+        ActionsTestUtil.createTreeArtifactWithGeneratingAction(derivedArtifactRoot, "tree_cache");
+    ActionLookupKey templateKey =
+        ActionTemplateExpansionValue.key(ActionsTestUtil.NULL_ARTIFACT_OWNER, 0);
+
+    TreeFileArtifact child0 = createTemplateExpansionOutput(tree, "file0.txt", templateKey, 0);
+    TreeFileArtifact child1 = createTemplateExpansionOutput(tree, "file1.txt", templateKey, 1);
+    MockAction action0 = new MockAction(ImmutableList.of(), ImmutableSet.of(child0));
+    MockAction action1 = new MockAction(ImmutableList.of(), ImmutableSet.of(child1));
+
+    FakeActionInputFileCache cache = new FakeActionInputFileCache();
+    TreeArtifactValue.Builder treeBuilder = TreeArtifactValue.newBuilder(tree);
+    writeChildAndRegister(treeBuilder, child0, "content0");
+    writeChildAndRegister(treeBuilder, child1, "content1");
+    cache.putTreeArtifact(tree, treeBuilder.build());
+
+    // Complete action0 (100ms): sets tree's longest component to action0.
+    runAction(action0, 100, cache, ActionLookupData.create(templateKey, 0));
+
+    // Shared non-singleton NestedSet referencing child0 (whose parent is tree).
+    NestedSet<Artifact> sharedInputs =
+        NestedSetBuilder.create(Order.STABLE_ORDER, child0, artifact("extra_src.txt"));
+
+    // Consumer C1 completes and populates the NestedSet cache with action0 (100ms).
+    Action consumer1 = new NestedSetAction(sharedInputs, ImmutableSet.of(artifact("tc1.out")));
+    runAction(consumer1, 50, cache);
+    assertThat(
+            computer
+                .getCriticalPathComponentsMap()
+                .get(consumer1.getPrimaryOutput())
+                .getAggregatedElapsedTime())
+        .isEqualTo(Duration.ofMillis(150));
+
+    // Complete action1 (400ms): merges parent tree to action1 and invalidates the NestedSet cache.
+    runAction(action1, 400, cache, ActionLookupData.create(templateKey, 1));
+
+    // Consumer C2 reuses sharedInputs -> must pick action1 (400ms) via parent tree.
+    Action consumer2 = new NestedSetAction(sharedInputs, ImmutableSet.of(artifact("tc2.out")));
+    runAction(consumer2, 50, cache);
+    CriticalPathComponent c2Component =
+        computer.getCriticalPathComponentsMap().get(consumer2.getPrimaryOutput());
+    assertThat(c2Component.getChild().getAction()).isSameInstanceAs(action1);
+    assertThat(c2Component.getAggregatedElapsedTime()).isEqualTo(Duration.ofMillis(450));
   }
 
   private static SpawnResult.Builder createSpawnResult() {
