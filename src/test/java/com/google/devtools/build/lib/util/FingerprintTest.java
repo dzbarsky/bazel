@@ -242,4 +242,95 @@ public class FingerprintTest {
     assertThat(new Fingerprint().addCommandLineItem(42).hexDigestAndReset())
         .isEqualTo(new Fingerprint().addString("42").hexDigestAndReset());
   }
+
+  @Test
+  public void emptyFingerprint_digestAndResetAndReuse() {
+    byte[] expectedEmpty = DigestHashFunction.SHA256.newMessageDigest().digest();
+    Fingerprint fp = new Fingerprint();
+    assertThat(fp.getDigestLength()).isEqualTo(expectedEmpty.length);
+    assertThat(fp.digestAndReset()).isEqualTo(expectedEmpty);
+
+    byte[] outBuf = new byte[expectedEmpty.length + 4];
+    fp.digestAndReset(outBuf, 2, expectedEmpty.length);
+    assertThat(java.util.Arrays.copyOfRange(outBuf, 2, 2 + expectedEmpty.length))
+        .isEqualTo(expectedEmpty);
+
+    assertThat(fp.addString("after-empty").hexDigestAndReset())
+        .isEqualTo(new Fingerprint().addString("after-empty").hexDigestAndReset());
+  }
+
+  @Test
+  public void nestedFingerprintsOnSameThread_doNotInterfere() {
+    String largePrefix = "x".repeat(2500);
+    String largeInner = "y".repeat(2500);
+
+    // Reference digests computed sequentially.
+    String expectedOuterShort =
+        new Fingerprint().addString("outer-1").addString("outer-2").hexDigestAndReset();
+    String expectedInnerShort =
+        new Fingerprint(DigestHashFunction.SHA1).addString("inner-short").hexDigestAndReset();
+    String expectedOuterLarge =
+        new Fingerprint().addString(largePrefix).addString("outer-tail").hexDigestAndReset();
+    String expectedInnerLarge =
+        new Fingerprint().addString(largeInner).addInt(99).hexDigestAndReset();
+
+    // Short nested fingerprints (buffered inside CodedOutputStream without mid-stream flush).
+    Fingerprint outerShort = new Fingerprint().addString("outer-1");
+    Fingerprint innerShort = new Fingerprint(DigestHashFunction.SHA1).addString("inner-short");
+    assertThat(innerShort.hexDigestAndReset()).isEqualTo(expectedInnerShort);
+    assertThat(outerShort.addString("outer-2").hexDigestAndReset()).isEqualTo(expectedOuterShort);
+
+    // Large nested fingerprints (flushing mid-stream into MessageDigest).
+    Fingerprint outerLarge = new Fingerprint().addString(largePrefix);
+    Fingerprint innerLarge = new Fingerprint().addString(largeInner).addInt(99);
+    assertThat(innerLarge.hexDigestAndReset()).isEqualTo(expectedInnerLarge);
+    assertThat(outerLarge.addString("outer-tail").hexDigestAndReset()).isEqualTo(expectedOuterLarge);
+  }
+
+  @Test
+  public void abandonedFingerprint_doesNotCorruptSubsequentFingerprints() {
+    String expected = new Fingerprint().addString("clean-value").hexDigestAndReset();
+
+    // Abandon both a short (buffered) and a large (flushed) Fingerprint without digestAndReset().
+    new Fingerprint().addString("abandoned-short");
+    new Fingerprint().addString("z".repeat(4096));
+
+    assertThat(new Fingerprint().addString("clean-value").hexDigestAndReset()).isEqualTo(expected);
+  }
+
+  @Test
+  public void multithreadedConcurrentFingerprints() throws Exception {
+    int threadCount = 8;
+    var latch = new java.util.concurrent.CountDownLatch(threadCount);
+    var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+    var threads = new java.util.ArrayList<Thread>(threadCount);
+    for (int t = 0; t < threadCount; t++) {
+      int tid = t;
+      Thread thread =
+          new Thread(
+              () -> {
+                try {
+                  latch.countDown();
+                  latch.await();
+                  for (int i = 0; i < 200; i++) {
+                    String payload = "thread-" + tid + "-iter-" + i;
+                    byte[] actual = new Fingerprint().addBytes(payload.getBytes(UTF_8)).digestAndReset();
+                    byte[] expected =
+                        DigestHashFunction.SHA256.newMessageDigest().digest(payload.getBytes(UTF_8));
+                    assertThat(actual).isEqualTo(expected);
+                  }
+                } catch (Throwable e) {
+                  failure.compareAndSet(null, e);
+                }
+              });
+      threads.add(thread);
+      thread.start();
+    }
+    for (Thread thread : threads) {
+      thread.join();
+    }
+    if (failure.get() != null) {
+      throw new AssertionError(failure.get());
+    }
+  }
 }

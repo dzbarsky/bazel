@@ -47,6 +47,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -215,6 +216,7 @@ public class ActionCacheChecker {
       OutputPermissions outputPermissions,
       boolean useArchivedTreeArtifacts)
       throws InterruptedException {
+    Collection<Artifact> outputs = action.getOutputs();
     var builder =
         new ActionCache.Entry.Builder(
             actionKey,
@@ -222,9 +224,10 @@ public class ActionCacheChecker {
             effectiveEnvironment,
             actionExecutionSalt,
             outputPermissions,
-            useArchivedTreeArtifacts);
+            useArchivedTreeArtifacts,
+            outputs.size());
 
-    for (Artifact artifact : action.getOutputs()) {
+    for (Artifact artifact : outputs) {
       if (artifact instanceof TreeArtifact treeArtifact) {
         TreeArtifactValue treeMetadata = getCachedTreeMetadata(cachedOutputMetadata, treeArtifact);
         if (treeMetadata == null) {
@@ -249,7 +252,9 @@ public class ActionCacheChecker {
         }
       }
     }
-    for (Artifact artifact : actionInputs.toList()) {
+    ImmutableList<Artifact> inputs = actionInputs.toList();
+    builder.reserveInputFiles(inputs.size());
+    for (Artifact artifact : inputs) {
       FileArtifactValue inputMetadata = getInputMetadataMaybe(inputMetadataProvider, artifact);
       builder.addInputFile(artifact, inputMetadata);
     }
@@ -708,6 +713,7 @@ public class ActionCacheChecker {
       actionKey = action.getKey(actionKeyContext, inputMetadataProvider);
     }
 
+    Collection<Artifact> outputs = action.getOutputs();
     var builder =
         new ActionCache.Entry.Builder(
                 actionKey,
@@ -715,10 +721,11 @@ public class ActionCacheChecker {
                 effectiveEnvironment,
                 actionExecutionSalt,
                 outputPermissions,
-                useArchivedTreeArtifacts)
+                useArchivedTreeArtifacts,
+                outputs.size())
             .setPrunedInputs(action.prunedInputs());
 
-    for (Artifact output : action.getOutputs()) {
+    for (Artifact output : outputs) {
       // Remove old records from the cache if they used different key.
       PathFragment execPath = output.getExecPath();
       if (!key.equals(execPath)) {
@@ -750,7 +757,9 @@ public class ActionCacheChecker {
               ? action.getMandatoryInputs().toSet()
               : ImmutableSet.of();
 
-      for (Artifact input : action.getInputs().toList()) {
+      ImmutableList<Artifact> inputs = action.getInputs().toList();
+      builder.reserveInputFiles(inputs.size());
+      for (Artifact input : inputs) {
         builder.addInputFile(
             input,
             getInputMetadataMaybe(inputMetadataProvider, input),
