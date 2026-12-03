@@ -16,13 +16,21 @@ package com.google.devtools.build.lib.remote.zstd;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
+import com.github.luben.zstd.BufferPool;
 import com.github.luben.zstd.Zstd;
 import com.google.common.io.ByteStreams;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Random;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -198,6 +206,94 @@ public class ZstdCompressingInputStreamTest {
       assertThat(expected.readNBytes(123)).hasLength(123);
       assertThat(actual.skip(123)).isEqualTo(123L);
       assertThat(ByteStreams.toByteArray(actual)).isEqualTo(ByteStreams.toByteArray(expected));
+    }
+  }
+
+  @Test
+  public void bufferPool_acquiredAndReleasedOnEofEarlyCloseAndReadFailure() throws IOException {
+    AtomicInteger gets = new AtomicInteger();
+    AtomicInteger releases = new AtomicInteger();
+    BufferPool trackingPool =
+        new BufferPool() {
+          @Override
+          public ByteBuffer get(int capacity) {
+            gets.incrementAndGet();
+            return ByteBuffer.allocate(capacity);
+          }
+
+          @Override
+          public void release(ByteBuffer buffer) {
+            releases.incrementAndGet();
+          }
+        };
+
+    byte[] data = new byte[64 * 1024];
+    new Random(11).nextBytes(data);
+
+    // Full read to EOF releases buffer cleanly.
+    try (var stream = new ZstdCompressingInputStream(new ByteArrayInputStream(data), trackingPool)) {
+      byte[] compressed = ByteStreams.toByteArray(stream);
+      assertThat(Zstd.decompress(compressed, data.length)).isEqualTo(data);
+    }
+    assertThat(gets.get()).isEqualTo(1);
+    assertThat(releases.get()).isEqualTo(1);
+
+    // Early close before EOF releases buffer cleanly.
+    try (var stream = new ZstdCompressingInputStream(new ByteArrayInputStream(data), trackingPool)) {
+      assertThat(stream.read()).isAtLeast(0);
+    }
+    assertThat(gets.get()).isEqualTo(2);
+    assertThat(releases.get()).isEqualTo(2);
+
+    // Close after source read failure releases buffer cleanly.
+    InputStream failingSource =
+        new InputStream() {
+          @Override
+          public int read() throws IOException {
+            throw new IOException("boom");
+          }
+        };
+    try (var stream = new ZstdCompressingInputStream(failingSource, trackingPool)) {
+      assertThrows(IOException.class, stream::read);
+    }
+    assertThat(gets.get()).isEqualTo(3);
+    assertThat(releases.get()).isEqualTo(3);
+  }
+
+  @Test
+  public void concurrentCompressionAndDecompressionRoundTrip() throws Exception {
+    int threads = 8;
+    int iterations = 16;
+    ExecutorService executor = Executors.newFixedThreadPool(threads);
+    try {
+      List<Future<?>> futures = new ArrayList<>();
+      for (int t = 0; t < threads; t++) {
+        int seed = t + 100;
+        futures.add(
+            executor.submit(
+                () -> {
+                  Random rand = new Random(seed);
+                  for (int i = 0; i < iterations; i++) {
+                    byte[] data = new byte[32 * 1024 + (i * 337)];
+                    rand.nextBytes(data);
+                    byte[] compressed;
+                    try (var zcis = new ZstdCompressingInputStream(new ByteArrayInputStream(data))) {
+                      compressed = ByteStreams.toByteArray(zcis);
+                    }
+                    ByteArrayOutputStream decompressed = new ByteArrayOutputStream();
+                    try (var zdos = new ZstdDecompressingOutputStream(decompressed)) {
+                      zdos.write(compressed);
+                    }
+                    assertThat(decompressed.toByteArray()).isEqualTo(data);
+                  }
+                  return null;
+                }));
+      }
+      for (Future<?> f : futures) {
+        f.get();
+      }
+    } finally {
+      executor.shutdownNow();
     }
   }
 }
