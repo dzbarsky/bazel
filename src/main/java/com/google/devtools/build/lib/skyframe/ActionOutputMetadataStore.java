@@ -577,11 +577,27 @@ final class ActionOutputMetadataStore implements OutputMetadataStore {
     // TODO(bazel-team): consider avoiding a 'stat' here when the symlink target hasn't changed
     // and is a source file (since changes to those are checked separately).
     FileStatus realStat = realPath.statIfFound(Symlinks.NOFOLLOW);
+    var fileArtifactValue =
+        fileArtifactValueFromResolvedTarget(realPath, realStat, xattrProvider, tsgm);
+
+    return FileArtifactStatAndValue.create(pathNoFollow, realPath, statNoFollow, fileArtifactValue);
+  }
+
+  /**
+   * Constructs a {@link FileArtifactValue} for a symlink whose canonical target {@code realPath}
+   * has already been resolved and statted (without following symlinks).
+   */
+  static FileArtifactValue fileArtifactValueFromResolvedTarget(
+      Path realPath,
+      @Nullable FileStatus realStat,
+      XattrProvider xattrProvider,
+      @Nullable TimestampGranularityMonitor tsgm)
+      throws IOException {
     FileStatusWithDigest realStatWithDigest = FileStatusWithDigestAdapter.maybeAdapt(realStat);
     var fileArtifactValue =
         fileArtifactValueFromStat(realPath, realStatWithDigest, xattrProvider, tsgm);
 
-    // If the artifact was materialized in the filesystem as as symlink to another artifact, record
+    // If the artifact was materialized in the filesystem as a symlink to another artifact, record
     // the real path in the metadata so that it can be recreated as such later.
     // See {@link FileArtifactValue#getResolvedPath} for why this is useful.
     // TODO(tjgq): Actually check whether the path matches one of the action inputs. The presence
@@ -592,7 +608,7 @@ final class ActionOutputMetadataStore implements OutputMetadataStore {
               fileArtifactValue, realPath.asFragment());
     }
 
-    return FileArtifactStatAndValue.create(pathNoFollow, realPath, statNoFollow, fileArtifactValue);
+    return fileArtifactValue;
   }
 
   record FileArtifactStatAndValue(

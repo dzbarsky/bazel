@@ -71,6 +71,7 @@ import com.google.devtools.build.lib.util.StringEncoding;
 import com.google.devtools.build.lib.util.io.OutErr;
 import com.google.devtools.build.lib.util.io.TimestampGranularityMonitor;
 import com.google.devtools.build.lib.vfs.BatchStat;
+import com.google.devtools.build.lib.vfs.DelegateFileSystem;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileStateKey;
 import com.google.devtools.build.lib.vfs.FileStatus;
@@ -112,6 +113,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -228,6 +230,9 @@ public final class FilesystemValueCheckerTest {
   private static final class MockFileSystem extends InMemoryFileSystem {
     boolean statThrowsRuntimeException;
     boolean readlinkThrowsIoException;
+    final AtomicInteger resolveSymbolicLinksCalls = new AtomicInteger();
+    final ConcurrentHashMap<PathFragment, AtomicInteger> statIfFoundCounts =
+        new ConcurrentHashMap<>();
 
     MockFileSystem() {
       this(new ManualClock());
@@ -237,12 +242,29 @@ public final class FilesystemValueCheckerTest {
       super(clock, DigestHashFunction.SHA256);
     }
 
+    void resetCounters() {
+      resolveSymbolicLinksCalls.set(0);
+      statIfFoundCounts.clear();
+    }
+
+    int statIfFoundCount(PathFragment path) {
+      AtomicInteger count = statIfFoundCounts.get(path);
+      return count != null ? count.get() : 0;
+    }
+
     @Override
     public FileStatus statIfFound(PathFragment path, boolean followSymlinks) throws IOException {
+      statIfFoundCounts.computeIfAbsent(path, unused -> new AtomicInteger()).incrementAndGet();
       if (statThrowsRuntimeException) {
         throw new RuntimeException("bork");
       }
       return super.statIfFound(path, followSymlinks);
+    }
+
+    @Override
+    public Path resolveSymbolicLinks(PathFragment path) throws IOException {
+      resolveSymbolicLinksCalls.incrementAndGet();
+      return super.resolveSymbolicLinks(path);
     }
 
     @Override
@@ -1685,6 +1707,300 @@ public final class FilesystemValueCheckerTest {
             ModifiedFileSet.EVERYTHING_MODIFIED,
             outputChecker,
             (ignored, ignored2) -> {});
+  }
+
+  @Test
+  public void symlinkWithResolvedPath_cachesCanonicalAncestorsAcrossDanglingRemoteOutputs()
+      throws Exception {
+    fs.getPath("/remote/shared/dir").createDirectoryAndParents();
+    ImmutableMap.Builder<SkyKey, Delta> values = ImmutableMap.builder();
+    List<SkyKey> keys = new ArrayList<>();
+    for (int i = 0; i < 10; i++) {
+      Artifact output = createDerivedArtifact("remote-alias-" + i);
+      Path target =
+          i < 5
+              ? fs.getPath("/remote/shared/dir/file-" + i)
+              : fs.getPath("/remote/shared/dir/missing-sub/deep/file-" + i);
+      output.getPath().createSymbolicLink(target.asFragment());
+      FileArtifactValue metadata =
+          FileArtifactValue.createFromExistingWithResolvedPath(
+              createRemoteMetadata("remote-content-" + i), target.asFragment());
+      SkyKey key = ActionLookupData.create(ACTION_LOOKUP_KEY, i);
+      keys.add(key);
+      values.put(key, actionValueWithMetadata(output, metadata));
+    }
+    differencer.inject(values.buildOrThrow());
+    assertThat(evaluator.evaluate(keys, EVALUATION_OPTIONS).hasError()).isFalse();
+
+    fs.resetCounters();
+    Collection<SkyKey> dirty =
+        new FilesystemValueChecker(
+                /* tsgm= */ null,
+                SyscallCache.NO_CACHE,
+                XattrProviderOverrider.NO_OVERRIDE,
+                /* numThreadsForTesting= */ 1)
+            .getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_ALL,
+                (ignored, ignored2) -> {});
+
+    assertThat(dirty).isEmpty();
+    // Only the root directory needs resolveSymbolicLinks() on a case-sensitive filesystem.
+    assertThat(fs.resolveSymbolicLinksCalls.get()).isAtMost(1);
+    assertThat(fs.statIfFoundCount(PathFragment.create("/remote/shared/dir"))).isEqualTo(1);
+    assertThat(fs.statIfFoundCount(PathFragment.create("/remote/shared/dir/missing-sub")))
+        .isEqualTo(1);
+    // Descendants under a cached missing directory need zero stat calls.
+    assertThat(fs.statIfFoundCount(PathFragment.create("/remote/shared/dir/missing-sub/deep")))
+        .isEqualTo(0);
+  }
+
+  @Test
+  public void symlinkWithResolvedPath_intactLocalTarget_fastPathDetectsCleanAndModified()
+      throws Exception {
+    fs.getPath("/local/shared").createDirectoryAndParents();
+    ImmutableMap.Builder<SkyKey, Delta> values = ImmutableMap.builder();
+    List<SkyKey> keys = new ArrayList<>();
+    List<Artifact> outputs = new ArrayList<>();
+    List<Path> targets = new ArrayList<>();
+    for (int i = 0; i < 5; i++) {
+      Path target = fs.getPath("/local/shared/target-" + i);
+      FileSystemUtils.writeContentAsLatin1(target, "content-" + i);
+      Artifact output = createDerivedArtifact("local-alias-" + i);
+      output.getPath().createSymbolicLink(target.asFragment());
+      FileArtifactValue metadata =
+          FileArtifactValue.createFromExistingWithResolvedPath(
+              FileArtifactValue.createForTesting(target), target.asFragment());
+      SkyKey key = ActionLookupData.create(ACTION_LOOKUP_KEY, i);
+      keys.add(key);
+      outputs.add(output);
+      targets.add(target);
+      values.put(key, actionValueWithMetadata(output, metadata));
+    }
+    differencer.inject(values.buildOrThrow());
+    assertThat(evaluator.evaluate(keys, EVALUATION_OPTIONS).hasError()).isFalse();
+
+    fs.resetCounters();
+    FilesystemValueChecker checker =
+        new FilesystemValueChecker(
+            /* tsgm= */ null,
+            SyscallCache.NO_CACHE,
+            XattrProviderOverrider.NO_OVERRIDE,
+            /* numThreadsForTesting= */ 1);
+    assertThat(
+            checker.getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_ALL,
+                (ignored, ignored2) -> {}))
+        .isEmpty();
+    assertThat(fs.resolveSymbolicLinksCalls.get()).isAtMost(1);
+    assertThat(fs.statIfFoundCount(PathFragment.create("/local/shared"))).isEqualTo(1);
+
+    // 1. Modify target content -> dirty with target's mtime reported.
+    fs.advanceClockMillis(1000);
+    FileSystemUtils.writeContentAsLatin1(targets.get(2), "modified-content-2");
+    long expectedMtime = targets.get(2).getLastModifiedTimeNanos(Symlinks.NOFOLLOW);
+    Map<Artifact, Long> reportedModified = new HashMap<>();
+    assertThat(
+            checker.getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_ALL,
+                (mtime, artifact) -> reportedModified.put(artifact, mtime)))
+        .containsExactly(keys.get(2));
+    assertThat(reportedModified).containsEntry(outputs.get(2), expectedMtime);
+
+    // 2. Replace symlink with a regular file -> falls through and detected as dirty.
+    outputs.get(0).getPath().delete();
+    FileSystemUtils.writeContentAsLatin1(outputs.get(0).getPath(), "different-regular-file");
+
+    // 3. Replace target with a chained symlink to different content -> falls through and dirty.
+    Path chainedTarget = fs.getPath("/local/shared/chained-real");
+    FileSystemUtils.writeContentAsLatin1(chainedTarget, "chained-content");
+    targets.get(1).delete();
+    targets.get(1).createSymbolicLink(chainedTarget.asFragment());
+
+    // 4. Replace target with a symlink cycle -> falls through and detected as dirty.
+    targets.get(3).delete();
+    targets.get(3).createSymbolicLink(targets.get(3).asFragment());
+
+    assertThat(
+            checker.getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_ALL,
+                (ignored, ignored2) -> {}))
+        .containsExactly(keys.get(0), keys.get(1), keys.get(2), keys.get(3));
+
+    // 5. Replace ancestor directory with a symlink pointing to modified content -> detected dirty.
+    fs.getPath("/local/shared").renameTo(fs.getPath("/local/moved"));
+    fs.getPath("/local/shared").createSymbolicLink(fs.getPath("/local/moved").asFragment());
+    FileSystemUtils.writeContentAsLatin1(fs.getPath("/local/moved/target-4"), "moved-modified-4");
+    assertThat(
+            checker.getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_ALL,
+                (ignored, ignored2) -> {}))
+        .containsExactlyElementsIn(keys);
+  }
+
+  @Test
+  public void symlinkWithResolvedPath_caseInsensitiveFs_validatesCanonicalSpellingAndFallsBack()
+      throws Exception {
+    AtomicInteger resolveCalls = new AtomicInteger();
+    FileSystem caseInsensitiveFs =
+        new DelegateFileSystem(fs) {
+          @Override
+          public boolean mayBeCaseOrNormalizationInsensitive() {
+            return true;
+          }
+
+          @Override
+          public Path resolveSymbolicLinks(PathFragment path) throws IOException {
+            resolveCalls.incrementAndGet();
+            if (path.equals(PathFragment.create("/remote/noncanon"))) {
+              return getPath("/remote/NonCanon");
+            }
+            return super.resolveSymbolicLinks(path);
+          }
+        };
+
+    // Case A: Dangling remote symlink under a non-canonical directory spelling must be dirty.
+    caseInsensitiveFs.getPath("/remote/noncanon").createDirectoryAndParents();
+    Path outputRootPath = caseInsensitiveFs.getPath("/execroot");
+    ArtifactRoot outputRoot = ArtifactRoot.asDerivedRoot(outputRootPath, RootType.OUTPUT, "out");
+    Path remoteAliasPath = outputRootPath.getRelative("out/remote-alias");
+    remoteAliasPath.getParentDirectory().createDirectoryAndParents();
+    Path remoteTarget = caseInsensitiveFs.getPath("/remote/noncanon/missing");
+    remoteAliasPath.createSymbolicLink(remoteTarget.asFragment());
+    Artifact remoteOutput = ActionsTestUtil.createArtifact(outputRoot, remoteAliasPath);
+    FileArtifactValue remoteMetadata =
+        FileArtifactValue.createFromExistingWithResolvedPath(
+            createRemoteMetadata("remote-content"), remoteTarget.asFragment());
+
+    // Case B: Intact local target under canonical dirs falls back to general path on case-
+    // insensitive filesystems and correctly evaluates clean vs modified.
+    caseInsensitiveFs.getPath("/local/canon").createDirectoryAndParents();
+    Path localTarget = caseInsensitiveFs.getPath("/local/canon/file");
+    FileSystemUtils.writeContentAsLatin1(localTarget, "local-content");
+    Path localAliasPath = outputRootPath.getRelative("out/local-alias");
+    localAliasPath.createSymbolicLink(localTarget.asFragment());
+    Artifact localOutput = ActionsTestUtil.createArtifact(outputRoot, localAliasPath);
+    FileArtifactValue localMetadata =
+        FileArtifactValue.createFromExistingWithResolvedPath(
+            FileArtifactValue.createForTesting(localTarget), localTarget.asFragment());
+
+    SkyKey remoteKey = ActionLookupData.create(ACTION_LOOKUP_KEY, 0);
+    SkyKey localKey = ActionLookupData.create(ACTION_LOOKUP_KEY, 1);
+    differencer.inject(
+        ImmutableMap.of(
+            remoteKey, actionValueWithMetadata(remoteOutput, remoteMetadata),
+            localKey, actionValueWithMetadata(localOutput, localMetadata)));
+    assertThat(evaluator.evaluate(ImmutableList.of(remoteKey, localKey), EVALUATION_OPTIONS)
+            .hasError())
+        .isFalse();
+
+    resolveCalls.set(0);
+    FilesystemValueChecker checker =
+        new FilesystemValueChecker(
+            /* tsgm= */ null,
+            SyscallCache.NO_CACHE,
+            XattrProviderOverrider.NO_OVERRIDE,
+            /* numThreadsForTesting= */ 1);
+    assertThat(
+            checker.getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_ALL,
+                (ignored, ignored2) -> {}))
+        .containsExactly(remoteKey);
+    assertThat(resolveCalls.get()).isGreaterThan(0);
+
+    // Modifying the local target must be detected via fallback.
+    FileSystemUtils.writeContentAsLatin1(localTarget, "local-content-modified");
+    assertThat(
+            checker.getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_ALL,
+                (ignored, ignored2) -> {}))
+        .containsExactly(remoteKey, localKey);
+  }
+
+  @Test
+  public void getDirtyActionValues_callsForBatchCheckOncePerPass() throws Exception {
+    ImmutableMap.Builder<SkyKey, Delta> values = ImmutableMap.builder();
+    List<SkyKey> keys = new ArrayList<>();
+    for (int i = 0; i < 4; i++) {
+      Artifact output = createDerivedArtifact("remote-" + i);
+      SkyKey key = ActionLookupData.create(ACTION_LOOKUP_KEY, i);
+      keys.add(key);
+      values.put(key, actionValueWithMetadata(output, createRemoteMetadata("content-" + i)));
+    }
+    differencer.inject(values.buildOrThrow());
+    assertThat(evaluator.evaluate(keys, EVALUATION_OPTIONS).hasError()).isFalse();
+
+    AtomicInteger batchFactoryCalls = new AtomicInteger();
+    AtomicInteger outerTrustCalls = new AtomicInteger();
+    AtomicInteger batchTrustCalls = new AtomicInteger();
+    OutputChecker batchChecker =
+        (file, metadata) -> {
+          batchTrustCalls.incrementAndGet();
+          return true;
+        };
+    OutputChecker outerChecker = mock(OutputChecker.class);
+    when(outerChecker.forBatchCheck())
+        .thenAnswer(
+            inv -> {
+              batchFactoryCalls.incrementAndGet();
+              return batchChecker;
+            });
+    when(outerChecker.shouldTrustMetadata(any(), any()))
+        .thenAnswer(
+            inv -> {
+              outerTrustCalls.incrementAndGet();
+              return true;
+            });
+
+    FilesystemValueChecker checker =
+        new FilesystemValueChecker(
+            /* tsgm= */ null,
+            SyscallCache.NO_CACHE,
+            XattrProviderOverrider.NO_OVERRIDE,
+            FSVC_THREADS_FOR_TEST);
+    assertThat(
+            checker.getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                outerChecker,
+                (ignored, ignored2) -> {}))
+        .isEmpty();
+    assertThat(batchFactoryCalls.get()).isEqualTo(1);
+    assertThat(outerTrustCalls.get()).isEqualTo(0);
+    assertThat(batchTrustCalls.get()).isEqualTo(4);
+
+    // An unstubbed mock whose forBatchCheck() returns null must safely fall back to itself.
+    OutputChecker mockChecker = mock(OutputChecker.class);
+    when(mockChecker.shouldTrustMetadata(any(), any())).thenReturn(true);
+    assertThat(
+            checker.getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                mockChecker,
+                (ignored, ignored2) -> {}))
+        .isEmpty();
   }
 
   @Test

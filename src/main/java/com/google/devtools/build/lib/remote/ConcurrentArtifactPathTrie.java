@@ -29,6 +29,9 @@ final class ConcurrentArtifactPathTrie {
   private final ConcurrentSkipListSet<PathFragment> paths =
       new ConcurrentSkipListSet<>(PathFragment.HIERARCHICAL_COMPARATOR);
 
+  // Append-only monotonicity flag allowing O(1) short-circuiting of lookups when empty.
+  private volatile boolean nonEmpty;
+
   /**
    * Adds the given {@link ActionInput} to the trie.
    *
@@ -44,20 +47,26 @@ final class ConcurrentArtifactPathTrie {
         "TreeFileArtifacts should not be added to the trie: %s",
         input);
     paths.add(input.getExecPath());
+    if (!nonEmpty) {
+      nonEmpty = true;
+    }
   }
 
   /** Returns whether the trie contains no artifacts. */
   boolean isEmpty() {
-    return paths.isEmpty();
+    return !nonEmpty;
   }
 
   /** Checks for an artifact itself, excluding files contained in tree artifacts. */
   boolean containsExact(PathFragment execPath) {
-    return paths.contains(execPath);
+    return nonEmpty && paths.contains(execPath);
   }
 
   /** Checks whether the given {@link PathFragment} is contained in an artifact in the trie. */
   boolean contains(PathFragment execPath) {
+    if (!nonEmpty) {
+      return false;
+    }
     // By the invariant of this set, there is at most one prefix of execPath in the set. Since the
     // comparator sorts all children of a path right after the path itself, if such a prefix
     // exists, it must thus sort right before execPath (or be equal to it).

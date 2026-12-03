@@ -24,10 +24,13 @@ import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeFileArtifact;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
+import com.google.devtools.build.lib.actions.OutputChecker;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
+import com.google.devtools.build.lib.clock.Clock;
 import com.google.devtools.build.lib.remote.options.RemoteOutputsMode;
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
+import com.google.devtools.build.lib.testutil.ManualClock;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.PathFragment;
@@ -35,9 +38,11 @@ import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
 import com.google.devtools.common.options.Converters;
 import com.google.devtools.common.options.RegexPatternOption;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import org.junit.Test;
@@ -533,5 +538,103 @@ public class RemoteOutputCheckerTest {
     assertThat(checker.getTreeChildrenToDownload(tree.getExecPath(), treeValue))
         .containsExactlyElementsIn(expected)
         .inOrder();
+  }
+
+  @Test
+  public void forBatchCheck_snapshotsClockOnceAndPreservesDynamicDirectChecks() {
+    var checker = new RemoteOutputChecker("build", RemoteOutputsMode.MINIMAL, ImmutableList.of());
+    // Without a TTL clock, forBatchCheck() returns this directly.
+    assertThat(checker.forBatchCheck()).isSameInstanceAs(checker);
+
+    ManualClock manualClock = new ManualClock();
+    manualClock.advanceMillis(10_000);
+    AtomicInteger nowCalls = new AtomicInteger();
+    Clock countingClock =
+        new Clock() {
+          @Override
+          public long currentTimeMillis() {
+            return manualClock.currentTimeMillis();
+          }
+
+          @Override
+          public long nanoTime() {
+            return manualClock.nanoTime();
+          }
+
+          @Override
+          public Instant now() {
+            nowCalls.incrementAndGet();
+            return manualClock.now();
+          }
+        };
+    checker.setCheckMetadataTtl(countingClock);
+
+    Artifact file = ActionsTestUtil.createArtifact(execRoot, "foo/bar");
+    FileArtifactValue expiresAt15s =
+        FileArtifactValue.createForRemoteFileWithMaterializationData(
+            new byte[] {1, 2, 3},
+            /* size= */ 3,
+            /* locationIndex= */ 1,
+            Instant.ofEpochMilli(15_000),
+            /* inMemoryOutput= */ false);
+    FileArtifactValue expiresAt5s =
+        FileArtifactValue.createForRemoteFileWithMaterializationData(
+            new byte[] {1, 2, 3},
+            /* size= */ 3,
+            /* locationIndex= */ 1,
+            Instant.ofEpochMilli(5_000),
+            /* inMemoryOutput= */ false);
+
+    OutputChecker batchChecker = checker.forBatchCheck();
+    assertThat(nowCalls.get()).isEqualTo(1);
+
+    // Advance the underlying clock past expiresAt15s; batchChecker continues using its snapshot.
+    manualClock.advanceMillis(10_000);
+    assertThat(batchChecker.shouldTrustMetadata(file, expiresAt15s)).isTrue();
+    assertThat(batchChecker.shouldTrustCachedMetadata(file, expiresAt15s)).isTrue();
+    assertThat(batchChecker.shouldTrustMetadata(file, expiresAt5s)).isFalse();
+    assertThat(batchChecker.shouldTrustCachedMetadata(file, expiresAt5s)).isFalse();
+    assertThat(nowCalls.get()).isEqualTo(1);
+
+    // Direct calls continue reading the live clock.
+    assertThat(checker.shouldTrustMetadata(file, expiresAt15s)).isFalse();
+    assertThat(checker.shouldTrustCachedMetadata(file, expiresAt15s)).isFalse();
+    assertThat(nowCalls.get()).isEqualTo(3);
+  }
+
+  @Test
+  public void concurrentArtifactPathTrie_emptyFastPathAndTransitionsToNonEmpty() {
+    var trie = new ConcurrentArtifactPathTrie();
+    var tree = ActionsTestUtil.createTreeArtifactWithGeneratingAction(execRoot, "foo/tree");
+    var file = ActionsTestUtil.createArtifact(execRoot, "foo/other");
+
+    assertThat(trie.isEmpty()).isTrue();
+    assertThat(trie.contains(tree.getExecPath())).isFalse();
+    assertThat(trie.containsExact(tree.getExecPath())).isFalse();
+
+    trie.add(tree);
+
+    assertThat(trie.isEmpty()).isFalse();
+    assertThat(trie.containsExact(tree.getExecPath())).isTrue();
+    assertThat(trie.contains(tree.getExecPath().getRelative("child.txt"))).isTrue();
+    assertThat(trie.containsExact(tree.getExecPath().getRelative("child.txt"))).isFalse();
+    assertThat(trie.contains(file.getExecPath())).isFalse();
+  }
+
+  @Test
+  public void skipDownload_emptyFastPathAndSkipsAfterRegistration() {
+    var checker = new RemoteOutputChecker("build", RemoteOutputsMode.MINIMAL, ImmutableList.of());
+    Artifact kept = ActionsTestUtil.createArtifact(execRoot, "foo/kept");
+    Artifact skipped = ActionsTestUtil.createArtifact(execRoot, "foo/skipped");
+    checker.addOutputToDownload(kept);
+    checker.addOutputToDownload(skipped);
+
+    assertThat(checker.shouldDownloadOutput(kept, REMOTE_METADATA)).isTrue();
+    assertThat(checker.shouldDownloadOutput(skipped, REMOTE_METADATA)).isTrue();
+
+    checker.skipDownload(skipped.getExecPath());
+
+    assertThat(checker.shouldDownloadOutput(kept, REMOTE_METADATA)).isTrue();
+    assertThat(checker.shouldDownloadOutput(skipped, REMOTE_METADATA)).isFalse();
   }
 }
