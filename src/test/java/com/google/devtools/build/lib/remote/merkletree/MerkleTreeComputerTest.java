@@ -77,6 +77,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -705,6 +708,310 @@ public class MerkleTreeComputerTest {
     assertThat(discarded.inputBytes()).isEqualTo(0);
   }
 
+  @Test
+  public void discardMatchesKeep_complexTreeAndHashFunctions() throws Exception {
+    var sourceRoot = ArtifactRoot.asSourceRoot(Root.fromPath(execRoot));
+    var fakeFileCache = new FakeActionInputFileCache();
+    var spawnBuilder = new SpawnBuilder();
+    Set<PathFragment> toolFiles = new HashSet<>();
+
+    // 1. Empty, small, and large (>16KB) files, both tool and non-tool.
+    byte[] largeBytes = new byte[20_000];
+    for (int i = 0; i < largeBytes.length; i++) {
+      largeBytes[i] = (byte) (i * 13 + 7);
+    }
+    var emptyFile = ActionsTestUtil.createArtifact(artifactRoot, "files/empty");
+    emptyFile.getPath().getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContent(emptyFile.getPath(), new byte[0]);
+    fakeFileCache.put(emptyFile, FileArtifactValue.createForTesting(emptyFile));
+    spawnBuilder.withInput(emptyFile);
+
+    var largeToolFile = ActionsTestUtil.createArtifact(artifactRoot, "files/large_tool.bin");
+    FileSystemUtils.writeContent(largeToolFile.getPath(), largeBytes);
+    fakeFileCache.put(largeToolFile, FileArtifactValue.createForTesting(largeToolFile));
+    spawnBuilder.withInput(largeToolFile);
+    toolFiles.add(largeToolFile.getExecPath());
+
+    // 2. Partial prefix siblings (a/b/x, a/bc/y, a/b-c/z, ab/c/w).
+    for (String rel : ImmutableList.of("a/b/x", "a/bc/y", "a/b-c/z", "ab/c/w")) {
+      var art = ActionsTestUtil.createArtifactWithExecPath(sourceRoot, PathFragment.create(rel));
+      art.getPath().getParentDirectory().createDirectoryAndParents();
+      FileSystemUtils.writeContentAsLatin1(art.getPath(), "content-" + rel);
+      fakeFileCache.put(art, FileArtifactValue.createForTesting(art));
+      spawnBuilder.withInput(art);
+    }
+
+    // 3. Deep nesting (>18 levels) to exercise DiscardDirectoryEncoder depth trimming (>16).
+    StringBuilder deepPath = new StringBuilder();
+    for (int i = 0; i < 20; i++) {
+      deepPath.append("d").append(i).append('/');
+    }
+    var deepFile =
+        ActionsTestUtil.createArtifactWithExecPath(
+            sourceRoot, PathFragment.create(deepPath + "leaf.txt"));
+    deepFile.getPath().getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(deepFile.getPath(), "deep-leaf");
+    fakeFileCache.put(deepFile, FileArtifactValue.createForTesting(deepFile));
+    spawnBuilder.withInput(deepFile);
+
+    // 4. Long filename (>128 bytes for multi-byte protobuf length varint).
+    String longName = "long_" + "x".repeat(160) + ".dat";
+    var longFile =
+        ActionsTestUtil.createArtifactWithExecPath(
+            sourceRoot, PathFragment.create("longdir/" + longName));
+    longFile.getPath().getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(longFile.getPath(), "long-name-content");
+    fakeFileCache.put(longFile, FileArtifactValue.createForTesting(longFile));
+    spawnBuilder.withInput(longFile);
+
+    // 5. Non-ASCII UTF-8 names (accented, CJK, emoji) and raw non-UTF-8 Latin-1 internal bytes.
+    for (String unicodeRel :
+        ImmutableList.of("u/café/file.txt", "u/日本語/ファイル", "u/dir_🚀/item")) {
+      var art =
+          ActionsTestUtil.createArtifactWithExecPath(
+              sourceRoot, PathFragment.create(unicodeToInternal(unicodeRel)));
+      art.getPath().getParentDirectory().createDirectoryAndParents();
+      FileSystemUtils.writeContentAsLatin1(art.getPath(), "unicode-" + unicodeRel);
+      fakeFileCache.put(art, FileArtifactValue.createForTesting(art));
+      spawnBuilder.withInput(art);
+    }
+    var invalidUtf8Internal =
+        ActionsTestUtil.createArtifactWithExecPath(
+            sourceRoot, PathFragment.create("u/raw_\u00ff\u00fe/bin_\u0080"));
+    invalidUtf8Internal.getPath().getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(invalidUtf8Internal.getPath(), "raw-bytes");
+    fakeFileCache.put(
+        invalidUtf8Internal, FileArtifactValue.createForTesting(invalidUtf8Internal));
+    spawnBuilder.withInput(invalidUtf8Internal);
+
+    // 6. UnresolvedSymlinkArtifacts (relative, absolute, non-ASCII target, tool symlink).
+    var relSymlink =
+        ActionsTestUtil.createUnresolvedSymlinkArtifact(artifactRoot, "links/rel_link");
+    relSymlink.getPath().getParentDirectory().createDirectoryAndParents();
+    relSymlink.getPath().createSymbolicLink(PathFragment.create("../files/empty"));
+    fakeFileCache.put(relSymlink, FileArtifactValue.createForUnresolvedSymlink(relSymlink));
+    spawnBuilder.withInput(relSymlink);
+
+    var absToolSymlink =
+        ActionsTestUtil.createUnresolvedSymlinkArtifact(artifactRoot, "links/abs_tool_link");
+    absToolSymlink
+        .getPath()
+        .createSymbolicLink(PathFragment.create(unicodeToInternal("/opt/ツール/bin")));
+    fakeFileCache.put(
+        absToolSymlink, FileArtifactValue.createForUnresolvedSymlink(absToolSymlink));
+    spawnBuilder.withInput(absToolSymlink);
+    toolFiles.add(absToolSymlink.getExecPath());
+
+    // 7. VirtualActionInputs (tool and non-tool).
+    var virtualInput =
+        ActionsTestUtil.createVirtualActionInput("virtual/params.txt", "virtual payload");
+    var virtualTool =
+        ActionsTestUtil.createVirtualActionInput("virtual/tool_params.txt", "virtual tool payload");
+    spawnBuilder.withInputs(virtualInput, virtualTool);
+    toolFiles.add(virtualTool.getExecPath());
+
+    // 8. TreeArtifact input (regular + tool) and EmptyInputDirectory (tree artifact output).
+    var treeArtifact =
+        ActionsTestUtil.createTreeArtifactWithGeneratingAction(artifactRoot, "trees/non_tool_tree");
+    treeArtifact.getPath().createDirectoryAndParents();
+    var treeBuilder = TreeArtifactValue.newBuilder(treeArtifact);
+    var treeChild1 = Artifact.TreeFileArtifact.createTreeOutput(treeArtifact, "sub/c1.txt");
+    var treeChild2 = Artifact.TreeFileArtifact.createTreeOutput(treeArtifact, "c2.txt");
+    treeChild1.getPath().getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(treeChild1.getPath(), "tree-c1");
+    FileSystemUtils.writeContentAsLatin1(treeChild2.getPath(), "tree-c2");
+    treeBuilder.putChild(treeChild1, FileArtifactValue.createForTesting(treeChild1));
+    treeBuilder.putChild(treeChild2, FileArtifactValue.createForTesting(treeChild2));
+    fakeFileCache.putTreeArtifact(treeArtifact, treeBuilder.build());
+    spawnBuilder.withInput(treeArtifact);
+
+    var toolTree =
+        ActionsTestUtil.createTreeArtifactWithGeneratingAction(artifactRoot, "trees/tool_tree");
+    toolTree.getPath().createDirectoryAndParents();
+    var toolTreeBuilder = TreeArtifactValue.newBuilder(toolTree);
+    var toolTreeChild = Artifact.TreeFileArtifact.createTreeOutput(toolTree, "bin/helper");
+    toolTreeChild.getPath().getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(toolTreeChild.getPath(), "helper-bin");
+    toolTreeBuilder.putChild(toolTreeChild, FileArtifactValue.createForTesting(toolTreeChild));
+    fakeFileCache.putTreeArtifact(toolTree, toolTreeBuilder.build());
+    spawnBuilder.withInput(toolTree);
+    toolFiles.add(toolTree.getExecPath());
+
+    var outputTreeDir =
+        ActionsTestUtil.createTreeArtifactWithGeneratingAction(artifactRoot, "empty_out/dir");
+    spawnBuilder.withOutput(outputTreeDir);
+
+    // 9. RunfilesArtifact.
+    var runfile = ActionsTestUtil.createArtifact(artifactRoot, "rf/data.txt");
+    runfile.getPath().getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(runfile.getPath(), "runfile-data");
+    fakeFileCache.put(runfile, FileArtifactValue.createForTesting(runfile));
+    var runfilesArtifact =
+        ActionsTestUtil.createRunfilesArtifact(
+            artifactRoot, artifactRoot.getExecPath().getRelative("rf/app.runfiles").getPathString());
+    fakeFileCache.putRunfilesTree(
+        runfilesArtifact,
+        AnalysisTestUtil.createRunfilesTree(
+            runfilesArtifact.getExecPath(), new Runfiles.Builder().addArtifact(runfile).build()));
+    spawnBuilder.withInput(runfilesArtifact);
+
+    // 10. Source directory with a shadowed child file.
+    var srcDir =
+        ActionsTestUtil.createArtifactWithExecPath(sourceRoot, PathFragment.create("srcdir"));
+    srcDir.getPath().createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(srcDir.getPath().getChild("a.txt"), "from-srcdir");
+    FileSystemUtils.writeContentAsLatin1(srcDir.getPath().getChild("b.txt"), "b-from-srcdir");
+    fakeFileCache.put(srcDir, FileArtifactValue.createForTesting(srcDir.getPath()));
+    spawnBuilder.withInput(srcDir);
+
+    var shadowedChild =
+        ActionsTestUtil.createArtifactWithExecPath(
+            sourceRoot, PathFragment.create("srcdir/a.txt"));
+    fakeFileCache.put(shadowedChild, FileArtifactValue.createForTesting(shadowedChild));
+    spawnBuilder.withInput(shadowedChild);
+
+    // 11. Directory whose only file gets scrubbed out (leaving a scrubbed-to-empty subdir).
+    var scrubbedFile =
+        ActionsTestUtil.createArtifactWithExecPath(
+            sourceRoot, PathFragment.create("scrub_me/gone.txt"));
+    scrubbedFile.getPath().getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(scrubbedFile.getPath(), "will-be-scrubbed");
+    fakeFileCache.put(scrubbedFile, FileArtifactValue.createForTesting(scrubbedFile));
+    spawnBuilder.withInput(scrubbedFile);
+
+    var scrubConfig = Files.createTempFile("scrub_complex", ".cfg");
+    Files.writeString(scrubConfig, "rules { transform { omitted_inputs: \"^scrub_me/.*\" } }");
+    var scrubber = Scrubber.parse(scrubConfig.toString());
+    Files.deleteIfExists(scrubConfig);
+
+    // 12. Duplicate input (same digest).
+    spawnBuilder.withInput(emptyFile);
+
+    var spawn = spawnBuilder.build();
+    var toolFileSet = ImmutableSet.copyOf(toolFiles);
+
+    for (DigestHashFunction hashFn : DigestHashFunction.getPossibleHashFunctions()) {
+      var computer = createMerkleTreeComputer(/* uploader= */ null, hashFn);
+      // Run twice on the same thread to verify thread-local encoder state reset & trimming.
+      for (int iter = 0; iter < 2; iter++) {
+        var keep =
+            computer.buildForSpawn(
+                spawn,
+                toolFileSet,
+                scrubber,
+                createSpawnExecutionContext(spawn, fakeFileCache),
+                MerkleTreeComputer.BlobPolicy.KEEP);
+        var discard =
+            computer.buildForSpawn(
+                spawn,
+                toolFileSet,
+                scrubber,
+                createSpawnExecutionContext(spawn, fakeFileCache),
+                MerkleTreeComputer.BlobPolicy.DISCARD);
+
+        assertThat(discard).isInstanceOf(MerkleTree.RootOnly.BlobsDiscarded.class);
+        assertThat(discard.digest()).isEqualTo(keep.digest());
+        assertThat(discard.inputFiles()).isEqualTo(keep.inputFiles());
+        assertThat(discard.inputBytes()).isEqualTo(keep.inputBytes());
+      }
+    }
+  }
+
+  @Test
+  public void discardMatchesKeep_randomizedTrees() throws Exception {
+    var sourceRoot = ArtifactRoot.asSourceRoot(Root.fromPath(execRoot));
+    var computer = createMerkleTreeComputer(/* uploader= */ null, DigestHashFunction.SHA256);
+    var rng = new Random(0xB13_CAFE_1234L);
+    String[] dirSegs = {"a", "ab", "a-b", "b", "c", "dir", "é", "日"};
+
+    for (int trial = 0; trial < 50; trial++) {
+      var fakeFileCache = new FakeActionInputFileCache();
+      var spawnBuilder = new SpawnBuilder();
+      Set<PathFragment> toolFiles = new HashSet<>();
+      Set<String> usedPaths = new HashSet<>();
+
+      int itemCount = 1 + rng.nextInt(30);
+      for (int i = 0; i < itemCount; i++) {
+        int depth = rng.nextInt(7);
+        StringBuilder relBuilder = new StringBuilder();
+        relBuilder.append("t").append(trial);
+        for (int d = 0; d < depth; d++) {
+          relBuilder.append('/').append(dirSegs[rng.nextInt(dirSegs.length)]);
+        }
+        String name = "item_" + i + (rng.nextInt(8) == 0 ? "_é" : "");
+        String relUnicode = relBuilder + "/" + name;
+        String relInternal = unicodeToInternal(relUnicode);
+        if (!usedPaths.add(relInternal)) {
+          continue;
+        }
+        int kind = rng.nextInt(10);
+        boolean isTool = rng.nextInt(4) == 0;
+        if (kind < 6) {
+          // Regular file
+          var art =
+              ActionsTestUtil.createArtifactWithExecPath(
+                  sourceRoot, PathFragment.create(relInternal));
+          art.getPath().getParentDirectory().createDirectoryAndParents();
+          int size = rng.nextInt(5) == 0 ? 0 : (1 + rng.nextInt(256));
+          byte[] data = new byte[size];
+          rng.nextBytes(data);
+          FileSystemUtils.writeContent(art.getPath(), data);
+          fakeFileCache.put(art, FileArtifactValue.createForTesting(art));
+          spawnBuilder.withInput(art);
+          if (isTool) {
+            toolFiles.add(art.getExecPath());
+          }
+        } else if (kind < 8) {
+          // Unresolved symlink
+          var sym =
+              ActionsTestUtil.createUnresolvedSymlinkArtifact(
+                  artifactRoot, relInternal);
+          sym.getPath().getParentDirectory().createDirectoryAndParents();
+          String target = rng.nextBoolean() ? "../target_" + i : unicodeToInternal("/abs/目標_" + i);
+          sym.getPath().createSymbolicLink(PathFragment.create(target));
+          fakeFileCache.put(sym, FileArtifactValue.createForUnresolvedSymlink(sym));
+          spawnBuilder.withInput(sym);
+          if (isTool) {
+            toolFiles.add(sym.getExecPath());
+          }
+        } else if (kind == 8) {
+          // VirtualActionInput
+          var virt = ActionsTestUtil.createVirtualActionInput(relInternal, "virt-" + trial + "-" + i);
+          spawnBuilder.withInput(virt);
+          if (isTool) {
+            toolFiles.add(virt.getExecPath());
+          }
+        } else {
+          // EmptyInputDirectory output
+          var outTree =
+              ActionsTestUtil.createTreeArtifactWithGeneratingAction(artifactRoot, relInternal);
+          spawnBuilder.withOutput(outTree);
+        }
+      }
+
+      var spawn = spawnBuilder.build();
+      var toolFileSet = ImmutableSet.copyOf(toolFiles);
+      var keep =
+          computer.buildForSpawn(
+              spawn,
+              toolFileSet,
+              /* scrubber= */ null,
+              createSpawnExecutionContext(spawn, fakeFileCache),
+              MerkleTreeComputer.BlobPolicy.KEEP);
+      var discard =
+          computer.buildForSpawn(
+              spawn,
+              toolFileSet,
+              /* scrubber= */ null,
+              createSpawnExecutionContext(spawn, fakeFileCache),
+              MerkleTreeComputer.BlobPolicy.DISCARD);
+
+      assertThat(discard.digest()).isEqualTo(keep.digest());
+      assertThat(discard.inputFiles()).isEqualTo(keep.inputFiles());
+      assertThat(discard.inputBytes()).isEqualTo(keep.inputBytes());
+    }
+  }
+
   private static Directory findDirectory(MerkleTree.Uploadable merkleTree, String... pathSegments)
       throws Exception {
     var blobs = merkleTree.blobs();
@@ -757,8 +1064,13 @@ public class MerkleTreeComputerTest {
   }
 
   private MerkleTreeComputer createMerkleTreeComputer(MerkleTreeUploader uploader) {
+    return createMerkleTreeComputer(uploader, DigestHashFunction.SHA256);
+  }
+
+  private MerkleTreeComputer createMerkleTreeComputer(
+      MerkleTreeUploader uploader, DigestHashFunction hashFunction) {
     return new MerkleTreeComputer(
-        new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256),
+        new DigestUtil(SyscallCache.NO_CACHE, hashFunction),
         uploader,
         "buildRequestId",
         "commandId");
