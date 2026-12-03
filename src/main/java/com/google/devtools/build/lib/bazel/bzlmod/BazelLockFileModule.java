@@ -14,8 +14,6 @@
 
 package com.google.devtools.build.lib.bazel.bzlmod;
 
-import static java.nio.charset.StandardCharsets.UTF_8;
-
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -31,10 +29,7 @@ import com.google.devtools.build.lib.runtime.BlazeModule;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
-import com.google.gson.JsonIOException;
-import java.io.BufferedWriter;
 import java.io.IOException;
-import java.io.OutputStreamWriter;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -47,6 +42,7 @@ import javax.annotation.Nullable;
  */
 public class BazelLockFileModule extends BlazeModule {
 
+  private final ModuleExtensionCache moduleExtensionCache = new ModuleExtensionCache();
   private CommandEnvironment env;
   // Reused by afterCommand when tidy --diff has already checked the workspace lockfile.
   @Nullable private LockfileUpdate lockfileUpdate;
@@ -89,10 +85,7 @@ public class BazelLockFileModule extends BlazeModule {
         Thread.startVirtualThread(
             () ->
                 updateHiddenLockfiles(
-                    env.getOutputBase(),
-                    update.usedExtensions(),
-                    update.newExtensions(),
-                    update.oldHiddenLockfiles()));
+                    env.getOutputBase(), update.usedExtensions(), update.newExtensions()));
     try {
       updateLockfile.join();
       updateHiddenLockfile.join();
@@ -113,12 +106,15 @@ public class BazelLockFileModule extends BlazeModule {
     return lockfileUpdate != null && lockfileUpdate.workspaceLockfileNeedsUpdate();
   }
 
+  public ModuleExtensionCache getModuleExtensionCache() {
+    return moduleExtensionCache;
+  }
+
   private record LockfileUpdate(
       BazelLockFileValue oldLockfile,
       BazelLockFileValue newLockfile,
       Set<ModuleExtensionId> usedExtensions,
-      Map<ModuleExtensionId, SingleExtensionValue> newExtensions,
-      Map<ModuleExtensionId, BazelLockFileValue> oldHiddenLockfiles) {
+      Map<ModuleExtensionId, SingleExtensionValue> newExtensions) {
     boolean workspaceLockfileNeedsUpdate() {
       return !newLockfile.equals(oldLockfile);
     }
@@ -166,7 +162,6 @@ public class BazelLockFileModule extends BlazeModule {
     var usedExtensions = depGraphValue.getExtensionUsagesTable().rowKeySet();
     var numExtensions = usedExtensions.size();
     var newExtensions = new HashMap<ModuleExtensionId, SingleExtensionValue>(numExtensions);
-    var oldHiddenLockfiles = new HashMap<ModuleExtensionId, BazelLockFileValue>(numExtensions);
     var combinedFacts = new HashMap<ModuleExtensionId, Facts>(numExtensions);
     combinedFacts.putAll(oldLockfile.getFacts());
     var combinedFactsVersions = new HashMap<ModuleExtensionId, Integer>(numExtensions);
@@ -180,11 +175,6 @@ public class BazelLockFileModule extends BlazeModule {
       var value = (SingleExtensionValue) doneValues.get(SingleExtensionValue.evalKey(extensionId));
       if (value != null) {
         newExtensions.put(extensionId, value);
-        var oldHiddenLockfile =
-            (BazelLockFileValue) doneValues.get(BazelLockFileValue.hiddenKey(extensionId));
-        if (oldHiddenLockfile != null) {
-          oldHiddenLockfiles.put(extensionId, oldHiddenLockfile);
-        }
         combinedFacts.put(extensionId, value.facts());
         combinedFactsVersions.put(extensionId, value.factsVersion());
       }
@@ -218,15 +208,13 @@ public class BazelLockFileModule extends BlazeModule {
               .setFactsVersions(relevantFactsVersions)
               .build();
     }
-    return new LockfileUpdate(
-        oldLockfile, newLockfile, usedExtensions, newExtensions, oldHiddenLockfiles);
+    return new LockfileUpdate(oldLockfile, newLockfile, usedExtensions, newExtensions);
   }
 
-  private static void updateHiddenLockfiles(
+  private void updateHiddenLockfiles(
       Path outputBase,
       Set<ModuleExtensionId> usedExtensions,
-      Map<ModuleExtensionId, SingleExtensionValue> newExtensions,
-      Map<ModuleExtensionId, BazelLockFileValue> oldHiddenLockfiles) {
+      Map<ModuleExtensionId, SingleExtensionValue> newExtensions) {
     Path cacheDirectory = outputBase.getRelative(LabelConstants.MODULE_EXTENSION_CACHE_DIRECTORY);
     try {
       if (!newExtensions.isEmpty()) {
@@ -235,8 +223,7 @@ public class BazelLockFileModule extends BlazeModule {
       for (var entry : newExtensions.entrySet()) {
         var extensionId = entry.getKey();
         var value = entry.getValue();
-        var oldLockfile =
-            oldHiddenLockfiles.getOrDefault(extensionId, BazelLockFileValue.EMPTY_LOCKFILE);
+        var oldLockfile = moduleExtensionCache.read(outputBase, extensionId);
         // These facts must come from an evaluation, never from possibly edited workspace facts.
         var facts = value.facts();
         var newLockfile =
@@ -257,19 +244,23 @@ public class BazelLockFileModule extends BlazeModule {
                         : ImmutableMap.of(extensionId, value.factsVersion()))
                 .build();
         if (!newLockfile.equals(oldLockfile)) {
-          updateLockfile(
-              BazelLockFileFunction.hiddenLockfilePath(outputBase, extensionId), newLockfile);
+          try {
+            moduleExtensionCache.write(outputBase, extensionId, newLockfile);
+          } catch (IOException e) {
+            logger.atSevere().withCause(e).log(
+                "Error updating module extension cache for %s: %s", extensionId, e.getMessage());
+          }
         }
       }
       if (cacheDirectory.exists()) {
         var usedPaths =
             usedExtensions.stream()
                 .filter(id -> !id.isInnate())
-                .map(id -> BazelLockFileFunction.hiddenLockfilePath(outputBase, id))
+                .map(id -> ModuleExtensionCache.hiddenLockfilePath(outputBase, id))
                 .collect(ImmutableSet.toImmutableSet());
         for (Path cacheFile : cacheDirectory.getDirectoryEntries()) {
           if (!usedPaths.contains(cacheFile)) {
-            cacheFile.delete();
+            moduleExtensionCache.delete(cacheFile);
           }
         }
       }
@@ -389,19 +380,8 @@ public class BazelLockFileModule extends BlazeModule {
    */
   @VisibleForTesting
   static void updateLockfile(Path lockfilePath, BazelLockFileValue updatedLockfile) {
-    try (var outputStream = lockfilePath.getOutputStream();
-        var outputStreamWriter = new OutputStreamWriter(outputStream, UTF_8);
-        var writer = new BufferedWriter(outputStreamWriter)) {
-      try {
-        GsonTypeAdapterUtil.LOCKFILE_GSON.toJson(updatedLockfile, writer);
-      } catch (JsonIOException e) {
-        // Gson.toJson(Object, Appendable) documents JsonIOException for writer failures.
-        if (e.getCause() instanceof IOException ioException) {
-          throw ioException;
-        }
-        throw new IOException(e);
-      }
-      writer.append('\n');
+    try {
+      ModuleExtensionCache.writeLockfile(lockfilePath, updatedLockfile);
     } catch (IOException e) {
       logger.atSevere().withCause(e).log(
           "Error while updating MODULE.bazel.lock file: %s", e.getMessage());

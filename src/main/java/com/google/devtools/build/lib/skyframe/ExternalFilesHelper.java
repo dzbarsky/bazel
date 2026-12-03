@@ -347,12 +347,6 @@ public class ExternalFilesHelper {
       if (rootedPath.asPath().startsWith(externalRepoDir)) {
         return FileType.EXTERNAL_REPO;
       }
-      if (rootedPath
-          .asPath()
-          .startsWith(outputBase.getRelative(LabelConstants.MODULE_EXTENSION_CACHE_DIRECTORY))) {
-        // Keep module-resolution metadata current even when output-file checks are disabled.
-        return FileType.EXTERNAL_OTHER;
-      }
       return FileType.OUTPUT;
     }
     return FileType.EXTERNAL_OTHER;

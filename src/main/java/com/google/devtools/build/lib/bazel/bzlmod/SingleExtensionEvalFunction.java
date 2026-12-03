@@ -66,6 +66,7 @@ public class SingleExtensionEvalFunction implements SkyFunction {
   private final BlazeDirectories directories;
   private final Supplier<ImmutableMap<String, String>> repoEnvSupplier;
   private final Supplier<ImmutableMap<String, String>> nonstrictRepoEnvSupplier;
+  private final ModuleExtensionCache moduleExtensionCache;
 
   private double timeoutScaling = 1.0;
   @Nullable private ProcessWrapper processWrapper = null;
@@ -76,9 +77,18 @@ public class SingleExtensionEvalFunction implements SkyFunction {
       BlazeDirectories directories,
       Supplier<ImmutableMap<String, String>> repoEnvSupplier,
       Supplier<ImmutableMap<String, String>> nonstrictRepoEnvSupplier) {
+    this(directories, repoEnvSupplier, nonstrictRepoEnvSupplier, new ModuleExtensionCache());
+  }
+
+  public SingleExtensionEvalFunction(
+      BlazeDirectories directories,
+      Supplier<ImmutableMap<String, String>> repoEnvSupplier,
+      Supplier<ImmutableMap<String, String>> nonstrictRepoEnvSupplier,
+      ModuleExtensionCache moduleExtensionCache) {
     this.directories = directories;
     this.repoEnvSupplier = repoEnvSupplier;
     this.nonstrictRepoEnvSupplier = nonstrictRepoEnvSupplier;
+    this.moduleExtensionCache = moduleExtensionCache;
   }
 
   public void setDownloadManager(DownloadManager downloadManager) {
@@ -183,15 +193,13 @@ public class SingleExtensionEvalFunction implements SkyFunction {
     // Store workspace lockfile facts separately for validation in ERROR mode
     Facts workspaceLockfileFacts = Facts.EMPTY;
     if (!lockfileMode.equals(LockfileMode.OFF) && !extensionId.isInnate()) {
-      var hiddenKey = BazelLockFileValue.hiddenKey(extensionId);
-      var lockfiles =
-          env.getValuesAndExceptions(ImmutableList.of(BazelLockFileValue.KEY, hiddenKey));
       BazelLockFileValue workspaceLockfile =
-          (BazelLockFileValue) lockfiles.get(BazelLockFileValue.KEY);
-      BazelLockFileValue hiddenLockfile = (BazelLockFileValue) lockfiles.get(hiddenKey);
-      if (workspaceLockfile == null || hiddenLockfile == null) {
+          (BazelLockFileValue) env.getValue(BazelLockFileValue.KEY);
+      if (workspaceLockfile == null) {
         return null;
       }
+      BazelLockFileValue hiddenLockfile =
+          moduleExtensionCache.read(directories.getOutputBase(), extensionId);
       // The facts recorded by the most recent actual evaluation of the extension, if there is
       // such a record at the current facts_version. Unlike the workspace lockfile, the hidden
       // lockfile is not subject to manual edits or merges, so this can be compared against the

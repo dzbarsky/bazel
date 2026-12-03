@@ -19,7 +19,6 @@ import static com.google.devtools.build.lib.util.StringEncoding.unicodeToInterna
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.hash.Hashing;
 import com.google.common.io.CharStreams;
 import com.google.devtools.build.lib.actions.FileValue;
 import com.google.devtools.build.lib.bazel.repository.RepositoryOptions.LockfileMode;
@@ -70,18 +69,9 @@ public class BazelLockFileFunction implements SkyFunction {
       Pattern.compile("<<<<<<<|=======|" + Pattern.quote("|||||||") + "|>>>>>>>");
 
   private final Path rootDirectory;
-  private final Path outputBase;
 
-  public BazelLockFileFunction(Path rootDirectory, Path outputBase) {
+  public BazelLockFileFunction(Path rootDirectory) {
     this.rootDirectory = rootDirectory;
-    this.outputBase = outputBase;
-  }
-
-  static Path hiddenLockfilePath(Path outputBase, ModuleExtensionId extensionId) {
-    String name = Hashing.sha256().hashString(extensionId.toString(), UTF_8).toString();
-    return outputBase
-        .getRelative(LabelConstants.MODULE_EXTENSION_CACHE_DIRECTORY)
-        .getRelative(name + ".json");
   }
 
   @Override
@@ -92,31 +82,17 @@ public class BazelLockFileFunction implements SkyFunction {
       return BazelLockFileValue.EMPTY_LOCKFILE;
     }
 
-    boolean forHiddenLockfile = skyKey instanceof BazelLockFileValue.HiddenKey;
     RootedPath lockfilePath =
-        RootedPath.toRootedPath(
-            Root.fromPath(forHiddenLockfile ? outputBase : rootDirectory),
-            forHiddenLockfile
-                ? hiddenLockfilePath(
-                    outputBase, ((BazelLockFileValue.HiddenKey) skyKey).argument())
-                : rootDirectory.getRelative(LabelConstants.MODULE_LOCKFILE_NAME));
+        RootedPath.toRootedPath(Root.fromPath(rootDirectory), LabelConstants.MODULE_LOCKFILE_NAME);
 
     // Add dependency on the lockfile to recognize changes to it
     if (env.getValue(FileValue.key(lockfilePath)) == null) {
       return null;
     }
 
-    try (SilentCloseable c =
-        Profiler.instance()
-            .profile(
-                ProfilerTask.BZLMOD,
-                forHiddenLockfile ? "parse hidden lockfile" : "parse lockfile")) {
-      return getLockfileValue(
-          lockfilePath, forHiddenLockfile ? LockfileMode.UPDATE : LOCKFILE_MODE.get(env));
+    try (SilentCloseable c = Profiler.instance().profile(ProfilerTask.BZLMOD, "parse lockfile")) {
+      return getLockfileValue(lockfilePath, LOCKFILE_MODE.get(env));
     } catch (IOException | JsonParseException | NullPointerException | IllegalArgumentException e) {
-      if (forHiddenLockfile) {
-        return BazelLockFileValue.EMPTY_LOCKFILE;
-      }
       // Gson's syntax errors wrap an exception that quotes the JSON input, which is Unicode, but
       // its duplicate key errors quote keys that have already been read as internal strings.
       String message =
@@ -144,8 +120,13 @@ public class BazelLockFileFunction implements SkyFunction {
   public static BazelLockFileValue getLockfileValue(
       RootedPath lockfilePath, LockfileMode lockfileMode)
       throws IOException, BazelLockfileFunctionException {
+    return getLockfileValue(lockfilePath.asPath(), lockfileMode);
+  }
+
+  static BazelLockFileValue getLockfileValue(Path lockfilePath, LockfileMode lockfileMode)
+      throws IOException, BazelLockfileFunctionException {
     try (BufferedReader reader =
-        FileSystemUtils.asByteSource(lockfilePath.asPath())
+        FileSystemUtils.asByteSource(lockfilePath)
             .asCharSource(UTF_8)
             .openBufferedStream()) {
       boolean hasCurrentVersion = hasCurrentVersionHeader(reader);
