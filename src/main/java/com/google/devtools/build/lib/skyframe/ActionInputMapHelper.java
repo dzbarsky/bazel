@@ -61,6 +61,8 @@ final class ActionInputMapHelper {
         } else if (key.isRunfilesTree()) {
           RunfilesArtifactValue runfilesArtifactValue =
               (RunfilesArtifactValue) actionExecutionValue.getRichArtifactData();
+          inputMap.ensureAdditionalCapacity(
+              runfilesArtifactValue.getNumFiles() + runfilesArtifactValue.getNumTrees() + 1);
           // Note: we don't expand the .runfiles/MANIFEST file into the inputs. The reason for that
           // being that the MANIFEST file contains absolute paths that don't work with remote
           // execution.

@@ -484,6 +484,94 @@ public final class NestedSetTest {
   }
 
   @Test
+  public void toList_nested_afterClearFlattenedListCache_isRecomputed() {
+    NestedSet<String> set = nestedSetOfAbc();
+    ImmutableList<String> first = set.toList();
+    assertThat(set.toList()).isSameInstanceAs(first);
+
+    NestedSet.clearFlattenedListCache();
+    ImmutableList<String> second = set.toList();
+
+    assertThat(second).isEqualTo(first);
+    assertThat(second).isNotSameInstanceAs(first);
+  }
+
+  @Test
+  public void toList_nested_soleCachedSubArrayFastPath_matchesColdExpansionForAllOrders() {
+    for (Order order : Order.values()) {
+      NestedSet<String> leaf1 = NestedSetBuilder.<String>newBuilder(order).add("a").add("b").build();
+      NestedSet<String> leaf2 = NestedSetBuilder.<String>newBuilder(order).add("b").add("c").build();
+      NestedSet<String> inner =
+          NestedSetBuilder.<String>newBuilder(order)
+              .addTransitive(leaf1)
+              .addTransitive(leaf2)
+              .build();
+      // Wrap the single nested transitive set with direct leaves (including a duplicate "b").
+      NestedSet<String> outer =
+          NestedSetBuilder.<String>newBuilder(order)
+              .add("x")
+              .add("b")
+              .add("y")
+              .addTransitive(inner)
+              .build();
+
+      // Cold expansion (neither inner nor outer cached).
+      NestedSet.clearFlattenedListCache();
+      ImmutableList<String> coldOuter = outer.toList();
+
+      // Warm expansion via the sole-cached-subarray fast path (inner cached, outer not cached).
+      NestedSet.clearFlattenedListCache();
+      ImmutableList<String> cachedInner = inner.toList();
+      if (order == LINK_ORDER) {
+        assertThat(inner.toList()).isEqualTo(cachedInner);
+      } else {
+        assertThat(inner.toList()).isSameInstanceAs(cachedInner);
+      }
+      ImmutableList<String> fastPathOuter = outer.toList();
+
+      assertThat(fastPathOuter).containsExactlyElementsIn(coldOuter).inOrder();
+    }
+  }
+
+  @Test
+  public void toList_nested_largeDiamondDag_presizesAndDeduplicates() {
+    NestedSetBuilder<String> sharedBuilder = NestedSetBuilder.stableOrder();
+    for (int i = 0; i < 300; i++) {
+      sharedBuilder.add("shared_" + i);
+    }
+    NestedSet<String> shared = sharedBuilder.build();
+
+    NestedSetBuilder<String> leftBuilder =
+        NestedSetBuilder.<String>stableOrder().addTransitive(shared);
+    NestedSetBuilder<String> rightBuilder =
+        NestedSetBuilder.<String>stableOrder().addTransitive(shared);
+    for (int i = 0; i < 200; i++) {
+      leftBuilder.add("left_" + i);
+      rightBuilder.add("right_" + i);
+    }
+    NestedSet<String> root =
+        NestedSetBuilder.<String>stableOrder()
+            .add("top")
+            .add("shared_0")
+            .addTransitive(leftBuilder.build())
+            .addTransitive(rightBuilder.build())
+            .build();
+
+    NestedSet.clearFlattenedListCache();
+    ImmutableList<String> result = root.toList();
+
+    assertThat(result).hasSize(701);
+    assertThat(result).containsNoDuplicates();
+    // STABLE_ORDER is postorder: shared -> left -> right -> direct ("shared_0" deduplicated).
+    assertThat(result.get(0)).isEqualTo("shared_0");
+    assertThat(result.get(299)).isEqualTo("shared_299");
+    assertThat(result.get(300)).isEqualTo("left_0");
+    assertThat(result.get(500)).isEqualTo("right_0");
+    assertThat(result.get(700)).isEqualTo("top");
+    assertThat(root.toList()).isSameInstanceAs(result);
+  }
+
+  @Test
   public void toList_nested_cacheIsSharedBetweenSetsWithSameChildren() {
     NestedSet<String> set = nestedSetOfAbc();
     NestedSet<String> sameChildren =

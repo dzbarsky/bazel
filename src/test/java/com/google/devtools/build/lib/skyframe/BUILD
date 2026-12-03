@@ -1647,14 +1647,17 @@ java_test(
     timeout = "short",
     srcs = ["HighWaterMarkLimiterTest.java"],
     deps = [
+        "//src/main/java/com/google/devtools/build/lib/collect/nestedset",
         "//src/main/java/com/google/devtools/build/lib/runtime:memory_pressure",
         "//src/main/java/com/google/devtools/build/lib/skyframe:high_water_mark_limiter",
         "//src/main/java/com/google/devtools/build/lib/skyframe:skyframe_core",
         "//src/main/java/com/google/devtools/build/lib/vfs",
         "//src/main/java/com/google/devtools/common/options",
         "//src/main/protobuf:memory_pressure_java_proto",
+        "//third_party/java/guava:collect",
         "//third_party/java/junit",
         "//third_party/java/mockito",
+        "//third_party/java/truth",
         "//third_party/java/truth/extensions:proto",
     ],
 )

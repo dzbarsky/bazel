@@ -17,11 +17,12 @@ import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.MapMaker;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.bugreport.BugReport;
@@ -48,7 +49,6 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeoutException;
@@ -740,6 +740,11 @@ public abstract sealed class NestedSet<E> {
       }
     }
 
+    void clear() {
+      Arrays.fill(data, null);
+      size = 0;
+    }
+
     private static int hash(int hashCode, int length) {
       return ((hashCode << 1) - (hashCode << 8)) & (length - 1);
     }
@@ -938,25 +943,61 @@ public abstract sealed class NestedSet<E> {
     }
   }
 
+  /**
+   * Clears the static cache of flattened {@link NestedSet} list representations.
+   *
+   * <p>Called under memory pressure and at command completion to ensure temporary flattened lists
+   * are not retained across commands or during GC thrashing.
+   */
+  public static void clearFlattenedListCache() {
+    Nested.flattenedLists.invalidateAll();
+  }
+
   /** Implementation for {@code depth > 2} that caches its flattened list representation. */
   private static final class Nested<E> extends NestedSet<E> {
 
     /**
+     * Fixed per-entry weight overhead (equivalent to ~32 object references) to ensure large numbers
+     * of small cached lists cannot bypass {@link #MAX_FLATTENED_LIST_CACHE_WEIGHT}.
+     */
+    private static final int ENTRY_OVERHEAD_WEIGHT = 32;
+
+    /**
+     * Maximum retained element slots plus per-entry overhead (~64 MiB with CompressedOops).
+     * Combined with {@code weakKeys()}, {@code softValues()}, {@link #clearFlattenedListCache()} on
+     * memory pressure ({@code HighWaterMarkLimiter}) and command completion ({@code BlazeRuntime}),
+     * this allows flattened lists to survive minor GCs while remaining strictly bounded and safe
+     * with {@code GcThrashingDetector} (b/322474776).
+     */
+    private static final long MAX_FLATTENED_LIST_CACHE_WEIGHT = 16_000_000L;
+
+    /** Upper bound for presizing the temporary {@link CompactHashSet} in {@link #expand}. */
+    private static final int MAX_EXPECTED_COMPACT_HASH_SET_SIZE = 1 << 20;
+
+    /**
      * Flattened list representations, keyed by the identity of the (deserialized) children array.
      *
-     * <p>Most {@code Nested} instances are never flattened, so a shared map is cheaper than a
+     * <p>Most {@code Nested} instances are never flattened, so a shared cache is cheaper than a
      * per-instance field: without the field, a {@code Nested} takes 24 instead of 32 bytes with
      * compact object headers. Instances sharing a children array also share the flattened list.
      * This is safe because {@link #expand} does not depend on the order; {@link Order#LINK_ORDER}
      * is applied by the caller.
      *
-     * <p>Keys are weak (and compared by identity), so the map does not retain the children. Values
-     * are weak rather than soft because {@link
-     * com.google.devtools.build.lib.runtime.GcThrashingDetector} may throw a manual OOM before all
-     * soft references are collected. See b/322474776.
+     * <p>Keys are weak (and compared by identity), so the cache does not retain the children.
+     * Values are soft with a strict weight cap and are explicitly cleared by {@code
+     * HighWaterMarkLimiter} under memory pressure and {@code BlazeRuntime} after each command, so
+     * hot flattened lists survive minor GCs without risking unbounded retention or GC thrashing.
      */
-    private static final ConcurrentMap<Object[], ImmutableList<?>> flattenedLists =
-        new MapMaker().weakKeys().weakValues().makeMap();
+    private static final Cache<Object[], ImmutableList<?>> flattenedLists =
+        Caffeine.newBuilder()
+            .weakKeys()
+            .softValues()
+            .maximumWeight(MAX_FLATTENED_LIST_CACHE_WEIGHT)
+            .weigher(
+                (Object[] key, ImmutableList<?> value) ->
+                    (int)
+                        Math.min(Integer.MAX_VALUE, (long) value.size() + ENTRY_OVERHEAD_WEIGHT))
+            .build();
 
     Nested(Order order, int depth, Object children, @Nullable Object owner, int index) {
       super(order, depth, children, owner, index);
@@ -966,7 +1007,7 @@ public abstract sealed class NestedSet<E> {
     public void clearCachedListRepresentation() {
       // Not yet deserialized means not yet flattened.
       if (isReady() && getChildren() instanceof Object[] array) {
-        flattenedLists.remove(array);
+        flattenedLists.invalidate(array);
       }
     }
 
@@ -977,17 +1018,16 @@ public abstract sealed class NestedSet<E> {
 
     @Override
     ImmutableList<E> expandWithCaching(Object[] children) {
-      ImmutableList<E> result = (ImmutableList<E>) flattenedLists.get(children);
+      ImmutableList<E> result = (ImmutableList<E>) flattenedLists.getIfPresent(children);
       if (result != null) {
         return result;
       }
 
       // Double-checked locking on the children array, so that each array is expanded at most once
-      // at
-      // a time without holding a lock shared with unrelated keys. The array is private to
+      // at a time without holding a lock shared with unrelated keys. The array is private to
       // NestedSet, so no other code synchronizes on it.
       synchronized (children) {
-        result = (ImmutableList<E>) flattenedLists.get(children);
+        result = (ImmutableList<E>) flattenedLists.getIfPresent(children);
         if (result == null) {
           result = expand(children);
           flattenedLists.put(children, result);
@@ -997,11 +1037,84 @@ public abstract sealed class NestedSet<E> {
     }
 
     private static <E> ImmutableList<E> expand(Object[] children) {
-      CompactHashSet<E> members = CompactHashSet.createWithExpectedSize(128);
+      // Fast path when children wraps a single sub-array whose flattened list is already cached
+      // (common for action input sets combining a shared transitive NestedSet with direct leaves).
+      // Since soleSubArray is the only sub-array in children, inserting its cached deduplicated
+      // traversal at its exact position produces the identical DFS order as walk().
+      Object[] soleSubArray = null;
+      int subArrayCount = 0;
+      for (Object child : children) {
+        if (child instanceof Object[] array) {
+          if (++subArrayCount > 1) {
+            break;
+          }
+          soleSubArray = array;
+        }
+      }
+      if (subArrayCount == 0) {
+        CompactHashSet<E> members =
+            CompactHashSet.createWithExpectedSize(Math.max(1, children.length));
+        for (Object child : children) {
+          members.add((E) child);
+        }
+        return ImmutableList.copyOf(members);
+      }
+      if (subArrayCount == 1) {
+        ImmutableList<E> cached = (ImmutableList<E>) flattenedLists.getIfPresent(soleSubArray);
+        if (cached != null) {
+          if (children.length == 1) {
+            return cached;
+          }
+          int expectedSize =
+              (int)
+                  Math.min(
+                      MAX_EXPECTED_COMPACT_HASH_SET_SIZE,
+                      (long) cached.size() + (children.length - 1));
+          CompactHashSet<E> members =
+              CompactHashSet.createWithExpectedSize(Math.max(1, expectedSize));
+          for (Object child : children) {
+            if (child == soleSubArray) {
+              for (int i = 0, n = cached.size(); i < n; i++) {
+                members.add(cached.get(i));
+              }
+            } else {
+              members.add((E) child);
+            }
+          }
+          return ImmutableList.copyOf(members);
+        }
+      }
+
+      // Count leaf occurrences across unique DAG arrays first so CompactHashSet is presized in one
+      // shot without storing an extra field on NestedSet or over-counting shared diamond sub-DAGs.
       VisitedArraySet arrays = new VisitedArraySet();
       arrays.add(children);
+      int leafCount = countLeaves(arrays, children, 0);
+      arrays.clear();
+      arrays.add(children);
+      CompactHashSet<E> members = CompactHashSet.createWithExpectedSize(Math.max(1, leafCount));
       walk(arrays, members, children);
       return ImmutableList.copyOf(members);
+    }
+
+    /**
+     * Counts leaf occurrences reachable through unique DAG arrays in {@code children}, capped at
+     * {@link #MAX_EXPECTED_COMPACT_HASH_SET_SIZE}.
+     */
+    private static int countLeaves(VisitedArraySet arrays, Object[] children, int count) {
+      for (Object child : children) {
+        if (child instanceof Object[] array) {
+          if (arrays.add(array)) {
+            count = countLeaves(arrays, array, count);
+            if (count >= MAX_EXPECTED_COMPACT_HASH_SET_SIZE) {
+              return MAX_EXPECTED_COMPACT_HASH_SET_SIZE;
+            }
+          }
+        } else if (++count >= MAX_EXPECTED_COMPACT_HASH_SET_SIZE) {
+          return MAX_EXPECTED_COMPACT_HASH_SET_SIZE;
+        }
+      }
+      return count;
     }
 
     /**
