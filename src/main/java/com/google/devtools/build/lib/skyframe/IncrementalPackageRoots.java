@@ -13,28 +13,26 @@
 // limitations under the License.
 package com.google.devtools.build.lib.skyframe;
 
-import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.Uninterruptibles.awaitTerminationUninterruptibly;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ascii;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Sets;
+import com.google.common.collect.MapMaker;
+import com.google.common.eventbus.AllowConcurrentEvents;
 import com.google.common.eventbus.EventBus;
 import com.google.common.eventbus.Subscribe;
-import com.google.common.util.concurrent.Futures;
-import com.google.common.util.concurrent.ListenableFuture;
-import com.google.common.util.concurrent.ListeningExecutorService;
-import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.devtools.build.lib.actions.PackageRoots;
 import com.google.devtools.build.lib.analysis.AnalysisPhaseCompleteEvent;
 import com.google.devtools.build.lib.buildtool.SymlinkForest;
 import com.google.devtools.build.lib.buildtool.SymlinkForest.SymlinkPlantingException;
 import com.google.devtools.build.lib.cmdline.IgnoredSubdirectories;
+import com.google.devtools.build.lib.cmdline.LabelConstants;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
-import com.google.devtools.build.lib.collect.nestedset.NestedSet.Node;
 import com.google.devtools.build.lib.packages.Package;
 import com.google.devtools.build.lib.server.FailureDetails;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
@@ -43,14 +41,20 @@ import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.util.DetailedExitCode;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.Root;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
 
@@ -64,33 +68,142 @@ public class IncrementalPackageRoots implements PackageRoots {
   // loading threads.
   private static final int SYMLINK_PLANTING_PARALLELISM = 200;
 
+  private static final CompletableFuture<Void> COMPLETED_FUTURE =
+      CompletableFuture.completedFuture(null);
+
+  /**
+   * Cross-build state retained by {@link SkyframeExecutor} when incremental state tracking is
+   * enabled so subsequent Skymeld builds can skip re-walking unchanged transitive package sets and
+   * re-planting unchanged external repository symlinks.
+   */
+  public static final class PersistedState {
+    private final Path execroot;
+    private final Root singleSourceRoot;
+    private final String prefix;
+    private final boolean allowExternalRepositories;
+
+    // Weak identity-keyed map of NestedSet roots whose transitive packages have already been
+    // planted and recorded. Weak keys prevent pinning evicted ConfiguredTarget/Aspect NestedSets.
+    private final ConcurrentMap<NestedSet<Package.Metadata>, Boolean> completedRootSets =
+        new MapMaker().weakKeys().makeMap();
+    private final ConcurrentHashMap<Path, Path> plantedExternalSymlinks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<PackageIdentifier, Root> externalRepoPackageRoots =
+        new ConcurrentHashMap<>();
+
+    public PersistedState(
+        Path execroot,
+        Root singleSourceRoot,
+        String prefix,
+        boolean allowExternalRepositories) {
+      this.execroot = execroot;
+      this.singleSourceRoot = singleSourceRoot;
+      this.prefix = prefix;
+      this.allowExternalRepositories = allowExternalRepositories;
+    }
+
+    public boolean matches(
+        Path execroot,
+        Root singleSourceRoot,
+        String prefix,
+        boolean allowExternalRepositories) {
+      return this.execroot.equals(execroot)
+          && this.singleSourceRoot.equals(singleSourceRoot)
+          && this.prefix.equals(prefix)
+          && this.allowExternalRepositories == allowExternalRepositories;
+    }
+
+    void clear() {
+      completedRootSets.clear();
+      plantedExternalSymlinks.clear();
+      externalRepoPackageRoots.clear();
+    }
+
+    @VisibleForTesting
+    ConcurrentMap<NestedSet<Package.Metadata>, Boolean> getCompletedRootSetsForTesting() {
+      return completedRootSets;
+    }
+
+    @VisibleForTesting
+    ConcurrentHashMap<Path, Path> getPlantedExternalSymlinksForTesting() {
+      return plantedExternalSymlinks;
+    }
+  }
+
+  private record SymlinkEntry(Path target, CompletableFuture<Void> future) {}
+
+  private record ActiveState(
+      ConcurrentHashMap<NestedSet.Node, CompletableFuture<Void>> donePackages,
+      ConcurrentHashMap<Path, SymlinkEntry> lazilyPlantedSymlinks,
+      @Nullable ConcurrentMap<NestedSet<Package.Metadata>, Boolean> completedRootSets,
+      ImmutableSet<String> maybeConflictingBaseNamesLowercase) {}
+
+  @FunctionalInterface
+  private interface ThrowingRunnable {
+    void run() throws AbruptExitException;
+  }
+
+  private static final class SymlinkPlantingTask implements Runnable {
+    private final Path link;
+    private final SymlinkEntry entry;
+    private final ConcurrentHashMap<Path, SymlinkEntry> lazilyPlantedSymlinksRef;
+    private final ThrowingRunnable action;
+
+    SymlinkPlantingTask(
+        Path link,
+        SymlinkEntry entry,
+        ConcurrentHashMap<Path, SymlinkEntry> lazilyPlantedSymlinksRef,
+        ThrowingRunnable action) {
+      this.link = link;
+      this.entry = entry;
+      this.lazilyPlantedSymlinksRef = lazilyPlantedSymlinksRef;
+      this.action = action;
+    }
+
+    @Override
+    public void run() {
+      try {
+        action.run();
+        lazilyPlantedSymlinksRef.replace(
+            link, entry, new SymlinkEntry(entry.target(), COMPLETED_FUTURE));
+        entry.future().complete(null);
+      } catch (Throwable t) {
+        lazilyPlantedSymlinksRef.remove(link, entry);
+        entry.future().completeExceptionally(t);
+      }
+    }
+
+    void cancelOnShutdown() {
+      lazilyPlantedSymlinksRef.remove(link, entry);
+      entry.future().complete(null);
+    }
+  }
+
   // We only keep track of PackageIdentifier from external repos here as a memory optimization:
   // packages belong to the main repository all share the same root, which is singleSourceRoot.
   private final Map<PackageIdentifier, Root> threadSafeExternalRepoPackageRootsMap;
 
-  @GuardedBy("stateLock")
-  @Nullable
-  private Set<NestedSet.Node> donePackages = Sets.newConcurrentHashSet();
+  @Nullable private volatile ActiveState activeState;
 
-  // Only tracks the symlinks lazily planted after the first eager planting wave.
-  @GuardedBy("stateLock")
-  @Nullable
-  private Set<Path> lazilyPlantedSymlinks = Sets.newConcurrentHashSet();
+  private final Object poolLock = new Object();
 
-  private final ListeningExecutorService symlinkPlantingPool;
-  private final Object stateLock = new Object();
+  @GuardedBy("poolLock")
+  @Nullable
+  private ExecutorService symlinkPlantingPool;
+
+  @GuardedBy("poolLock")
+  private boolean poolShutdown = false;
+
+  private volatile boolean externalDirCreated = false;
+  private final Object externalDirLock = new Object();
+
   private final Path execroot;
   private final Root singleSourceRoot;
   private final String prefix;
-
   private final IgnoredSubdirectories ignoredPaths;
-
   private final boolean allowExternalRepositories;
-  @Nullable private EventBus eventBus;
+  private final AtomicReference<EventBus> eventBusRef;
   @Nullable private final PackageRootLookup fallbackPackageRootLookup;
-
-  // "maybe" because some conflicts in a case-insensitive FS may not be in a case-sensitive one.
-  private ImmutableSet<String> maybeConflictingBaseNamesLowercase = ImmutableSet.of();
+  @Nullable private final PersistedState persistedState;
 
   private IncrementalPackageRoots(
       Path execroot,
@@ -99,20 +212,29 @@ public class IncrementalPackageRoots implements PackageRoots {
       String prefix,
       IgnoredSubdirectories ignoredPaths,
       boolean allowExternalRepositories,
-      @Nullable PackageRootLookup fallbackPackageRootLookup) {
-    this.threadSafeExternalRepoPackageRootsMap = new ConcurrentHashMap<>();
+      @Nullable PackageRootLookup fallbackPackageRootLookup,
+      @Nullable PersistedState persistedState) {
     this.execroot = execroot;
     this.singleSourceRoot = singleSourceRoot;
     this.prefix = prefix;
     this.ignoredPaths = ignoredPaths;
-    this.eventBus = eventBus;
+    this.eventBusRef = new AtomicReference<>(eventBus);
     this.allowExternalRepositories = allowExternalRepositories;
     this.fallbackPackageRootLookup = fallbackPackageRootLookup;
-    this.symlinkPlantingPool =
-        MoreExecutors.listeningDecorator(
-            Executors.newFixedThreadPool(
-                SYMLINK_PLANTING_PARALLELISM,
-                new ThreadFactoryBuilder().setNameFormat("Non-eager Symlink planter %d").build()));
+    if (persistedState != null
+        && persistedState.matches(execroot, singleSourceRoot, prefix, allowExternalRepositories)) {
+      this.persistedState = persistedState;
+      this.threadSafeExternalRepoPackageRootsMap = persistedState.externalRepoPackageRoots;
+    } else {
+      this.persistedState = null;
+      this.threadSafeExternalRepoPackageRootsMap = new ConcurrentHashMap<>();
+    }
+    this.activeState =
+        new ActiveState(
+            new ConcurrentHashMap<>(),
+            new ConcurrentHashMap<>(),
+            /* completedRootSets= */ null,
+            ImmutableSet.of());
   }
 
   public static IncrementalPackageRoots createAndRegisterToEventBus(
@@ -129,7 +251,8 @@ public class IncrementalPackageRoots implements PackageRoots {
         prefix,
         ignoredSubdirectories,
         allowExternalRepositories,
-        /* fallbackPackageRootLookup= */ null);
+        /* fallbackPackageRootLookup= */ null,
+        /* persistedState= */ null);
   }
 
   public static IncrementalPackageRoots createAndRegisterToEventBus(
@@ -140,6 +263,26 @@ public class IncrementalPackageRoots implements PackageRoots {
       IgnoredSubdirectories ignoredSubdirectories,
       boolean allowExternalRepositories,
       @Nullable PackageRootLookup fallbackPackageRootLookup) {
+    return createAndRegisterToEventBus(
+        execroot,
+        singleSourceRoot,
+        eventBus,
+        prefix,
+        ignoredSubdirectories,
+        allowExternalRepositories,
+        fallbackPackageRootLookup,
+        /* persistedState= */ null);
+  }
+
+  public static IncrementalPackageRoots createAndRegisterToEventBus(
+      Path execroot,
+      Root singleSourceRoot,
+      EventBus eventBus,
+      String prefix,
+      IgnoredSubdirectories ignoredSubdirectories,
+      boolean allowExternalRepositories,
+      @Nullable PackageRootLookup fallbackPackageRootLookup,
+      @Nullable PersistedState persistedState) {
     IncrementalPackageRoots incrementalPackageRoots =
         new IncrementalPackageRoots(
             execroot,
@@ -148,7 +291,8 @@ public class IncrementalPackageRoots implements PackageRoots {
             prefix,
             ignoredSubdirectories,
             allowExternalRepositories,
-            fallbackPackageRootLookup);
+            fallbackPackageRootLookup,
+            persistedState);
     eventBus.register(incrementalPackageRoots);
     return incrementalPackageRoots;
   }
@@ -181,9 +325,79 @@ public class IncrementalPackageRoots implements PackageRoots {
    */
   public void eagerlyPlantSymlinksToSingleSourceRoot() throws AbruptExitException {
     try {
-      maybeConflictingBaseNamesLowercase =
+      boolean preserveExternalDir = persistedState != null && allowExternalRepositories;
+      ImmutableSet<String> maybeConflicting =
           SymlinkForest.eagerlyPlantSymlinkForestSinglePackagePath(
-              execroot, singleSourceRoot.asPath(), prefix, ignoredPaths);
+              execroot, singleSourceRoot.asPath(), prefix, ignoredPaths, preserveExternalDir);
+
+      if (persistedState != null) {
+        if (!maybeConflicting.isEmpty() || !allowExternalRepositories) {
+          persistedState.clear();
+          Path externalDir = execroot.getRelative(LabelConstants.EXTERNAL_PATH_PREFIX);
+          if (externalDir.exists(Symlinks.NOFOLLOW)) {
+            externalDir.deleteTree();
+          }
+          externalDirCreated = false;
+          activeState =
+              new ActiveState(
+                  new ConcurrentHashMap<>(),
+                  new ConcurrentHashMap<>(),
+                  /* completedRootSets= */ null,
+                  maybeConflicting);
+        } else {
+          Path externalDir = execroot.getRelative(LabelConstants.EXTERNAL_PATH_PREFIX);
+          ConcurrentHashMap<Path, SymlinkEntry> seededSymlinks = new ConcurrentHashMap<>();
+          if (externalDir.isDirectory(Symlinks.NOFOLLOW)) {
+            externalDirCreated = true;
+            boolean anyStale = false;
+            int verifiedCount = 0;
+            for (Path entry : externalDir.getDirectoryEntries()) {
+              Path expectedTarget = persistedState.plantedExternalSymlinks.get(entry);
+              if (expectedTarget == null) {
+                entry.deleteTree();
+              } else if (SymlinkForest.symlinkPointsTo(entry, expectedTarget)) {
+                seededSymlinks.put(entry, new SymlinkEntry(expectedTarget, COMPLETED_FUTURE));
+                verifiedCount++;
+              } else {
+                entry.deleteTree();
+                persistedState.plantedExternalSymlinks.remove(entry, expectedTarget);
+                anyStale = true;
+              }
+            }
+            if (verifiedCount < persistedState.plantedExternalSymlinks.size()) {
+              persistedState
+                  .plantedExternalSymlinks
+                  .keySet()
+                  .removeIf(link -> !seededSymlinks.containsKey(link));
+              anyStale = true;
+            }
+            if (anyStale) {
+              persistedState.completedRootSets.clear();
+            }
+          } else {
+            externalDirCreated = false;
+            if (!persistedState.plantedExternalSymlinks.isEmpty()
+                || !persistedState.completedRootSets.isEmpty()) {
+              persistedState.plantedExternalSymlinks.clear();
+              persistedState.completedRootSets.clear();
+            }
+          }
+          activeState =
+              new ActiveState(
+                  new ConcurrentHashMap<>(),
+                  seededSymlinks,
+                  persistedState.completedRootSets,
+                  maybeConflicting);
+        }
+      } else {
+        externalDirCreated = false;
+        activeState =
+            new ActiveState(
+                new ConcurrentHashMap<>(),
+                new ConcurrentHashMap<>(),
+                /* completedRootSets= */ null,
+                maybeConflicting);
+      }
     } catch (IOException e) {
       throwAbruptExitException(e);
     }
@@ -245,152 +459,303 @@ public class IncrementalPackageRoots implements PackageRoots {
     };
   }
 
-  // Intentionally don't allow concurrent events here to prevent a race condition between planting
-  // a symlink and starting an action that requires that symlink. This race condition is possible
-  // because of the various memoizations we use to avoid repeated work.
+  /**
+   * Concurrent subscriber: per-node and per-symlink {@link CompletableFuture} memoization ensures
+   * that any thread observing a previously claimed {@link NestedSet.Node} or symlink awaits its
+   * planting completion before returning, preventing races with subsequent action execution without
+   * serializing all callers through Guava's {@code SynchronizedSubscriber}.
+   */
   @Subscribe
+  @AllowConcurrentEvents
   public void lazilyPlantSymlinks(TopLevelTargetReadyForSymlinkPlanting event)
       throws AbruptExitException {
-    if (allowExternalRepositories || !maybeConflictingBaseNamesLowercase.isEmpty()) {
-      Set<NestedSet.Node> donePackagesLocalRef;
-      Set<Path> lazilyPlantedSymlinksLocalRef;
-      // May still race with analysisFinished, hence the synchronization.
-      synchronized (stateLock) {
-        if (donePackages == null || lazilyPlantedSymlinks == null) {
-          return;
-        }
-        donePackagesLocalRef = donePackages;
-        lazilyPlantedSymlinksLocalRef = lazilyPlantedSymlinks;
-      }
+    ActiveState state = this.activeState;
+    if (state == null
+        || (!allowExternalRepositories && state.maybeConflictingBaseNamesLowercase().isEmpty())) {
+      return;
+    }
 
-      // This list doesn't need to be thread-safe, as items are added sequentially.
-      List<ListenableFuture<Void>> futures = new ArrayList<>();
-      recursiveRegisterAndPlantMissingSymlinks(
-          event.transitivePackagesForSymlinkPlanting(),
-          donePackagesLocalRef,
-          lazilyPlantedSymlinksLocalRef,
-          futures);
+    NestedSet<Package.Metadata> packages = event.transitivePackagesForSymlinkPlanting();
+    if (state.completedRootSets() != null && state.completedRootSets().containsKey(packages)) {
+      return;
+    }
 
-      if (futures.isEmpty()) {
-        return;
-      }
-
-      // Now wait on the futures. After that, we can be sure that the symlinks have been planted.
+    CompletableFuture<Void> future = recursiveRegisterAndPlantMissingSymlinks(packages, state);
+    if (future != null) {
       try {
-        Futures.whenAllSucceed(futures).call(() -> null, directExecutor()).get();
+        future.get();
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
-        // Bail
+        return;
       } catch (ExecutionException e) {
-        if (e.getCause() instanceof AbruptExitException) {
-          throw (AbruptExitException) e.getCause();
+        Throwable cause = e.getCause();
+        while (cause instanceof CompletionException && cause.getCause() != null) {
+          cause = cause.getCause();
+        }
+        if (cause instanceof AbruptExitException abruptExitException) {
+          throw abruptExitException;
         }
         throw new IllegalStateException("Unexpected exception", e);
       }
+    }
+
+    if (state.completedRootSets() != null && this.activeState == state && !isPoolShutdown()) {
+      state.completedRootSets().put(packages, Boolean.TRUE);
     }
   }
 
   @Subscribe
   public void analysisFinished(AnalysisPhaseCompleteEvent unused) {
-    shutdown(false);
+    shutdown(/* now= */ false);
   }
 
   /**
    * Lazily plant the required symlinks that couldn't be planted in the initial eager planting wave.
    *
-   * <p>There are 2 possibilities: either we're planting symlinks to the external repos, or there's
-   * potentially conflicting symlinks detected.
+   * <p>Returns {@code null} if all symlinks reachable from {@code packages} are already planted, or
+   * a {@link CompletableFuture} that completes once all such symlinks are planted.
    */
-  private void recursiveRegisterAndPlantMissingSymlinks(
-      NestedSet<Package.Metadata> packages,
-      Set<Node> donePackagesRef,
-      Set<Path> lazilyPlantedSymlinksRef,
-      List<ListenableFuture<Void>> futures) {
-    // Optimization to prune subsequent traversals.
-    // A false negative does not affect correctness.
-    if (!donePackagesRef.add(packages.toNode())) {
-      return;
+  @Nullable
+  private CompletableFuture<Void> recursiveRegisterAndPlantMissingSymlinks(
+      NestedSet<Package.Metadata> packages, ActiveState state) {
+    NestedSet.Node node = packages.toNode();
+    CompletableFuture<Void> existing = state.donePackages().get(node);
+    if (existing != null) {
+      return existing == COMPLETED_FUTURE ? null : existing;
     }
 
-    synchronized (symlinkPlantingPool) {
-      // Some other thread shut down the executor, exit now.
-      if (symlinkPlantingPool.isShutdown()) {
-        return;
-      }
+    CompletableFuture<Void> nodeFuture = new CompletableFuture<>();
+    existing = state.donePackages().putIfAbsent(node, nodeFuture);
+    if (existing != null) {
+      return existing == COMPLETED_FUTURE ? null : existing;
+    }
+
+    List<CompletableFuture<Void>> pending = null;
+    try {
       for (Package.Metadata pkg : packages.getLeaves()) {
         if (pkg.packageIdentifier().getRepository().isMain()
-            && maybeConflictingBaseNamesLowercase.isEmpty()) {
+            && state.maybeConflictingBaseNamesLowercase().isEmpty()) {
           continue;
         }
-        futures.add(
-            symlinkPlantingPool.submit(
-                () -> plantSingleSymlinkForPackage(pkg, lazilyPlantedSymlinksRef)));
+        CompletableFuture<Void> leafFuture = registerAndPlantSingleSymlink(pkg, state);
+        if (leafFuture != null) {
+          if (pending == null) {
+            pending = new ArrayList<>();
+          }
+          pending.add(leafFuture);
+        }
       }
+      for (NestedSet<Package.Metadata> transitive : packages.getNonLeaves()) {
+        CompletableFuture<Void> childFuture =
+            recursiveRegisterAndPlantMissingSymlinks(transitive, state);
+        if (childFuture != null) {
+          if (pending == null) {
+            pending = new ArrayList<>();
+          }
+          pending.add(childFuture);
+        }
+      }
+    } catch (Throwable t) {
+      state.donePackages().remove(node, nodeFuture);
+      nodeFuture.completeExceptionally(t);
+      throw t;
     }
-    for (NestedSet<Package.Metadata> transitive : packages.getNonLeaves()) {
-      recursiveRegisterAndPlantMissingSymlinks(
-          transitive, donePackagesRef, lazilyPlantedSymlinksRef, futures);
+
+    if (pending == null) {
+      state.donePackages().replace(node, nodeFuture, COMPLETED_FUTURE);
+      nodeFuture.complete(null);
+      return null;
+    }
+
+    CompletableFuture<Void> combined =
+        pending.size() == 1
+            ? pending.get(0)
+            : CompletableFuture.allOf(pending.toArray(new CompletableFuture[0]));
+    var unusedCombined =
+        combined.whenComplete(
+        (unused, error) -> {
+          if (error != null) {
+            state.donePackages().remove(node, nodeFuture);
+            Throwable cause =
+                error instanceof CompletionException && error.getCause() != null
+                    ? error.getCause()
+                    : error;
+            nodeFuture.completeExceptionally(cause);
+          } else {
+            state.donePackages().replace(node, nodeFuture, COMPLETED_FUTURE);
+            nodeFuture.complete(null);
+          }
+        });
+    return nodeFuture;
+  }
+
+  @Nullable
+  private CompletableFuture<Void> registerAndPlantSingleSymlink(
+      Package.Metadata pkg, ActiveState state) {
+    PackageIdentifier pkgId = pkg.packageIdentifier();
+    if (isExternalRepository(pkgId)) {
+      if (!allowExternalRepositories) {
+        return null;
+      }
+      threadSafeExternalRepoPackageRootsMap.put(pkgId, pkg.sourceRoot());
+      Path link = execroot.getRelative(pkgId.getRepository().getExecPath());
+      Path target = pkg.sourceRoot().asPath();
+      ConcurrentHashMap<Path, SymlinkEntry> symlinksMap = state.lazilyPlantedSymlinks();
+      while (true) {
+        SymlinkEntry existing = symlinksMap.get(link);
+        if (existing != null) {
+          if (existing.target().equals(target)) {
+            return existing.future() == COMPLETED_FUTURE ? null : existing.future();
+          }
+          CompletableFuture<Void> nextFuture = new CompletableFuture<>();
+          SymlinkEntry nextEntry = new SymlinkEntry(target, nextFuture);
+          if (symlinksMap.replace(link, existing, nextEntry)) {
+            SymlinkPlantingTask task =
+                new SymlinkPlantingTask(
+                    link, nextEntry, symlinksMap, () -> plantExternalRepoSymlink(link, target));
+            if (existing.future().isDone()) {
+              submitTask(task);
+            } else {
+              var unusedChained =
+                  existing.future().whenComplete((unused, ignored) -> submitTask(task));
+            }
+            return nextFuture;
+          }
+          continue;
+        }
+        CompletableFuture<Void> linkFuture = new CompletableFuture<>();
+        SymlinkEntry newEntry = new SymlinkEntry(target, linkFuture);
+        if (symlinksMap.putIfAbsent(link, newEntry) == null) {
+          submitTask(
+              new SymlinkPlantingTask(
+                  link, newEntry, symlinksMap, () -> plantExternalRepoSymlink(link, target)));
+          return linkFuture;
+        }
+      }
+    } else if (!state.maybeConflictingBaseNamesLowercase().isEmpty()) {
+      String originalBaseName = pkgId.getTopLevelDir();
+      String baseNameLowercase = Ascii.toLowerCase(originalBaseName);
+
+      // As Skymeld only supports single package path at the moment, we only seek to symlink to
+      // the top-level dir i.e. what's directly under the source root.
+      Path link = execroot.getRelative(originalBaseName);
+      Path target = singleSourceRoot.getRelative(originalBaseName);
+
+      if (originalBaseName.isEmpty()
+          || !state.maybeConflictingBaseNamesLowercase().contains(baseNameLowercase)
+          || !SymlinkForest.symlinkShouldBePlanted(
+              prefix, ignoredPaths, originalBaseName, target)) {
+        // We should have already eagerly planted a symlink for this, or there's nothing to do.
+        return null;
+      }
+
+      ConcurrentHashMap<Path, SymlinkEntry> symlinksMap = state.lazilyPlantedSymlinks();
+      SymlinkEntry existing = symlinksMap.get(link);
+      if (existing != null) {
+        return existing.future() == COMPLETED_FUTURE ? null : existing.future();
+      }
+      CompletableFuture<Void> linkFuture = new CompletableFuture<>();
+      SymlinkEntry newEntry = new SymlinkEntry(target, linkFuture);
+      existing = symlinksMap.putIfAbsent(link, newEntry);
+      if (existing != null) {
+        return existing.future() == COMPLETED_FUTURE ? null : existing.future();
+      }
+      submitTask(
+          new SymlinkPlantingTask(
+              link, newEntry, symlinksMap, () -> plantMainRepoConflictingSymlink(link, target)));
+      return linkFuture;
+    }
+    return null;
+  }
+
+  private void ensureExternalDirCreated() throws IOException {
+    if (!externalDirCreated) {
+      synchronized (externalDirLock) {
+        if (!externalDirCreated) {
+          execroot.getRelative(LabelConstants.EXTERNAL_PATH_PREFIX).createDirectoryAndParents();
+          externalDirCreated = true;
+        }
+      }
     }
   }
 
-  private Void plantSingleSymlinkForPackage(
-      Package.Metadata pkg, Set<Path> lazilyPlantedSymlinksRef) throws AbruptExitException {
+  private void plantExternalRepoSymlink(Path link, Path target) throws AbruptExitException {
     try {
-      PackageIdentifier pkgId = pkg.packageIdentifier();
-      if (isExternalRepository(pkgId)) {
-        threadSafeExternalRepoPackageRootsMap.putIfAbsent(
-            pkg.packageIdentifier(), pkg.sourceRoot());
-        SymlinkForest.plantSingleSymlinkForExternalRepo(
-            pkgId.getRepository(),
-            pkg.sourceRoot().asPath(),
-            execroot,
-            lazilyPlantedSymlinksRef);
-      } else if (!maybeConflictingBaseNamesLowercase.isEmpty()) {
-        String originalBaseName = pkgId.getTopLevelDir();
-        String baseNameLowercase = Ascii.toLowerCase(originalBaseName);
-
-        // As Skymeld only supports single package path at the moment, we only seek to symlink to
-        // the top-level dir i.e. what's directly under the source root.
-        Path link = execroot.getRelative(originalBaseName);
-        Path target = singleSourceRoot.getRelative(originalBaseName);
-
-        if (originalBaseName.isEmpty()
-            || !maybeConflictingBaseNamesLowercase.contains(baseNameLowercase)
-            || !SymlinkForest.symlinkShouldBePlanted(
-                prefix, ignoredPaths, originalBaseName, target)) {
-          // We should have already eagerly planted a symlink for this, or there's nothing to do.
-          return null;
+      ensureExternalDirCreated();
+      if (!SymlinkForest.symlinkPointsTo(link, target)) {
+        if (link.exists(Symlinks.NOFOLLOW)) {
+          link.deleteTree();
         }
+        link.createSymbolicLink(target);
+      }
+      if (persistedState != null) {
+        persistedState.plantedExternalSymlinks.put(link, target);
+      }
+    } catch (IOException e) {
+      throwAbruptExitException(e);
+    }
+  }
 
-        if (lazilyPlantedSymlinksRef.add(link)) {
-          try {
-            link.createSymbolicLink(target);
-          } catch (IOException e) {
-            StringBuilder errorMessage =
-                new StringBuilder(
-                    String.format("Failed to plant a symlink: %s -> %s", link, target));
-            if (link.exists() && link.isSymbolicLink()) {
-              // If the link already exists, it must mean that we're planting from a
-              // case-insensitive file system and this is a legitimate conflict.
-              // TODO(b/295300378) We technically can go deeper here and try to create the subdirs
-              // to try to resolve the conflict, but the complexity isn't worth it at the moment
-              // and the non-skymeld code path isn't doing any better. Revisit if necessary.
-              Path existingTarget = link.resolveSymbolicLinks();
-              if (!existingTarget.equals(target)) {
-                errorMessage.append(
-                    String.format(
-                        ". Found an existing conflicting symlink: %s -> %s", link, existingTarget));
-              }
-            }
-
-            throw new SymlinkPlantingException(errorMessage.toString(), e);
+  private void plantMainRepoConflictingSymlink(Path link, Path target) throws AbruptExitException {
+    try {
+      try {
+        link.createSymbolicLink(target);
+      } catch (IOException e) {
+        StringBuilder errorMessage =
+            new StringBuilder(
+                String.format("Failed to plant a symlink: %s -> %s", link, target));
+        if (link.exists() && link.isSymbolicLink()) {
+          // If the link already exists, it must mean that we're planting from a
+          // case-insensitive file system and this is a legitimate conflict.
+          // TODO(b/295300378) We technically can go deeper here and try to create the subdirs
+          // to try to resolve the conflict, but the complexity isn't worth it at the moment
+          // and the non-skymeld code path isn't doing any better. Revisit if necessary.
+          Path existingTarget = link.resolveSymbolicLinks();
+          if (!existingTarget.equals(target)) {
+            errorMessage.append(
+                String.format(
+                    ". Found an existing conflicting symlink: %s -> %s", link, existingTarget));
           }
         }
+
+        throw new SymlinkPlantingException(errorMessage.toString(), e);
       }
     } catch (IOException | SymlinkPlantingException e) {
       throwAbruptExitException(e);
     }
-    return null;
+  }
+
+  private void submitTask(SymlinkPlantingTask task) {
+    synchronized (poolLock) {
+      if (poolShutdown) {
+        task.cancelOnShutdown();
+        return;
+      }
+      if (symlinkPlantingPool == null) {
+        symlinkPlantingPool =
+            Executors.newFixedThreadPool(
+                SYMLINK_PLANTING_PARALLELISM,
+                new ThreadFactoryBuilder().setNameFormat("Non-eager Symlink planter %d").build());
+      }
+      try {
+        symlinkPlantingPool.execute(task);
+      } catch (RejectedExecutionException e) {
+        task.cancelOnShutdown();
+      }
+    }
+  }
+
+  private boolean isPoolShutdown() {
+    synchronized (poolLock) {
+      return poolShutdown;
+    }
+  }
+
+  @VisibleForTesting
+  boolean isPoolCreatedForTesting() {
+    synchronized (poolLock) {
+      return symlinkPlantingPool != null;
+    }
   }
 
   private static void throwAbruptExitException(Exception e) throws AbruptExitException {
@@ -410,7 +775,7 @@ public class IncrementalPackageRoots implements PackageRoots {
   }
 
   public void shutdown() {
-    shutdown(true);
+    shutdown(/* now= */ true);
   }
 
   /**
@@ -422,24 +787,32 @@ public class IncrementalPackageRoots implements PackageRoots {
   private void shutdown(boolean now) {
     // This instance is retained after a build via ArtifactFactory, so it's important that we remove
     // the reference to the eventBus here for it to be GC'ed.
-    if (eventBus != null) {
-      eventBus.unregister(this);
-      eventBus = null;
+    EventBus bus = eventBusRef.getAndSet(null);
+    if (bus != null) {
+      bus.unregister(this);
     }
-    synchronized (stateLock) {
-      donePackages = null;
-      lazilyPlantedSymlinks = null;
-      maybeConflictingBaseNamesLowercase = ImmutableSet.of();
-    }
-    synchronized (symlinkPlantingPool) {
-      if (!symlinkPlantingPool.isShutdown()) {
+    this.activeState = null;
+
+    ExecutorService poolToAwait;
+    List<Runnable> unstartedTasks = ImmutableList.of();
+    synchronized (poolLock) {
+      poolShutdown = true;
+      poolToAwait = symlinkPlantingPool;
+      if (poolToAwait != null && !poolToAwait.isShutdown()) {
         if (now) {
-          symlinkPlantingPool.shutdownNow();
+          unstartedTasks = poolToAwait.shutdownNow();
         } else {
-          symlinkPlantingPool.shutdown();
+          poolToAwait.shutdown();
         }
-        awaitTerminationUninterruptibly(symlinkPlantingPool);
       }
+    }
+    for (Runnable runnable : unstartedTasks) {
+      if (runnable instanceof SymlinkPlantingTask task) {
+        task.cancelOnShutdown();
+      }
+    }
+    if (poolToAwait != null) {
+      awaitTerminationUninterruptibly(poolToAwait);
     }
   }
 }

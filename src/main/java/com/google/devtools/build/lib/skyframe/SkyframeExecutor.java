@@ -1272,8 +1272,32 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     return new SkyframeProgressReceiver();
   }
 
+  @Nullable
+  private IncrementalPackageRoots.PersistedState incrementalPackageRootsPersistedState;
+
+  public synchronized IncrementalPackageRoots.PersistedState
+      getOrCreateIncrementalPackageRootsPersistedState(
+          Path execroot,
+          Root singleSourceRoot,
+          String prefix,
+          boolean allowExternalRepositories) {
+    if (incrementalPackageRootsPersistedState == null
+        || !incrementalPackageRootsPersistedState.matches(
+            execroot, singleSourceRoot, prefix, allowExternalRepositories)) {
+      incrementalPackageRootsPersistedState =
+          new IncrementalPackageRoots.PersistedState(
+              execroot, singleSourceRoot, prefix, allowExternalRepositories);
+    }
+    return incrementalPackageRootsPersistedState;
+  }
+
+  public synchronized void clearIncrementalPackageRootsPersistedState() {
+    incrementalPackageRootsPersistedState = null;
+  }
+
   /** Reinitializes the Skyframe evaluator, dropping all previously computed values. */
   public void resetEvaluator() {
+    clearIncrementalPackageRootsPersistedState();
     analysisCount.set(0);
     emittedEventState.clear();
     skyframeBuildView.reset();
@@ -1321,6 +1345,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   /** Clear any configured target data stored outside Skyframe. */
   public void handleAnalysisInvalidatingChange() {
     logger.atInfo().log("Dropping configured target data");
+    clearIncrementalPackageRootsPersistedState();
     analysisCacheInvalidated = true;
     skyframeBuildView.clearInvalidatedActionLookupKeys();
     skyframeBuildView.clearLegacyData();
@@ -1606,6 +1631,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   public final void clearAnalysisCache(
       ImmutableSet<ConfiguredTarget> topLevelTargets, ImmutableSet<AspectKey> topLevelAspects) {
     this.analysisCacheCleared = true;
+    clearIncrementalPackageRootsPersistedState();
     clearAnalysisCacheImpl(topLevelTargets, topLevelAspects);
   }
 

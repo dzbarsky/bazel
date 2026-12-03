@@ -25,6 +25,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
+import com.google.common.eventbus.AllowConcurrentEvents;
 import com.google.common.eventbus.Subscribe;
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.actions.Action;
@@ -106,6 +107,7 @@ import com.google.devtools.build.lib.vfs.ModifiedFileSet;
 import com.google.devtools.build.lib.vfs.OutputService;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.Root;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -277,17 +279,34 @@ public class ExecutionTool {
     SkyframeExecutor skyframeExecutor = env.getSkyframeExecutor();
 
     try (SilentCloseable c = Profiler.instance().profile("preparingExecroot")) {
+      // Single package path is a Skymeld prerequisite.
+      Root singleSourceRoot = Iterables.getOnlyElement(env.getPackageLocator().getPathEntries());
+      String prefix = env.getDirectories().getProductName() + "-";
+      boolean allowExternalRepositories = runtime.getWorkspace().doesAllowExternalRepositories();
+      IncrementalPackageRoots.PersistedState persistedState = null;
+      if (skyframeExecutor.tracksStateForIncrementality()) {
+        persistedState =
+            skyframeExecutor.getOrCreateIncrementalPackageRootsPersistedState(
+                getExecRoot(), singleSourceRoot, prefix, allowExternalRepositories);
+      } else {
+        skyframeExecutor.clearIncrementalPackageRootsPersistedState();
+      }
       incrementalPackageRoots =
           IncrementalPackageRoots.createAndRegisterToEventBus(
               getExecRoot(),
-              // Single package path is a Skymeld prerequisite.
-              Iterables.getOnlyElement(env.getPackageLocator().getPathEntries()),
+              singleSourceRoot,
               env.getEventBus(),
-              env.getDirectories().getProductName() + "-",
+              prefix,
               skyframeExecutor.getIgnoredPaths(),
-              runtime.getWorkspace().doesAllowExternalRepositories(),
-              skyframeExecutor::getRootForDonePackage);
-      incrementalPackageRoots.eagerlyPlantSymlinksToSingleSourceRoot();
+              allowExternalRepositories,
+              skyframeExecutor::getRootForDonePackage,
+              persistedState);
+      try {
+        incrementalPackageRoots.eagerlyPlantSymlinksToSingleSourceRoot();
+      } catch (AbruptExitException e) {
+        skyframeExecutor.clearIncrementalPackageRootsPersistedState();
+        throw e;
+      }
 
       env.getSkyframeBuildView()
           .getArtifactFactory()
@@ -643,6 +662,7 @@ public class ExecutionTool {
     Profiler.instance().markPhase(ProfilePhase.PREPARE);
 
     // Plant the symlink forest.
+    env.getSkyframeExecutor().clearIncrementalPackageRootsPersistedState();
     try (SilentCloseable c = Profiler.instance().profile("plantSymlinkForest")) {
       SymlinkForest symlinkForest =
           new SymlinkForest(
@@ -1056,6 +1076,7 @@ public class ExecutionTool {
 
     private final Stopwatch executionUnstartedTimer;
     private final AtomicBoolean progressReceiverStarted = new AtomicBoolean(false);
+    private final AtomicBoolean executionTimerStarted = new AtomicBoolean(false);
 
     private final int progressReportInterval;
 
@@ -1071,6 +1092,7 @@ public class ExecutionTool {
     }
 
     @Subscribe
+    @AllowConcurrentEvents
     public void setupExecutionProgressReceiver(SomeExecutionStartedEvent event) {
       if (progressReceiverStarted.compareAndSet(false, true)) {
         // TODO(leba): count test actions
@@ -1092,9 +1114,10 @@ public class ExecutionTool {
                     statusReporter, skyframeExecutor.getIsBuildingExclusiveArtifacts()),
                 progressReportInterval));
       }
-      // no lock necessary since this method is thread-safe.
-      if (event.countedInExecutionTime() && !executionUnstartedTimer.isRunning()) {
-        executionUnstartedTimer.start();
+      if (event.countedInExecutionTime() && executionTimerStarted.compareAndSet(false, true)) {
+        if (!executionUnstartedTimer.isRunning()) {
+          executionUnstartedTimer.start();
+        }
         env.getEventBus().unregister(this);
       }
     }
