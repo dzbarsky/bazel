@@ -326,7 +326,7 @@ public final class StandaloneTestStrategyTest extends BuildViewTestCase {
         )
         """);
     TestRunnerAction testRunnerAction = getTestAction("//standalone:simple_test");
-    Path tmpDir = tmpDirRoot.getChild(TestStrategy.getTmpDirName(testRunnerAction));
+    Path tmpDir = tmpDirRoot.getChild(TestStrategy.getTmpDirName(testRunnerAction, PathMapper.NOOP));
     Path staleFile = tmpDir.getChild("stale");
     if (existingTmpDir) {
       tmpDir.createDirectoryAndParents();
