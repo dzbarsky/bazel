@@ -18,9 +18,11 @@ package com.google.devtools.build.lib.vfs;
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import com.google.common.hash.Hasher;
 import com.google.common.io.CharStreams;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
 import com.google.devtools.build.lib.util.OS;
@@ -44,7 +46,8 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
 
 /** This interface models a file system. */
@@ -66,24 +69,84 @@ public abstract class FileSystem {
   public static final String ERR_NO_SUCH_FILE_OR_DIR = " (No such file or directory)";
   public static final String ERR_TOO_MANY_SYMLINKS = " (Too many levels of symbolic links)";
 
-  // Avoid eager initialization of digestBuffers if no FileSystem implementation ever calls the
-  // default implementation of getDigest.
-  private static final class DigestBuffersHolder {
-    private static final int DIGEST_BUFFER_SIZE = 64 * 1024;
+  private static final int DIGEST_BUFFER_SIZE = 64 * 1024;
+  private static final int MIN_FALLBACK_BUFFER_SIZE = 4 * 1024;
+  private static final int MIN_DIGEST_BUFFER_POOL_SIZE = 64;
+  private static final int MAX_DIGEST_BUFFER_POOL_SIZE = 512;
 
-    /**
-     * A bounded pool of buffers for {@link #getDigest}, meant to reduce allocations while also
-     * supporting virtual threads.
-     */
-    static final AtomicReferenceArray<byte[]> digestBuffers =
-        new AtomicReferenceArray<>(
-            Integer.highestOneBit(Runtime.getRuntime().availableProcessors() * 4 - 1));
+  @VisibleForTesting
+  static int defaultDigestBufferPoolCapacity(int availableProcessors) {
+    return Math.clamp(
+        (long) availableProcessors * 16L,
+        MIN_DIGEST_BUFFER_POOL_SIZE,
+        MAX_DIGEST_BUFFER_POOL_SIZE);
+  }
 
-    static {
-      for (int i = 0; i < digestBuffers.length(); i++) {
-        digestBuffers.set(i, new byte[DIGEST_BUFFER_SIZE]);
+  @VisibleForTesting
+  static int fallbackDigestBufferSize(int sizeHint) {
+    if (sizeHint <= 0) {
+      return MIN_FALLBACK_BUFFER_SIZE;
+    }
+    return Math.clamp(sizeHint, MIN_FALLBACK_BUFFER_SIZE, DIGEST_BUFFER_SIZE);
+  }
+
+  /**
+   * A lazily populated, bounded pool of buffers for {@link #getDigest}, meant to avoid slot
+   * collisions across platform and virtual threads while keeping retained heap bounded.
+   */
+  @VisibleForTesting
+  static final class DigestBufferPool {
+    private final ConcurrentLinkedQueue<byte[]> buffers = new ConcurrentLinkedQueue<>();
+    private final AtomicInteger createdCount = new AtomicInteger();
+    private final int maxBuffers;
+    private final int bufferSize;
+
+    DigestBufferPool(int maxBuffers, int bufferSize) {
+      checkArgument(maxBuffers >= 0, "maxBuffers must be non-negative: %s", maxBuffers);
+      checkArgument(bufferSize > 0, "bufferSize must be positive: %s", bufferSize);
+      this.maxBuffers = maxBuffers;
+      this.bufferSize = bufferSize;
+    }
+
+    @Nullable
+    byte[] acquire() {
+      byte[] buffer = buffers.poll();
+      if (buffer != null) {
+        return buffer;
+      }
+      while (true) {
+        int current = createdCount.get();
+        if (current >= maxBuffers) {
+          return null;
+        }
+        if (createdCount.compareAndSet(current, current + 1)) {
+          try {
+            return new byte[bufferSize];
+          } catch (Throwable t) {
+            createdCount.decrementAndGet();
+            throw t;
+          }
+        }
       }
     }
+
+    void release(byte[] buffer) {
+      buffers.offer(buffer);
+    }
+
+    @VisibleForTesting
+    int createdCount() {
+      return createdCount.get();
+    }
+  }
+
+  // Avoid eager initialization of the pool if no FileSystem implementation ever calls the default
+  // implementation of getDigest.
+  private static final class DigestBuffersHolder {
+    static final DigestBufferPool POOL =
+        new DigestBufferPool(
+            defaultDigestBufferPoolCapacity(Runtime.getRuntime().availableProcessors()),
+            DIGEST_BUFFER_SIZE);
   }
 
   private final DigestHashFunction digestFunction;
@@ -394,23 +457,36 @@ public abstract class FileSystem {
    */
   public byte[] getDigest(PathFragment path) throws IOException {
     var hasher = digestFunction.getHashFunction().newHasher();
-    int slot =
-        (int) Thread.currentThread().threadId() & (DigestBuffersHolder.digestBuffers.length() - 1);
-    // Only reuse the buffers created during initialization to avoid promoting newly allocated
-    // buffers to the old gen.
-    byte[] pooled = DigestBuffersHolder.digestBuffers.getAndSet(slot, null);
-    byte[] buffer = pooled != null ? pooled : new byte[DigestBuffersHolder.DIGEST_BUFFER_SIZE];
     try (var in = getInputStream(path)) {
+      return computeDigest(in, hasher, DigestBuffersHolder.POOL);
+    }
+  }
+
+  @VisibleForTesting
+  static byte[] computeDigest(InputStream in, Hasher hasher, DigestBufferPool pool)
+      throws IOException {
+    byte[] pooled = pool.acquire();
+    // Only return buffers owned by the pool so transient overflow allocations stay young-gen.
+    byte[] buffer = pooled != null ? pooled : new byte[fallbackDigestBufferSize(sizeHint(in))];
+    try {
       int read;
       while ((read = in.read(buffer)) != -1) {
         hasher.putBytes(buffer, 0, read);
       }
     } finally {
       if (pooled != null) {
-        DigestBuffersHolder.digestBuffers.set(slot, pooled);
+        pool.release(pooled);
       }
     }
     return hasher.hash().asBytes();
+  }
+
+  private static int sizeHint(InputStream in) {
+    try {
+      return in.available();
+    } catch (IOException ignored) {
+      return 0;
+    }
   }
 
   /**
