@@ -120,6 +120,7 @@ import com.google.devtools.build.lib.server.FailureDetails.Crash;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.server.FailureDetails.Spawn;
 import com.google.devtools.build.lib.server.FailureDetails.Spawn.Code;
+import com.google.devtools.build.lib.skyframe.ExternalFilesHelper.FileType;
 import com.google.devtools.build.lib.skyframe.FilesystemValueChecker.XattrProviderOverrider;
 import com.google.devtools.build.lib.skyframe.SkyframeActionExecutor.ActionCompletedReceiver;
 import com.google.devtools.build.lib.skyframe.SkyframeActionExecutor.ProgressSupplier;
@@ -151,7 +152,10 @@ import com.google.devtools.build.skyframe.Differencer.DiffWithDelta.Delta;
 import com.google.devtools.build.skyframe.EvaluationContext;
 import com.google.devtools.build.skyframe.EvaluationResult;
 import com.google.devtools.build.skyframe.GraphTester;
+import com.google.devtools.build.skyframe.InMemoryGraph;
+import com.google.devtools.build.skyframe.MemoizingEvaluator;
 import com.google.devtools.build.skyframe.NotifyingHelper;
+import com.google.devtools.build.skyframe.ProcessableGraph;
 import com.google.devtools.build.skyframe.NotifyingHelper.EventType;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyFunctionName;
@@ -169,6 +173,8 @@ import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.io.IOException;
 import java.io.Serializable;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -181,6 +187,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
@@ -464,6 +471,142 @@ public final class SequencedSkyframeExecutorTest extends BuildViewTestCase {
     assertThat(diff.changedKeysWithoutNewValues()).containsNoneOf(dir, dirListingKey);
     assertThat(diff.changedKeysWithNewValues()).doesNotContainKey(dir);
     assertThat(diff.changedKeysWithNewValues()).doesNotContainKey(dirListingKey);
+  }
+
+  @Test
+  public void sync_onlyOutputFileChanged_reportsAffectedFileWithoutFullGraphScan()
+      throws Exception {
+    initializeSkyframeExecutor(
+        /* doPackageLoadingChecks= */ true, ImmutableList.of(nothingChangedDiffAwarenessFactory()));
+    Path outputFilePath = directories.getOutputBase().getChild("linkTarget");
+    FileSystemUtils.writeContentAsLatin1(outputFilePath, "old content");
+    RootedPath outputFile =
+        RootedPath.toRootedPath(
+            Root.fromPath(directories.getOutputBase()), PathFragment.create("linkTarget"));
+    skyframeExecutor
+        .injectable()
+        .inject(
+            outputFile,
+            Delta.justNew(
+                FileStateValue.create(outputFile, SyscallCache.NO_CACHE, /* tsgm= */ null)));
+    assertThat(skyframeExecutor.externalFilesHelper.getAndNoteFileType(outputFile))
+        .isEqualTo(FileType.OUTPUT);
+    // Initial sync to establish the baseline DiffAwareness.View.
+    skyframeExecutor.handleDiffsForTesting(NullEventHandler.INSTANCE);
+
+    AtomicInteger fullGraphScans = countCollectDoneValuesCalls();
+    FileSystemUtils.writeContentAsLatin1(outputFilePath, "new content");
+
+    syncSkyframeExecutor();
+
+    assertThat(fullGraphScans.get()).isEqualTo(0);
+    Diff diff = getRecordedDiff();
+    assertThat(diff.changedKeysWithoutNewValues()).contains(outputFile);
+    assertThat(diff.changedKeysWithNewValues()).doesNotContainKey(outputFile);
+  }
+
+  @Test
+  public void sync_tooManyOutputFilesSeen_fallsBackToFullGraphScan() throws Exception {
+    initializeSkyframeExecutor(
+        /* doPackageLoadingChecks= */ true, ImmutableList.of(nothingChangedDiffAwarenessFactory()));
+    Root outputBaseRoot = Root.fromPath(directories.getOutputBase());
+    Path outputFilePath = directories.getOutputBase().getChild("linkTarget");
+    FileSystemUtils.writeContentAsLatin1(outputFilePath, "old content");
+    RootedPath outputFile =
+        RootedPath.toRootedPath(outputBaseRoot, PathFragment.create("linkTarget"));
+    skyframeExecutor
+        .injectable()
+        .inject(
+            outputFile,
+            Delta.justNew(
+                FileStateValue.create(outputFile, SyscallCache.NO_CACHE, /* tsgm= */ null)));
+    assertThat(skyframeExecutor.externalFilesHelper.getAndNoteFileType(outputFile))
+        .isEqualTo(FileType.OUTPUT);
+    for (int i = 0; i < ExternalFilesHelper.MAX_EXTERNAL_FILES_TO_TRACK; i++) {
+      skyframeExecutor.externalFilesHelper.getAndNoteFileType(
+          RootedPath.toRootedPath(outputBaseRoot, PathFragment.create("extra_out_" + i)));
+    }
+    assertThat(
+            skyframeExecutor.externalFilesHelper.getExternalFilesKnowledge().tooManyOutputFilesSeen)
+        .isTrue();
+    // Initial sync to establish the baseline DiffAwareness.View.
+    skyframeExecutor.handleDiffsForTesting(NullEventHandler.INSTANCE);
+
+    AtomicInteger fullGraphScans = countCollectDoneValuesCalls();
+    FileSystemUtils.writeContentAsLatin1(outputFilePath, "new content");
+
+    syncSkyframeExecutor();
+
+    assertThat(fullGraphScans.get()).isEqualTo(1);
+    Diff diff = getRecordedDiff();
+    assertThat(diff.changedKeysWithoutNewValues()).contains(outputFile);
+    // After the full-graph scan, only the single output file actually in the graph is tracked,
+    // restoring O(k) checking for subsequent builds.
+    var knowledge = skyframeExecutor.externalFilesHelper.getExternalFilesKnowledge();
+    assertThat(knowledge.tooManyOutputFilesSeen).isFalse();
+    assertThat(knowledge.outputFilesSeen).containsExactly(outputFile);
+  }
+
+  @Test
+  public void sync_outputBaseItself_doesNotTriggerFullGraphScan() throws Exception {
+    initializeSkyframeExecutor(
+        /* doPackageLoadingChecks= */ true, ImmutableList.of(nothingChangedDiffAwarenessFactory()));
+    RootedPath outputBaseRooted =
+        RootedPath.toRootedPath(
+            Root.fromPath(directories.getOutputBase()), PathFragment.EMPTY_FRAGMENT);
+    skyframeExecutor
+        .injectable()
+        .inject(
+            outputBaseRooted,
+            Delta.justNew(
+                FileStateValue.create(outputBaseRooted, SyscallCache.NO_CACHE, /* tsgm= */ null)));
+    assertThat(skyframeExecutor.externalFilesHelper.getAndNoteFileType(outputBaseRooted))
+        .isEqualTo(FileType.EXTERNAL_REPO);
+    var knowledge = skyframeExecutor.externalFilesHelper.getExternalFilesKnowledge();
+    assertThat(knowledge.outputFilesSeen).isEmpty();
+    assertThat(knowledge.tooManyOutputFilesSeen).isFalse();
+    // Initial sync to establish the baseline DiffAwareness.View.
+    skyframeExecutor.handleDiffsForTesting(NullEventHandler.INSTANCE);
+
+    AtomicInteger fullGraphScans = countCollectDoneValuesCalls();
+    syncSkyframeExecutor();
+
+    assertThat(fullGraphScans.get()).isEqualTo(0);
+    Diff diff = getRecordedDiff();
+    assertThat(diff.changedKeysWithoutNewValues()).doesNotContain(outputBaseRooted);
+    assertThat(diff.changedKeysWithNewValues()).doesNotContainKey(outputBaseRooted);
+  }
+
+  private AtomicInteger countCollectDoneValuesCalls() {
+    AtomicInteger count = new AtomicInteger();
+    skyframeExecutor
+        .getEvaluator()
+        .injectGraphTransformerForTesting(
+            new MemoizingEvaluator.GraphTransformerForTesting() {
+              @Override
+              public InMemoryGraph transform(InMemoryGraph graph) {
+                return (InMemoryGraph)
+                    Proxy.newProxyInstance(
+                        InMemoryGraph.class.getClassLoader(),
+                        new Class<?>[] {InMemoryGraph.class},
+                        (proxy, method, args) -> {
+                          if (method.getName().equals("collectDoneValues")) {
+                            count.incrementAndGet();
+                          }
+                          try {
+                            return method.invoke(graph, args);
+                          } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                          }
+                        });
+              }
+
+              @Override
+              public ProcessableGraph transform(ProcessableGraph graph) {
+                return graph;
+              }
+            });
+    return count;
   }
 
   private static DiffAwareness.Factory nothingChangedDiffAwarenessFactory() {
