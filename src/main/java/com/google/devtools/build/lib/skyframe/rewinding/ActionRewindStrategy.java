@@ -61,6 +61,7 @@ import com.google.devtools.build.lib.skyframe.ArtifactFunction;
 import com.google.devtools.build.lib.skyframe.ArtifactFunction.ArtifactDependencies;
 import com.google.devtools.build.lib.skyframe.SkyframeActionExecutor;
 import com.google.devtools.build.lib.skyframe.TopLevelActionLookupKeyWrapper;
+import com.google.devtools.build.lib.skyframe.WorkspaceStatusValue;
 import com.google.devtools.build.lib.skyframe.proto.ActionRewind.ActionDescription;
 import com.google.devtools.build.lib.skyframe.proto.ActionRewind.ActionRewindEvent;
 import com.google.devtools.build.lib.skyframe.proto.ActionRewind.LostInput;
@@ -991,6 +992,9 @@ public final class ActionRewindStrategy {
       if (!artifactKey.equals(actionKey)) {
         rewindGraph.putEdge(artifactKey, actionKey);
       }
+      if (WorkspaceStatusValue.BUILD_INFO_KEY.equals(actionKey.getActionLookupKey())) {
+        rewindGraph.putEdge(actionKey, WorkspaceStatusValue.EXECUTION_KEY);
+      }
     }
     return newlyVisitedActions.build();
   }
@@ -1053,7 +1057,7 @@ public final class ActionRewindStrategy {
     if (actionLookupValue == null) {
       return null;
     }
-    return actionLookupValue.getActions().get(actionLookupData.getActionIndex());
+    return actionLookupValue.getActionMetadata(actionLookupData.getActionIndex());
   }
 
   /**

@@ -16,14 +16,19 @@ package com.google.devtools.build.lib.buildtool;
 import static com.google.common.truth.Truth.assertThat;
 
 import com.google.common.eventbus.EventBus;
+import com.google.common.eventbus.Subscribe;
+import com.google.devtools.build.lib.actions.ActionChangePrunedEvent;
 import com.google.devtools.build.lib.actions.ActionExecutionStatusReporter;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
 import com.google.devtools.build.lib.skyframe.ActionExecutionInactivityWatchdog.InactivityMonitor;
+import com.google.devtools.build.lib.skyframe.WorkspaceStatusValue;
 import com.google.devtools.build.lib.testutil.ManualClock;
 import com.google.devtools.build.lib.testutil.ManualSleeper;
 import com.google.devtools.build.skyframe.EvaluationProgressReceiver.EvaluationState;
 import com.google.devtools.build.skyframe.NodeEntry.DirtyType;
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -170,5 +175,71 @@ public final class ExecutionProgressReceiverTest {
     assertThat(clock.currentTimeMillis()).isEqualTo(1000);
     assertThat(receiver.getProgressString()).isEqualTo("[1 / 1]");
     assertThat(receiver.hasActionsInFlight()).isFalse();
+  }
+
+  @Test
+  public void workspaceStatus_tracksExecutionKeyOnceAndIgnoresProjectionKeys() {
+    EventBus eventBus = new EventBus();
+    List<ActionChangePrunedEvent> changePrunedEvents = new ArrayList<>();
+    eventBus.register(
+        new Object() {
+          @Subscribe
+          public void onActionChangePruned(ActionChangePrunedEvent event) {
+            changePrunedEvents.add(event);
+          }
+        });
+    ExecutionProgressReceiver progressReceiver =
+        new ExecutionProgressReceiver(/* exclusiveTestsCount= */ 0, eventBus);
+
+    // Enqueueing the two projection keys must not add to action counts.
+    progressReceiver.enqueueing(WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA);
+    progressReceiver.enqueueing(WorkspaceStatusValue.VOLATILE_ACTION_LOOKUP_DATA);
+    assertThat(progressReceiver.hasActionsInFlight()).isFalse();
+    assertThat(progressReceiver.getProgressString()).isEqualTo("[0 / 0]");
+
+    // Enqueueing WORKSPACE_STATUS_EXECUTION counts once.
+    progressReceiver.enqueueing(WorkspaceStatusValue.EXECUTION_KEY);
+    assertThat(progressReceiver.hasActionsInFlight()).isTrue();
+    assertThat(progressReceiver.getProgressString()).isEqualTo("[0 / 1]");
+
+    // Completing WORKSPACE_STATUS_EXECUTION completes it, and projection evaluations are ignored.
+    progressReceiver.evaluated(
+        WorkspaceStatusValue.EXECUTION_KEY,
+        EvaluationState.SUCCESS_VERSION_CHANGED,
+        /* newValue= */ null,
+        /* newError= */ null,
+        /* directDeps= */ null);
+    progressReceiver.evaluated(
+        WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA,
+        EvaluationState.SUCCESS_VERSION_CHANGED,
+        /* newValue= */ null,
+        /* newError= */ null,
+        /* directDeps= */ null);
+    progressReceiver.evaluated(
+        WorkspaceStatusValue.VOLATILE_ACTION_LOOKUP_DATA,
+        EvaluationState.SUCCESS_VERSION_CHANGED,
+        /* newValue= */ null,
+        /* newError= */ null,
+        /* directDeps= */ null);
+    assertThat(progressReceiver.hasActionsInFlight()).isFalse();
+    assertThat(progressReceiver.getProgressString()).isEqualTo("[1 / 1]");
+
+    // Rewinding projection keys is ignored; rewinding EXECUTION_KEY marks it in flight again.
+    progressReceiver.dirtied(WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA, DirtyType.REWIND);
+    progressReceiver.dirtied(WorkspaceStatusValue.VOLATILE_ACTION_LOOKUP_DATA, DirtyType.REWIND);
+    assertThat(progressReceiver.hasActionsInFlight()).isFalse();
+    progressReceiver.dirtied(WorkspaceStatusValue.EXECUTION_KEY, DirtyType.REWIND);
+    assertThat(progressReceiver.hasActionsInFlight()).isTrue();
+    assertThat(progressReceiver.getProgressString()).isEqualTo("[0 / 1]");
+
+    // Change-pruning emits one event for EXECUTION_KEY (mapped to STABLE_ACTION_LOOKUP_DATA) and
+    // ignores projection keys.
+    progressReceiver.changePruned(WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA);
+    progressReceiver.changePruned(WorkspaceStatusValue.VOLATILE_ACTION_LOOKUP_DATA);
+    assertThat(changePrunedEvents).isEmpty();
+    progressReceiver.changePruned(WorkspaceStatusValue.EXECUTION_KEY);
+    assertThat(changePrunedEvents).hasSize(1);
+    assertThat(changePrunedEvents.get(0).actionLookupData())
+        .isEqualTo(WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA);
   }
 }

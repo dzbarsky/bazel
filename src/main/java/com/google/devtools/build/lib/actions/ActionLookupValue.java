@@ -22,9 +22,17 @@ public interface ActionLookupValue extends SkyValue {
   /** Returns a list of actions registered by this {@link SkyValue}. */
   ImmutableList<ActionAnalysisMetadata> getActions();
 
+  /**
+   * Returns the {@link ActionAnalysisMetadata} for the given {@link
+   * ActionLookupData#getActionIndex action index}. Never null.
+   */
+  default ActionAnalysisMetadata getActionMetadata(int index) {
+    return getActions().get(index);
+  }
+
   /** Returns the {@link Action} with index {@code index} in this value. Never null. */
   default Action getAction(int index) {
-    ActionAnalysisMetadata result = getActions().get(index);
+    ActionAnalysisMetadata result = getActionMetadata(index);
     // Avoid Preconditions.checkState which would box the int arg.
     if (!(result instanceof Action action)) {
       throw new IllegalStateException(String.format("Not action: %s %s %s", result, index, this));
@@ -33,7 +41,7 @@ public interface ActionLookupValue extends SkyValue {
   }
 
   default ActionTemplate<?> getActionTemplate(int index) {
-    ActionAnalysisMetadata result = getActions().get(index);
+    ActionAnalysisMetadata result = getActionMetadata(index);
     // Avoid Preconditions.checkState which would box the int arg.
     if (!(result instanceof ActionTemplate<?> actionTemplate)) {
       throw new IllegalStateException(

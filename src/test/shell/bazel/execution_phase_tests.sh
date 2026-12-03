@@ -105,29 +105,40 @@ genrule(
 EOF
   touch $pkg/package/foo.in $pkg/package/bar.in
 
-  bazel build $pkg/package:bar >>"${TEST_log}" 2>&1 || fail "Should build"
+  # Pin SOURCE_DATE_EPOCH so volatile-status.txt does not fluctuate across
+  # 1-second wall-clock boundaries during the test.
+  SOURCE_DATE_EPOCH=1 bazel build $pkg/package:bar >>"${TEST_log}" 2>&1 \
+      || fail "Should build"
   # We cannot make any robust assertions on the first run because of implicit
   # dependencies we have no control about.
 
   # Rebuilding without changes should yield hits for everything.  Run this
   # multiple times to ensure the reported statistics are not accumulated.
   for run in 1 2 3; do
-    bazel build $pkg/package:bar >>"${TEST_log}" 2>&1 || fail "Should build"
-    assert_cache_stats "hit count" 1  # stable-status.txt
-    assert_cache_stats "miss count" 1  # volatile-status.txt
+    SOURCE_DATE_EPOCH=1 bazel build $pkg/package:bar >>"${TEST_log}" 2>&1 \
+        || fail "Should build"
+    assert_cache_stats "hit count" 2  # stable-status.txt volatile-status.txt
+    assert_cache_stats "miss count" 0
   done
+
+  # Changing SOURCE_DATE_EPOCH updates volatile-status.txt while preserving
+  # stable-status.txt.
+  SOURCE_DATE_EPOCH=2 bazel build $pkg/package:bar >>"${TEST_log}" 2>&1 \
+      || fail "Should build"
+  assert_cache_stats "hit count" 1  # stable-status.txt
+  assert_cache_stats "miss count" 1  # volatile-status.txt
 
   # Throw away the in-memory Skyframe state by flipping a flag.  We expect hits
   # for the previous outputs, which are used to query the action cache.
-  bazel build --nocheck_visibility $pkg/package:bar >>"${TEST_log}" 2>&1 \
-      || fail "Should build"
-  assert_cache_stats "hit count" 3  # stable-status.txt foo.out bar.out
-  assert_cache_stats "miss count" 1  # volatile-status.txt
+  SOURCE_DATE_EPOCH=2 bazel build --nocheck_visibility $pkg/package:bar \
+      >>"${TEST_log}" 2>&1 || fail "Should build"
+  assert_cache_stats "hit count" 4  # {stable,volatile}-status.txt foo.out bar.out
+  assert_cache_stats "miss count" 0
 
   # Change the size of the cache and retry the same build.  We expect no hits
   # because resizing the cache invalidates all of its contents.
-  bazel build --cache_computed_file_digests=100 $pkg/package:bar \
-      >>"${TEST_log}" 2>&1 || fail "Should build"
+  SOURCE_DATE_EPOCH=2 bazel build --cache_computed_file_digests=100 \
+      $pkg/package:bar >>"${TEST_log}" 2>&1 || fail "Should build"
   assert_cache_stats "hit count" 0
   assert_cache_stats "miss count" 4  # {stable,volatile}-status* {foo,bar}.out
 
@@ -138,10 +149,11 @@ EOF
 
   # Rebuild without changes one more time with the new size of the cache to
   # ensure the cache is not reset across runs with the flag override.
-  bazel build --nocheck_visibility --cache_computed_file_digests=100 \
-      $pkg/package:bar >>"${TEST_log}" 2>&1 || fail "Should build"
-  assert_cache_stats "hit count" 3  # stable-status.txt foo.out bar.out
-  assert_cache_stats "miss count" 1  # volatile-status.txt
+  SOURCE_DATE_EPOCH=2 bazel build --nocheck_visibility \
+      --cache_computed_file_digests=100 $pkg/package:bar >>"${TEST_log}" 2>&1 \
+      || fail "Should build"
+  assert_cache_stats "hit count" 4  # {stable,volatile}-status.txt foo.out bar.out
+  assert_cache_stats "miss count" 0
 }
 
 function test_cache_computed_file_digests_used_without_execution() {

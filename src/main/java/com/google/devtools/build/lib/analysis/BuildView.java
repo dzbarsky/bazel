@@ -794,7 +794,7 @@ public class BuildView {
                   "Missing generating action for %s (%s)", artifact, generatingActionKey);
               return null;
             }
-            return val.getActions().get(generatingActionKey.getActionIndex());
+            return val.getActionMetadata(generatingActionKey.getActionIndex());
           }
         };
     return new AnalysisResult(

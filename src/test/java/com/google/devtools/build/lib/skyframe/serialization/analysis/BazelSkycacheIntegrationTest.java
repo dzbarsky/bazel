@@ -804,6 +804,8 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
                 .stream()
                 .filter(data -> !data.valueIsShareable())
                 .collect(toImmutableList()))
-        .containsExactly(ActionLookupData.create(WorkspaceStatusValue.BUILD_INFO_KEY, 0));
+        .containsExactly(
+            WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA,
+            WorkspaceStatusValue.VOLATILE_ACTION_LOOKUP_DATA);
   }
 }

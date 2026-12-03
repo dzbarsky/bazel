@@ -480,6 +480,71 @@ public final class FilesystemValueCheckerTest {
         .containsExactly(actionLookupData(1));
   }
 
+  @Test
+  public void getDirtyActionValues_workspaceStatusChecksExecutionKeyAndIgnoresProjectionKeys()
+      throws Exception {
+    Path outputDir = fs.getPath("/bin");
+    outputDir.createDirectory();
+    ArtifactRoot derivedRoot = ArtifactRoot.asDerivedRoot(fs.getPath("/"), RootType.OUTPUT, "bin");
+    Artifact.DerivedArtifact stableArtifact =
+        Artifact.DerivedArtifact.create(
+            derivedRoot,
+            PathFragment.create("bin/stable-status.txt"),
+            WorkspaceStatusValue.BUILD_INFO_KEY);
+    stableArtifact.setGeneratingActionKey(WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA);
+    Artifact.DerivedArtifact volatileArtifact =
+        Artifact.DerivedArtifact.create(
+            derivedRoot,
+            PathFragment.create("bin/volatile-status.txt"),
+            WorkspaceStatusValue.BUILD_INFO_KEY);
+    volatileArtifact.setGeneratingActionKey(WorkspaceStatusValue.VOLATILE_ACTION_LOOKUP_DATA);
+    writeFile(stableArtifact.getPath(), "STABLE_KEY v1\n");
+    writeFile(volatileArtifact.getPath(), "BUILD_TIMESTAMP 1\n");
+
+    FileArtifactValue stableMetadata = createMetadataFromFileSystem(stableArtifact);
+    FileArtifactValue volatileMetadata = createMetadataFromFileSystem(volatileArtifact);
+
+    ActionExecutionValue fullValue =
+        ActionExecutionValue.create(
+            ImmutableMap.of(stableArtifact, stableMetadata, volatileArtifact, volatileMetadata),
+            /* treeArtifactData= */ ImmutableMap.of(),
+            /* richArtifactData= */ null,
+            NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+    ActionExecutionValue stableProjection =
+        ActionExecutionValue.create(
+            ImmutableMap.of(stableArtifact, stableMetadata),
+            /* treeArtifactData= */ ImmutableMap.of(),
+            /* richArtifactData= */ null,
+            NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+    ActionExecutionValue volatileProjection =
+        ActionExecutionValue.create(
+            ImmutableMap.of(volatileArtifact, volatileMetadata),
+            /* treeArtifactData= */ ImmutableMap.of(),
+            /* richArtifactData= */ null,
+            NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+
+    ImmutableMap<SkyKey, SkyValue> valuesMap =
+        ImmutableMap.of(
+            WorkspaceStatusValue.EXECUTION_KEY,
+            fullValue,
+            WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA,
+            stableProjection,
+            WorkspaceStatusValue.VOLATILE_ACTION_LOOKUP_DATA,
+            volatileProjection);
+
+    assertThat(getDirtyActionValues(valuesMap)).isEmpty();
+
+    // Externally modifying volatile-status.txt dirties only EXECUTION_KEY, not projection keys.
+    writeFile(volatileArtifact.getPath(), "BUILD_TIMESTAMP 2\n");
+    assertThat(getDirtyActionValues(valuesMap)).containsExactly(WorkspaceStatusValue.EXECUTION_KEY);
+
+    // Restoring volatile-status.txt and modifying stable-status.txt also dirties only
+    // EXECUTION_KEY.
+    writeFile(volatileArtifact.getPath(), "BUILD_TIMESTAMP 1\n");
+    writeFile(stableArtifact.getPath(), "STABLE_KEY v2\n");
+    assertThat(getDirtyActionValues(valuesMap)).containsExactly(WorkspaceStatusValue.EXECUTION_KEY);
+  }
+
   private Collection<SkyKey> getDirtyActionValues(ActionExecutionValue actionExecutionValue)
       throws InterruptedException {
     return getDirtyActionValues(ImmutableMap.of(ACTION_LOOKUP_DATA, actionExecutionValue));

@@ -168,9 +168,8 @@ public class BazelWorkspaceStatusModule extends BlazeModule {
         boolean cleanupArchivedArtifacts)
         throws IOException {
       // The default implementation of this method deletes all output files; override it to keep
-      // the old stableStatus around. This way we can reuse the existing file (preserving its mtime)
-      // if the contents haven't changed.
-      deleteOutput(volatileStatus, pathResolver);
+      // the old stableStatus and volatileStatus around. This way we can reuse the existing files
+      // (preserving their inode/mtime) if their contents haven't changed.
     }
 
     @Override
@@ -211,10 +210,10 @@ public class BazelWorkspaceStatusModule extends BlazeModule {
         FileSystemUtils.maybeUpdateContent(
             actionExecutionContext.getInputPath(stableStatus), printStatusMap(stableMap));
 
-        // Contrary to the stableStatus, write the contents of volatileStatus unconditionally
-        // because we know it will be different. This output file is marked as "constant metadata"
-        // so its dirtiness will be ignored anyway.
-        FileSystemUtils.writeContent(
+        // Only update the volatileStatus contents if they are different than what we have on disk
+        // (e.g. when SOURCE_DATE_EPOCH or a custom workspace status command yields identical
+        // output), preserving its inode/mtime so Skyframe can change-prune unchanged builds.
+        FileSystemUtils.maybeUpdateContent(
             actionExecutionContext.getInputPath(volatileStatus), printStatusMap(volatileMap));
       } catch (IOException e) {
         String message =

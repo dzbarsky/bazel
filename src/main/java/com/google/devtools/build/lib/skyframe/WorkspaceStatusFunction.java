@@ -40,9 +40,12 @@ public class WorkspaceStatusFunction implements SkyFunction {
         WorkspaceStatusValue.BUILD_INFO_KEY.equals(skyKey), WorkspaceStatusValue.BUILD_INFO_KEY);
     WorkspaceStatusAction action = workspaceStatusActionFactory.get();
 
-    ActionLookupData generatingActionKey =
-        ActionLookupData.createUnshareable(WorkspaceStatusValue.BUILD_INFO_KEY, 0);
+    Artifact volatileStatus = action.getVolatileStatus();
     for (Artifact output : action.getOutputs()) {
+      ActionLookupData generatingActionKey =
+          output.equals(volatileStatus)
+              ? WorkspaceStatusValue.VOLATILE_ACTION_LOOKUP_DATA
+              : WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA;
       ((DerivedArtifact) output).setGeneratingActionKey(generatingActionKey);
     }
 

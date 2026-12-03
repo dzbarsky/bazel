@@ -741,7 +741,9 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
     // TODO: b/330770905 - Rewrite this to use pattern matching when available.
     // Also remove ActionLookupData since all such nodes depend on ActionLookupKey nodes and
     // deleting en masse is cheaper than deleting via graph traversal (b/192863968).
-    if (k instanceof ArtifactNestedSetKey || k instanceof ActionLookupData) {
+    if (k instanceof ArtifactNestedSetKey
+        || k instanceof ActionLookupData
+        || k.equals(WorkspaceStatusValue.EXECUTION_KEY)) {
       return true;
     }
     // Remove BuildConfigurationKeys except for the currently active key and the keys for the

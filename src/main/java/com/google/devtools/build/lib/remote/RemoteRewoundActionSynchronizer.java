@@ -491,7 +491,7 @@ public final class RemoteRewoundActionSynchronizer implements RewoundActionSynch
     try {
       var owner =
           (ActionLookupValue) checkNotNull(graph.getValue(key.getActionLookupKey()), artifact);
-      ActionAnalysisMetadata generatingAction = owner.getActions().get(key.getActionIndex());
+      ActionAnalysisMetadata generatingAction = owner.getActionMetadata(key.getActionIndex());
       if (artifact.isTreeArtifact() && generatingAction instanceof ActionTemplate) {
         // Crucially, action template expansion is never rewound and can thus be queried without
         // locking.
@@ -501,7 +501,7 @@ public final class RemoteRewoundActionSynchronizer implements RewoundActionSynch
             (ActionTemplateExpansionValue) checkNotNull(graph.getValue(expansionKey), artifact);
         return Lists.transform(
             expansion.getGeneratingActionKeys(artifact),
-            expandedKey -> actionKeyFor(expansion.getActions().get(expandedKey.getActionIndex())));
+            expandedKey -> actionKeyFor(expansion.getActionMetadata(expandedKey.getActionIndex())));
       }
       // A tree artifact that is the output of a regular action is always consumed as a whole.
       PathFragment generatingActionKey = actionKeyFor(generatingAction);

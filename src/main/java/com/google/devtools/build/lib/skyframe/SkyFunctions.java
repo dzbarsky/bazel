@@ -117,6 +117,10 @@ public final class SkyFunctions {
   // Action execution can be nondeterministic, so semi-hermetic.
   public static final SkyFunctionName ACTION_EXECUTION =
       SkyFunctionName.createSemiHermetic("ACTION_EXECUTION");
+  // Executes the single WorkspaceStatusAction per build; individual status artifacts project from
+  // this value so volatile-status.txt churn does not dirty stable-status.txt consumers.
+  public static final SkyFunctionName WORKSPACE_STATUS_EXECUTION =
+      SkyFunctionName.createSemiHermetic("WORKSPACE_STATUS_EXECUTION");
   public static final SkyFunctionName ARTIFACT_NESTED_SET =
       SkyFunctionName.createHermetic("ARTIFACT_NESTED_SET");
   public static final SkyFunctionName RECURSIVE_FILESYSTEM_TRAVERSAL =
