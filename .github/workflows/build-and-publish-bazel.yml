@@ -248,6 +248,7 @@ jobs:
           $config = @()
           if ($env:ARTIFACT_ARCH -eq 'arm64') { $config += '--config=windows_arm64' }
           ./bazelisk.exe --output_user_root=C:/b --batch --nohome_rc --nosystem_rc build `
+            "--extra_toolchains=@local_config_cc_toolchains//:cc-toolchain-x64_windows,@local_config_cc_toolchains//:cc-toolchain-arm64_windows" `
             --config=buildbuddy-cache `
             --remote_download_all `
             "--remote_header=x-buildbuddy-api-key=$env:BUILDBUDDY_API_KEY" `
