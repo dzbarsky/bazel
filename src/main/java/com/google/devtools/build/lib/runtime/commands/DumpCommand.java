@@ -818,7 +818,7 @@ public class DumpCommand implements BlazeCommand {
 
     ImmutableList<BuildConfigurationKey> candidates =
         graph
-            .collectDoneValues(key -> key.functionName().equals(SkyFunctions.BUILD_CONFIGURATION))
+            .collectDoneValues(SkyFunctions.BUILD_CONFIGURATION)
             .keySet()
             .stream()
             .map(key -> (BuildConfigurationKey) key)

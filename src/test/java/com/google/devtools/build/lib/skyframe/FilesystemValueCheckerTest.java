@@ -23,6 +23,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.base.Suppliers;
@@ -90,8 +93,12 @@ import com.google.devtools.build.skyframe.Differencer.Diff;
 import com.google.devtools.build.skyframe.Differencer.DiffWithDelta.Delta;
 import com.google.devtools.build.skyframe.EvaluationContext;
 import com.google.devtools.build.skyframe.EvaluationResult;
+import com.google.devtools.build.skyframe.InMemoryGraph;
 import com.google.devtools.build.skyframe.InMemoryMemoizingEvaluator;
+import com.google.devtools.build.skyframe.IntVersion;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
+import com.google.devtools.build.skyframe.NodeEntry;
+import com.google.devtools.build.skyframe.QueryableGraph.Reason;
 import com.google.devtools.build.skyframe.RecordingDifferencer;
 import com.google.devtools.build.skyframe.SequencedRecordingDifferencer;
 import com.google.devtools.build.skyframe.SkyFunction;
@@ -115,6 +122,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import org.junit.Before;
 import org.junit.Ignore;
@@ -2297,6 +2305,122 @@ public final class FilesystemValueCheckerTest {
         return stat.getNodeId();
       }
     };
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void getDirtyActionValues_withIndexedInMemoryGraph_avoidsGetValuesAndDetectsNullAndDirty()
+      throws Exception {
+    Artifact cleanArtifact = createDerivedArtifact("clean");
+    writeFile(cleanArtifact.getPath(), "clean");
+    Artifact dirtyArtifact = createDerivedArtifact("dirty");
+    writeFile(dirtyArtifact.getPath(), "before");
+
+    ActionExecutionValue cleanValue =
+        ActionsTestUtil.createActionExecutionValue(
+            ImmutableMap.of(cleanArtifact, createMetadataFromFilesystem(cleanArtifact)));
+    ActionExecutionValue dirtyValue =
+        ActionsTestUtil.createActionExecutionValue(
+            ImmutableMap.of(dirtyArtifact, createMetadataFromFilesystem(dirtyArtifact)));
+
+    // Modify dirtyArtifact on disk after recording its ActionExecutionValue.
+    writeFile(dirtyArtifact.getPath(), "after-modification");
+
+    ActionLookupData cleanKey = actionLookupData(1);
+    ActionLookupData dirtyKey = actionLookupData(2);
+    ActionLookupData nullValueKey = actionLookupData(3);
+    SkyKey nonActionKey =
+        FileStateValue.key(
+            RootedPath.toRootedPath(Root.fromPath(pkgRoot), PathFragment.create("unrelated")));
+
+    InMemoryGraph graph =
+        spy(
+            InMemoryGraph.create(
+                /* usePooledInterning= */ false, ImmutableSet.of(SkyFunctions.ACTION_EXECUTION)));
+
+    graph.createIfAbsentBatch(
+        null, Reason.OTHER, ImmutableList.of(cleanKey, dirtyKey, nullValueKey, nonActionKey));
+    setDoneValue(graph, cleanKey, cleanValue);
+    setDoneValue(graph, dirtyKey, dirtyValue);
+    setDoneValue(graph, nonActionKey, FileStateValue.NONEXISTENT_FILE_STATE_NODE);
+    // Leave nullValueKey without a value (toValue() == null), matching an in-error/unfinished node.
+
+    FilesystemValueChecker checker =
+        new FilesystemValueChecker(
+            /* tsgm= */ null,
+            SyscallCache.NO_CACHE,
+            XattrProviderOverrider.NO_OVERRIDE,
+            FSVC_THREADS_FOR_TEST);
+
+    Collection<SkyKey> dirtyActions =
+        checker.getDirtyActionValues(
+            graph,
+            batchStat.getBatchStat(fs),
+            ModifiedFileSet.EVERYTHING_MODIFIED,
+            OutputChecker.TRUST_LOCAL_ONLY,
+            (ignored, ignored2) -> {});
+
+    assertThat(dirtyActions).containsExactly(dirtyKey, nullValueKey);
+    verify(graph, never()).getValues();
+    verify(graph, never()).parallelForEach(any(Consumer.class));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void getDirtyKeys_withIndexedInMemoryGraph_avoidsGetValues() throws Exception {
+    RootedPath cleanPath =
+        RootedPath.toRootedPath(Root.fromPath(pkgRoot), PathFragment.create("clean_file"));
+    RootedPath modifiedPath =
+        RootedPath.toRootedPath(Root.fromPath(pkgRoot), PathFragment.create("modified_file"));
+    writeFile(modifiedPath.asPath(), "changed");
+
+    SkyKey cleanKey = FileStateValue.key(cleanPath);
+    SkyKey modifiedKey = FileStateValue.key(modifiedPath);
+    SkyKey missingValueKey =
+        FileStateValue.key(
+            RootedPath.toRootedPath(Root.fromPath(pkgRoot), PathFragment.create("missing_val")));
+    SkyKey unrelatedKey = actionLookupData(99);
+
+    InMemoryGraph graph =
+        spy(
+            InMemoryGraph.create(
+                /* usePooledInterning= */ false,
+                ImmutableSet.of(FileStateKey.FILE_STATE, SkyFunctions.DIRECTORY_LISTING_STATE)));
+
+    graph.createIfAbsentBatch(
+        null, Reason.OTHER, ImmutableList.of(cleanKey, modifiedKey, missingValueKey, unrelatedKey));
+    setDoneValue(graph, cleanKey, FileStateValue.NONEXISTENT_FILE_STATE_NODE);
+    setDoneValue(graph, modifiedKey, FileStateValue.NONEXISTENT_FILE_STATE_NODE);
+    // missingValueKey stays without a value and should be skipped when checkMissingValues=false.
+
+    FilesystemValueChecker checker =
+        new FilesystemValueChecker(
+            /* tsgm= */ null,
+            SyscallCache.NO_CACHE,
+            XattrProviderOverrider.NO_OVERRIDE,
+            FSVC_THREADS_FOR_TEST);
+
+    var diff =
+        checker.getDirtyKeys(graph, DirtinessCheckerUtils.createBasicFilesystemDirtinessChecker());
+
+    assertThat(diff.changedKeysWithoutNewValues()).isEmpty();
+    assertThat(diff.changedKeysWithNewValues().keySet()).containsExactly(modifiedKey);
+    assertThat(diff.getNumKeysChecked()).isEqualTo(2);
+    verify(graph, never()).getValues();
+    verify(graph, never()).parallelForEach(any(Consumer.class));
+  }
+
+  private static void setDoneValue(InMemoryGraph graph, SkyKey key, SkyValue value)
+      throws InterruptedException {
+    NodeEntry entry = graph.get(null, Reason.OTHER, key);
+    entry.addReverseDepAndCheckIfDone(null);
+    entry.markRebuilding();
+    entry.setValue(value, IntVersion.of(0), null);
+  }
+
+  private static FileArtifactValue createMetadataFromFilesystem(Artifact artifact)
+      throws IOException {
+    return FileArtifactValue.createForTesting(artifact);
   }
 
   private static Diff getDirtyFilesystemKeys(

@@ -2295,7 +2295,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     return ImmutableList.copyOf(
         memoizingEvaluator
             .getInMemoryGraph()
-            .collectDoneValues(key -> SkyFunctions.BUILD_CONFIGURATION.equals(key.functionName()))
+            .collectDoneValues(SkyFunctions.BUILD_CONFIGURATION)
             .keySet());
   }
 
@@ -4252,12 +4252,14 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       try (SilentCloseable c = Profiler.instance().profile("fsvc.getDirtyKeys")) {
         var graph = memoizingEvaluator.getInMemoryGraph();
         var keyFilter = DirtinessCheckerUtils.createBasicFilesystemDirtinessChecker();
+        ImmutableSet<SkyFunctionName> filesystemFunctionNames =
+            checkNotNull(keyFilter.getApplicableFunctionNames());
         Map<SkyKey, SkyValue> filesystemValues;
         if (externalDirtinessChecker != null && !checkExternalRepositoryFiles) {
           var omittedExternalRepoFile = new AtomicBoolean();
           filesystemValues =
               graph.collectDoneValues(
-                  keyFilter::applies,
+                  filesystemFunctionNames,
                   key -> {
                     var path = (RootedPath) key.argument();
                     // The missing-diff checker takes precedence over the external checker.
@@ -4274,7 +4276,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
             tmpExternalFilesHelper.noteExternalRepoFilesSeen();
           }
         } else {
-          filesystemValues = graph.collectDoneValues(keyFilter::applies);
+          filesystemValues = graph.collectDoneValues(filesystemFunctionNames);
         }
         batchDirtyResult =
             fsvc.getDirtyKeys(
@@ -4673,7 +4675,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
                       : outputService::getXattrProvider,
                   /* numThreads= */ 200)
               .getDirtyKeys(
-                  memoizingEvaluator.getValues(),
+                  memoizingEvaluator.getInMemoryGraph(),
                   DirtinessCheckerUtils.createBasicFilesystemDirtinessChecker());
     } else {
       diff = getDiff(tsgm, modifiedFileSet, pathEntry, /* fsvcThreads= */ 200);

@@ -251,7 +251,7 @@ public class ConfigCommand implements BlazeCommand {
         env.getRuntime().getWorkspace().getSkyframeExecutor().getEvaluator();
     return evaluator
         .getInMemoryGraph()
-        .collectDoneValues(key -> SkyFunctions.BUILD_CONFIGURATION.equals(key.functionName()))
+        .collectDoneValues(SkyFunctions.BUILD_CONFIGURATION)
         .entrySet()
         .stream()
         .collect(

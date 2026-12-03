@@ -17,8 +17,10 @@ import static com.google.common.base.Preconditions.checkState;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.devtools.build.lib.util.TestType;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * An in-memory {@link MemoizingEvaluator} that uses the eager invalidation strategy. This class is,
@@ -63,6 +65,28 @@ public final class InMemoryMemoizingEvaluator extends AbstractInMemoryMemoizingE
       EmittedEventState emittedEventState,
       boolean keepEdges,
       boolean usePooledInterning) {
+    this(
+        skyFunctions,
+        differencer,
+        progressReceiver,
+        graphInconsistencyReceiver,
+        eventFilter,
+        emittedEventState,
+        keepEdges,
+        usePooledInterning,
+        ImmutableSet.of());
+  }
+
+  public InMemoryMemoizingEvaluator(
+      Map<SkyFunctionName, SkyFunction> skyFunctions,
+      Differencer differencer,
+      EvaluationProgressReceiver progressReceiver,
+      GraphInconsistencyReceiver graphInconsistencyReceiver,
+      EventFilter eventFilter,
+      EmittedEventState emittedEventState,
+      boolean keepEdges,
+      boolean usePooledInterning,
+      Set<SkyFunctionName> indexedFunctionNames) {
     super(
         ImmutableMap.copyOf(skyFunctions),
         differencer,
@@ -74,7 +98,7 @@ public final class InMemoryMemoizingEvaluator extends AbstractInMemoryMemoizingE
         Version.minimal());
     this.graph =
         keepEdges
-            ? InMemoryGraph.create(usePooledInterning)
+            ? InMemoryGraph.create(usePooledInterning, indexedFunctionNames)
             : InMemoryGraph.createEdgeless(usePooledInterning);
   }
 

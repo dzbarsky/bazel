@@ -422,27 +422,27 @@ public class LocalDiffAwarenessIntegrationTest extends SkyframeIntegrationTestBa
     buildTarget("//hello:BUILD");
     // New package path on first build triggers full-graph work.
     calledGetValues.set(0);
-    // getValuesAndExceptions() called during output file checking (although if an output service is
-    // able to report modified files in practice there is no iteration).
+    // Output file checking walks the ACTION_EXECUTION secondary index rather than calling
+    // getValues().
 
     buildTarget("//hello:BUILD");
-    assertThat(calledGetValues.getAndSet(0)).isEqualTo(1);
+    assertThat(calledGetValues.getAndSet(0)).isEqualTo(0);
 
     // Now bring the external symlink into Bazel's awareness.
     buildTarget("//hello:target");
     assertContents("one", "//hello:target");
-    assertThat(calledGetValues.getAndSet(0)).isEqualTo(1);
+    assertThat(calledGetValues.getAndSet(0)).isEqualTo(0);
 
     // Builds that follow a build containing an external file don't trigger a traversal.
     buildTarget("//hello:target");
     assertContents("one", "//hello:target");
-    assertThat(calledGetValues.getAndSet(0)).isEqualTo(1);
+    assertThat(calledGetValues.getAndSet(0)).isEqualTo(0);
 
     write(externalLink, "two");
 
     buildTarget("//hello:target");
     // External file changes are tracked.
     assertContents("two", "//hello:target");
-    assertThat(calledGetValues.getAndSet(0)).isEqualTo(1);
+    assertThat(calledGetValues.getAndSet(0)).isEqualTo(0);
   }
 }
