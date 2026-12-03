@@ -15,6 +15,7 @@ package com.google.devtools.build.lib.concurrent;
 
 import static com.google.common.base.Preconditions.checkState;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import java.util.ArrayList;
 import java.util.concurrent.AbstractExecutorService;
@@ -48,12 +49,15 @@ public final class WorkStealingThreadPoolExecutor extends AbstractExecutorServic
   private final ConcurrentHashMap<Thread, Worker> workerMap;
 
   private final ImmutableList<Worker> workers;
+  private final int scanStep;
   private final CountDownLatch deregisteredWorkersCountDown;
   private volatile boolean isShutdown;
   private final AtomicInteger remainingTasks = new AtomicInteger(0);
+  private final AtomicInteger searchingWorkers = new AtomicInteger(0);
+  private final AtomicInteger waitingWorkers = new AtomicInteger(0);
   private final ReentrantLock remainingTasksAvailableLock = new ReentrantLock();
 
-  /** A condition object for the condition {@code remainingTasks.get() > 0}. */
+  /** A condition object signaled when queued tasks exceed currently searching workers. */
   @GuardedBy("remainingTasksAvailableLock")
   private final Condition remainingTasksAvailableCondition =
       remainingTasksAvailableLock.newCondition();
@@ -91,6 +95,7 @@ public final class WorkStealingThreadPoolExecutor extends AbstractExecutorServic
 
     this.threadFactory = threadFactory;
     this.workerMap = new ConcurrentHashMap<>(parallelism);
+    this.scanStep = computeScanStep(parallelism);
     this.deregisteredWorkersCountDown = new CountDownLatch(parallelism);
 
     ArrayList<Thread> threads = new ArrayList<>(parallelism);
@@ -105,6 +110,30 @@ public final class WorkStealingThreadPoolExecutor extends AbstractExecutorServic
     for (var thread : threads) {
       thread.start();
     }
+  }
+
+  /**
+   * Computes a stride coprime to {@code parallelism} so that {@link #scan()} visits every worker
+   * exactly once regardless of pool size (including multiples of 31).
+   */
+  private static int computeScanStep(int parallelism) {
+    if (parallelism <= 1) {
+      return 1;
+    }
+    int step = 31;
+    while (gcd(step, parallelism) != 1) {
+      step += 2;
+    }
+    return step;
+  }
+
+  private static int gcd(int a, int b) {
+    while (b != 0) {
+      int t = a % b;
+      a = b;
+      b = t;
+    }
+    return a;
   }
 
   private static class Worker implements Runnable {
@@ -151,7 +180,7 @@ public final class WorkStealingThreadPoolExecutor extends AbstractExecutorServic
     private Runnable poll() {
       Runnable task = queue.poll();
       if (task != null) {
-        pool.remainingTasks.decrementAndGet();
+        pool.onTaskDequeued();
       }
       return task;
     }
@@ -168,7 +197,7 @@ public final class WorkStealingThreadPoolExecutor extends AbstractExecutorServic
     private Runnable steal() {
       Runnable task = queue.steal();
       if (task != null) {
-        pool.remainingTasks.decrementAndGet();
+        pool.onTaskDequeued();
       }
       return task;
     }
@@ -183,6 +212,12 @@ public final class WorkStealingThreadPoolExecutor extends AbstractExecutorServic
         pool.remainingTasks.decrementAndGet();
         remainingTasks.add(task);
       }
+    }
+  }
+
+  private void onTaskDequeued() {
+    if (remainingTasks.decrementAndGet() <= 0 && isShutdown && waitingWorkers.get() > 0) {
+      signalAllWorkers();
     }
   }
 
@@ -204,18 +239,37 @@ public final class WorkStealingThreadPoolExecutor extends AbstractExecutorServic
   }
 
   /**
+   * Attempts to claim a search slot so at most {@code remainingTasks} idle workers scan queues
+   * concurrently, preventing thundering-herd O(parallelism) scanning when few tasks are queued.
+   */
+  private boolean tryEnterSearching() {
+    while (true) {
+      int searching = searchingWorkers.get();
+      int remaining = remainingTasks.get();
+      if (remaining <= searching) {
+        return false;
+      }
+      if (searchingWorkers.compareAndSet(searching, searching + 1)) {
+        return true;
+      }
+    }
+  }
+
+  /**
    * Retrieves and removes a task from a random worker in the pool, or returns {@code null} if no
    * task is available.
    */
   @Nullable
   private Runnable scan() {
     int numWorkers = workers.size();
-    // Scan workers starting at a random location and with a fixed step. Use an arbitrary prime
-    // number for the step so that it shares no common divisor with `numWorkers`, thus ensuring
-    // that each of the `numWorkers` iterations visits a distinct worker.
+    // Scan workers starting at a random location with a coprime step so every worker is visited
+    // once without hotspots.
     int i = ThreadLocalRandom.current().nextInt(numWorkers);
-    int step = 31;
+    int step = scanStep;
     for (int n = numWorkers; n > 0; n--) {
+      if ((n & 15) == 0 && remainingTasks.get() <= 0) {
+        return null;
+      }
       Runnable task = workers.get(i).steal();
       if (task != null) {
         return task;
@@ -236,31 +290,56 @@ public final class WorkStealingThreadPoolExecutor extends AbstractExecutorServic
   private Runnable pollOrStealOrWaitTask(Worker worker) {
     while (true) {
       Runnable task = worker.poll();
-      if (task == null) {
-        task = scan();
-      }
       if (task != null) {
         return task;
       }
 
+      if (tryEnterSearching()) {
+        try {
+          task = scan();
+        } finally {
+          searchingWorkers.decrementAndGet();
+        }
+        if (task != null) {
+          // Steal handoff: if more tasks remain than currently searching workers, wake another
+          // parked worker so remaining queued tasks do not wait behind this worker running `task`.
+          maybeSignalOneWorker();
+          return task;
+        }
+      }
+
       remainingTasksAvailableLock.lock();
       try {
-        // Only wait if there is no pending tasks and more tasks are allowed to be submitted.
-        // Otherwise, the thread may never be signaled.
-        while (remainingTasks.get() == 0) {
-          if (isShutdown) {
-            return null;
-          }
+        waitingWorkers.incrementAndGet();
+        try {
+          // Park whenever there are no uncovered queued tasks (remainingTasks <= searchingWorkers).
+          // Because addTask enqueues before incrementing remainingTasks, remainingTasks can
+          // transiently be negative when a task is stolen immediately; using `<=` ensures idle
+          // workers still park instead of spinning.
+          while (remainingTasks.get() <= searchingWorkers.get()) {
+            if (isShutdown && remainingTasks.get() <= 0) {
+              return null;
+            }
 
-          try {
-            remainingTasksAvailableCondition.await();
-          } catch (InterruptedException e) {
-            // Intentionally ignored
+            try {
+              remainingTasksAvailableCondition.await();
+            } catch (InterruptedException e) {
+              // Intentionally ignored
+            }
           }
+        } finally {
+          waitingWorkers.decrementAndGet();
         }
       } finally {
         remainingTasksAvailableLock.unlock();
       }
+    }
+  }
+
+  /** Wakes one parked worker if any are waiting and queued tasks exceed searching workers. */
+  private void maybeSignalOneWorker() {
+    if (waitingWorkers.get() > 0 && remainingTasks.get() > searchingWorkers.get()) {
+      signalOneWorker();
     }
   }
 
@@ -284,6 +363,11 @@ public final class WorkStealingThreadPoolExecutor extends AbstractExecutorServic
     }
   }
 
+  @VisibleForTesting
+  int getWaitingWorkerCount() {
+    return waitingWorkers.get();
+  }
+
   @Override
   public void shutdown() {
     isShutdown = true;
@@ -301,6 +385,7 @@ public final class WorkStealingThreadPoolExecutor extends AbstractExecutorServic
     for (var thread : workerMap.keySet()) {
       thread.interrupt();
     }
+    signalAllWorkers();
     return remainingTasks.build();
   }
 
@@ -334,7 +419,7 @@ public final class WorkStealingThreadPoolExecutor extends AbstractExecutorServic
       worker = getRandomWorker();
     }
     worker.addTask(command);
-    // Wake up an idle worker to give it a chance to steal the task.
-    signalOneWorker();
+    // Wake up an idle worker if any are parked and not already covered by searching workers.
+    maybeSignalOneWorker();
   }
 }
