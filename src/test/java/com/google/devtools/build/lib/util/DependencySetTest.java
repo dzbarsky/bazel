@@ -25,8 +25,10 @@ import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.nio.charset.Charset;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Set;
 import org.junit.Test;
@@ -308,4 +310,114 @@ public class DependencySetTest {
     assertThat("/" + depSet2.getOutputFileName()).isEqualTo(depSet1.getOutputFileName());
   }
 
+  @Test
+  public void dotDParser_byteString_singleAndMultiChunkAndNonMutatingByteArray() throws Exception {
+    Path execRoot = root.getRelative("execroot");
+    String dotdText =
+        "hello.o : \\\r\n"
+            + "  pkg/foo.cc pkg/../pkg2/foo.h pkg//dup/bar.h \\\n"
+            + "  /usr/include/stdio.h ../external_repo/bar.h \\\r"
+            + "  dir/my\\ file.h dir/$$foo/bar$$$$baz.h dir/lit\\slash.h \\\n"
+            + "  split_\\\n"
+            + "name.h\r\n"
+            + "hello2.o: second/other.h\n";
+    byte[] rawBytes = dotdText.getBytes(ISO_8859_1);
+    byte[] rawBytesCopy = Arrays.copyOf(rawBytes, rawBytes.length);
+
+    DependencySet fromArray = new DependencySet(execRoot).process(rawBytes);
+    // process(byte[]) must not mutate the caller's array.
+    assertThat(rawBytes).isEqualTo(rawBytesCopy);
+
+    ImmutableList<PathFragment> expectedDeps =
+        ImmutableList.of(
+            PathFragment.create("pkg/foo.cc"),
+            PathFragment.create("pkg2/foo.h"),
+            PathFragment.create("pkg/dup/bar.h"),
+            PathFragment.create("/usr/include/stdio.h"),
+            PathFragment.create("/external_repo/bar.h"),
+            PathFragment.create("dir/my file.h"),
+            PathFragment.create("dir/$foo/bar$$baz.h"),
+            PathFragment.create("dir/lit\\slash.h"),
+            PathFragment.create("split_name.h"),
+            PathFragment.create("second/other.h"));
+    assertThat(fromArray.getDependencies()).containsExactlyElementsIn(expectedDeps).inOrder();
+    assertThat(fromArray.getOutputFileName()).isEqualTo("hello2.o");
+
+    // Flat single-buffer ByteString.
+    ByteString flat = ByteString.copyFrom(rawBytes);
+    DependencySet fromFlat = new DependencySet(execRoot).process(flat);
+    assertThat(fromFlat.getDependencies()).containsExactlyElementsIn(expectedDeps).inOrder();
+    assertThat(fromFlat.getOutputFileName()).isEqualTo("hello2.o");
+
+    // Multi-chunk RopeByteString split at every possible 2-way boundary.
+    for (int split = 1; split < rawBytes.length; split++) {
+      ByteString chunked =
+          ByteString.copyFrom(rawBytes, 0, split)
+              .concat(ByteString.copyFrom(rawBytes, split, rawBytes.length - split));
+      DependencySet fromChunked = new DependencySet(execRoot).process(chunked);
+      assertThat(fromChunked.getDependencies()).containsExactlyElementsIn(expectedDeps).inOrder();
+      assertThat(fromChunked.getOutputFileName()).isEqualTo("hello2.o");
+    }
+
+    // Extreme multi-chunk RopeByteString with 1-byte chunks (plus empty chunks interleaved)
+    // to exercise every escape, colon, CRLF, and token across chunk boundaries.
+    ByteString oneByteChunks = ByteString.EMPTY;
+    for (int i = 0; i < rawBytes.length; i++) {
+      oneByteChunks = oneByteChunks.concat(ByteString.copyFrom(rawBytes, i, 1));
+    }
+    DependencySet fromOneByteChunks = new DependencySet(execRoot).process(oneByteChunks);
+    assertThat(fromOneByteChunks.getDependencies())
+        .containsExactlyElementsIn(expectedDeps)
+        .inOrder();
+    assertThat(fromOneByteChunks.getOutputFileName()).isEqualTo("hello2.o");
+  }
+
+  @Test
+  public void dotDParser_byteString_emptyAndMissingNewline() throws Exception {
+    DependencySet empty = newDependencySet().process(ByteString.EMPTY);
+    assertThat(empty.getDependencies()).isEmpty();
+    assertThat(empty.getOutputFileName()).isNull();
+
+    ByteString noNewline = ByteString.copyFromUtf8("hello.o: foo.cc");
+    IOException e = assertThrows(IOException.class, () -> newDependencySet().process(noNewline));
+    assertThat(e).hasMessageThat().contains("File does not end in a newline");
+  }
+
+  @Test
+  public void dotDParser_pathCache_handlesNormalizedUnnormalizedAndDifferentRoots()
+      throws Exception {
+    Path execRoot1 = root.getRelative("execroot1");
+    Path execRoot2 = root.getRelative("execroot2");
+    ByteString dotd =
+        ByteString.copyFromUtf8(
+            "out.o: pkg/cached_header.h pkg//cached_header.h pkg/./cached_header.h "
+                + "../escaped/header.h\n");
+
+    DependencySet first = new DependencySet(execRoot1).process(dotd);
+    DependencySet second = new DependencySet(execRoot2).process(dotd);
+
+    assertThat(first.getDependencies())
+        .containsExactly(
+            PathFragment.create("pkg/cached_header.h"),
+            PathFragment.create("pkg/cached_header.h"),
+            PathFragment.create("pkg/cached_header.h"),
+            PathFragment.create("/escaped/header.h"))
+        .inOrder();
+    assertThat(second.getDependencies())
+        .containsExactly(
+            PathFragment.create("pkg/cached_header.h"),
+            PathFragment.create("pkg/cached_header.h"),
+            PathFragment.create("pkg/cached_header.h"),
+            PathFragment.create("/escaped/header.h"))
+        .inOrder();
+
+    // Uplevel path staying under different roots must resolve against each root independently.
+    Path deepRoot1 = root.getRelative("a/b/root1");
+    Path deepRoot2 = root.getRelative("x/y/root2");
+    ByteString uplevelDotd = ByteString.copyFromUtf8("out.o: ../sibling/h.h\n");
+    assertThat(new DependencySet(deepRoot1).process(uplevelDotd).getDependencies())
+        .containsExactly(PathFragment.create("/a/b/sibling/h.h"));
+    assertThat(new DependencySet(deepRoot2).process(uplevelDotd).getDependencies())
+        .containsExactly(PathFragment.create("/x/y/sibling/h.h"));
+  }
 }

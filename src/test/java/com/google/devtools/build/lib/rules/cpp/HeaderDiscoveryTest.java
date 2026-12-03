@@ -454,6 +454,54 @@ public final class HeaderDiscoveryTest {
                 NestedSetBuilder.emptySet(Order.STABLE_ORDER)));
   }
 
+  @Test
+  public void emptyTreeArtifacts_unresolvedHeader_skipsTreeLookupWhenValidationDisabled()
+      throws Exception {
+    ArtifactResolver artifactResolver = mock(ArtifactResolver.class);
+
+    NestedSet<Artifact> result =
+        HeaderDiscovery.discoverInputsFromDependencies(
+            nonWindowsAction(),
+            ActionsTestUtil.createArtifact(derivedArtifactRoot, derivedRoot.getRelative("foo.cc")),
+            /* shouldValidateInclusions= */ false,
+            ImmutableList.of(PathFragment.create(DERIVED_SEGMENT + "/missing/header.h")),
+            /* permittedSystemIncludePrefixes= */ ImmutableList.of(),
+            NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+            execRoot,
+            artifactResolver,
+            PathMapper.NOOP);
+
+    assertThat(result.toList()).isEmpty();
+  }
+
+  @Test
+  public void treeArtifacts_directChildAndNestedSubdir_matchedWithPathMapper() throws Exception {
+    ArtifactResolver artifactResolver = mock(ArtifactResolver.class);
+    TreeArtifact tree = treeArtifact(derivedRoot.getRelative("tree_artifact"));
+    PathMapper prefixMapper =
+        execPath ->
+            execPath.startsWith(PathFragment.create(DERIVED_SEGMENT))
+                ? PathFragment.create("mapped").getRelative(execPath)
+                : execPath;
+
+    NestedSet<Artifact> result =
+        HeaderDiscovery.discoverInputsFromDependencies(
+            nonWindowsAction(),
+            ActionsTestUtil.createArtifact(derivedArtifactRoot, derivedRoot.getRelative("foo.cc")),
+            /* shouldValidateInclusions= */ true,
+            ImmutableList.of(
+                PathFragment.create("mapped/" + DERIVED_SEGMENT + "/tree_artifact/direct.h"),
+                PathFragment.create(
+                    "mapped/" + DERIVED_SEGMENT + "/tree_artifact/sub/dir/nested.h")),
+            /* permittedSystemIncludePrefixes= */ ImmutableList.of(),
+            NestedSetBuilder.create(Order.STABLE_ORDER, tree),
+            execRoot,
+            artifactResolver,
+            prefixMapper);
+
+    assertThat(result.toList()).containsExactly(tree);
+  }
+
   // Helpers
 
   private NestedSet<Artifact> discoverInputs(

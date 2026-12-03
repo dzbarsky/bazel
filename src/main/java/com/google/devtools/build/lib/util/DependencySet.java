@@ -23,12 +23,17 @@ import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
@@ -55,6 +60,15 @@ import javax.annotation.Nullable;
  */
 public final class DependencySet {
 
+  // Bounded 2-way set-associative cache of already-normalized, non-uplevel PathFragments on Unix.
+  // Header paths repeat heavily across C++ .d files in a build; matching directly against raw
+  // ISO-8859-1 bytes avoids allocating intermediate Strings and PathFragments on cache hits.
+  private static final int PATH_CACHE_BUCKETS = 1 << 13; // 8,192 buckets x 2 ways = 16,384 slots
+  private static final int PATH_CACHE_BUCKET_MASK = PATH_CACHE_BUCKETS - 1;
+  private static final int MAX_CACHED_PATH_LENGTH = 512;
+  private static final AtomicReferenceArray<PathFragment> PATH_CACHE =
+      new AtomicReferenceArray<>(PATH_CACHE_BUCKETS * 2);
+
   /**
    * The dependent files that this DependencySet embodies, in the order in which they were added.
    * Relative paths are relative to {@link #root}.
@@ -63,7 +77,7 @@ public final class DependencySet {
    * relative, and turning each of them into an absolute {@link Path} only for the consumer to make
    * it relative again is a measurable cost in large C++ builds.
    */
-  private final Collection<PathFragment> dependencies = new ArrayList<>();
+  private final ArrayList<PathFragment> dependencies = new ArrayList<>();
 
   private final Path root;
   private String outputFileName;
@@ -113,6 +127,142 @@ public final class DependencySet {
     dependencies.add(depPath);
   }
 
+  private void addDependencyFromBytes(byte[] bytes, int start, int len) {
+    if (OS.getCurrent() != OS.WINDOWS && len <= MAX_CACHED_PATH_LENGTH) {
+      int hash = hashBytes(bytes, start, len);
+      int base = (hash & PATH_CACHE_BUCKET_MASK) << 1;
+      PathFragment c0 = PATH_CACHE.getAcquire(base);
+      if (c0 != null && matchesIso88591(c0.getPathString(), bytes, start, len)) {
+        dependencies.add(c0);
+        return;
+      }
+      PathFragment c1 = PATH_CACHE.getAcquire(base + 1);
+      if (c1 != null && matchesIso88591(c1.getPathString(), bytes, start, len)) {
+        dependencies.add(c1);
+        return;
+      }
+      String dep = new String(bytes, start, len, ISO_8859_1);
+      PathFragment depPath = PathFragment.create(dep);
+      if (depPath.containsUplevelReferences()) {
+        depPath = root.asFragment().getRelative(depPath);
+      } else if (depPath.getPathString().equals(dep)) {
+        cachePathFragment(base, hash, c0, c1, depPath);
+      }
+      dependencies.add(depPath);
+      return;
+    }
+    addDependency(new String(bytes, start, len, ISO_8859_1));
+  }
+
+  @Nullable
+  private byte[] addDependencyFromByteBuffer(
+      ByteBuffer buf, int start, int len, @Nullable byte[] scratch) {
+    if (OS.getCurrent() != OS.WINDOWS && len <= MAX_CACHED_PATH_LENGTH) {
+      int hash = hashByteBuffer(buf, start, len);
+      int base = (hash & PATH_CACHE_BUCKET_MASK) << 1;
+      PathFragment c0 = PATH_CACHE.getAcquire(base);
+      if (c0 != null && matchesIso88591(c0.getPathString(), buf, start, len)) {
+        dependencies.add(c0);
+        return scratch;
+      }
+      PathFragment c1 = PATH_CACHE.getAcquire(base + 1);
+      if (c1 != null && matchesIso88591(c1.getPathString(), buf, start, len)) {
+        dependencies.add(c1);
+        return scratch;
+      }
+      scratch = ensureScratchCapacityForOverwrite(scratch, len);
+      buf.get(start, scratch, 0, len);
+      String dep = new String(scratch, 0, len, ISO_8859_1);
+      PathFragment depPath = PathFragment.create(dep);
+      if (depPath.containsUplevelReferences()) {
+        depPath = root.asFragment().getRelative(depPath);
+      } else if (depPath.getPathString().equals(dep)) {
+        cachePathFragment(base, hash, c0, c1, depPath);
+      }
+      dependencies.add(depPath);
+      return scratch;
+    }
+    scratch = ensureScratchCapacityForOverwrite(scratch, len);
+    buf.get(start, scratch, 0, len);
+    addDependency(new String(scratch, 0, len, ISO_8859_1));
+    return scratch;
+  }
+
+  private static void cachePathFragment(
+      int base, int hash, @Nullable PathFragment c0, @Nullable PathFragment c1, PathFragment val) {
+    if (c0 == null) {
+      PATH_CACHE.setRelease(base, val);
+    } else if (c1 == null) {
+      PATH_CACHE.setRelease(base + 1, val);
+    } else {
+      PATH_CACHE.setRelease(base + ((hash >>> 13) & 1), val);
+    }
+  }
+
+  private static int hashBytes(byte[] bytes, int start, int len) {
+    int h = 0;
+    for (int i = 0; i < len; i++) {
+      h = 31 * h + (bytes[start + i] & 0xFF);
+    }
+    return mixHash(h);
+  }
+
+  private static int hashByteBuffer(ByteBuffer buf, int start, int len) {
+    int h = 0;
+    for (int i = 0; i < len; i++) {
+      h = 31 * h + (buf.get(start + i) & 0xFF);
+    }
+    return mixHash(h);
+  }
+
+  private static int mixHash(int h) {
+    h ^= (h >>> 16);
+    h *= 0x7feb352d;
+    h ^= (h >>> 15);
+    return h;
+  }
+
+  private static boolean matchesIso88591(String s, byte[] bytes, int start, int len) {
+    if (s.length() != len) {
+      return false;
+    }
+    for (int i = 0; i < len; i++) {
+      if (s.charAt(i) != (bytes[start + i] & 0xFF)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean matchesIso88591(String s, ByteBuffer buf, int start, int len) {
+    if (s.length() != len) {
+      return false;
+    }
+    for (int i = 0; i < len; i++) {
+      if (s.charAt(i) != (buf.get(start + i) & 0xFF)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static byte[] ensureScratchCapacity(@Nullable byte[] scratch, int needed) {
+    if (scratch == null) {
+      return new byte[Math.max(256, needed)];
+    }
+    if (scratch.length < needed) {
+      return Arrays.copyOf(scratch, Math.max(scratch.length << 1, needed));
+    }
+    return scratch;
+  }
+
+  private static byte[] ensureScratchCapacityForOverwrite(@Nullable byte[] scratch, int needed) {
+    if (scratch == null || scratch.length < needed) {
+      return new byte[Math.max(256, needed)];
+    }
+    return scratch;
+  }
+
   private String translatePath(String path) {
     if (OS.getCurrent() != OS.WINDOWS) {
       return path;
@@ -131,7 +281,34 @@ public final class DependencySet {
   }
 
   /**
-   * Parses a .d file.
+   * Parses a .d file from a {@link ByteString} without copying its backing bytes into an
+   * intermediate {@code byte[]}.
+   *
+   * <p>Performance-critical! In large C++ builds there are lots of .d files to read, and some of
+   * them reach into hundreds of kilobytes.
+   */
+  @CanIgnoreReturnValue
+  public DependencySet process(ByteString content) throws IOException {
+    final int n = content.size();
+    if (n == 0) {
+      return this;
+    }
+    if (content.byteAt(n - 1) != '\n') {
+      throw new IOException("File does not end in a newline");
+      // From now on, we can safely peek ahead one character when not at a newline.
+    }
+    dependencies.ensureCapacity(dependencies.size() + Math.min(n / 64, 4096));
+    List<ByteBuffer> buffers = content.asReadOnlyByteBufferList();
+    if (buffers.size() == 1) {
+      processByteBuffer(buffers.get(0));
+    } else {
+      processByteBuffers(buffers);
+    }
+    return this;
+  }
+
+  /**
+   * Parses a .d file without mutating {@code content}.
    *
    * <p>Performance-critical! In large C++ builds there are lots of .d files to read, and some of
    * them reach into hundreds of kilobytes.
@@ -139,26 +316,43 @@ public final class DependencySet {
   @CanIgnoreReturnValue
   public DependencySet process(byte[] content) throws IOException {
     final int n = content.length;
-    if (n > 0 && content[n - 1] != '\n') {
+    if (n == 0) {
+      return this;
+    }
+    if (content[n - 1] != '\n') {
       throw new IOException("File does not end in a newline");
       // From now on, we can safely peek ahead one character when not at a newline.
     }
-    // Our write position in content[]; we use the prefix as working space to build strings.
-    int w = 0;
+    dependencies.ensureCapacity(dependencies.size() + Math.min(n / 64, 4096));
+    // Track contiguous unescaped slices [sliceStart, sliceEnd) in content[] without copying; only
+    // spill into scratch when a token contains an escape or skipped character mid-token.
+    byte[] scratch = null;
+    int scratchLen = -1;
+    int sliceStart = 0;
+    int sliceEnd = 0;
     // Have we seen a leading "mumble.o:" on this line yet?  If not, we ignore
     // any dependencies we parse.  This is bug-for-bug compatibility with our
     // MSVC wrapper, which generates invalid .d files :(
     boolean sawTarget = false;
     for (int r = 0; r < n; ) {
+      final int charPos = r;
       final byte c = content[r++];
       switch (c) {
         case ' ':
           // If we haven't yet seen the colon delimiting the target name,
           // keep scanning.  We do this to cope with "foo.o : \" which is
           // valid Makefile syntax produced by the cuda compiler.
-          if (sawTarget && w > 0) {
-            addDependency(new String(content, 0, w, ISO_8859_1));
-            w = 0;
+          if (sawTarget) {
+            if (scratchLen > 0) {
+              addDependencyFromBytes(scratch, 0, scratchLen);
+              scratchLen = -1;
+              sliceStart = 0;
+              sliceEnd = 0;
+            } else if (sliceStart < sliceEnd) {
+              addDependencyFromBytes(content, sliceStart, sliceEnd - sliceStart);
+              sliceStart = 0;
+              sliceEnd = 0;
+            }
           }
           continue;
 
@@ -168,12 +362,18 @@ public final class DependencySet {
 
         case '\n':
           // This closes a filename.
-          // (Arguably if !sawTarget && w > 0 we should report an error,
+          // (Arguably if !sawTarget && tokenLen > 0 we should report an error,
           // as that suggests the .d file is malformed.)
-          if (sawTarget && w > 0) {
-            addDependency(new String(content, 0, w, ISO_8859_1));
+          if (sawTarget) {
+            if (scratchLen > 0) {
+              addDependencyFromBytes(scratch, 0, scratchLen);
+            } else if (sliceStart < sliceEnd) {
+              addDependencyFromBytes(content, sliceStart, sliceEnd - sliceStart);
+            }
           }
-          w = 0;
+          scratchLen = -1;
+          sliceStart = 0;
+          sliceEnd = 0;
           sawTarget = false; // reset for new line
           continue;
 
@@ -184,24 +384,41 @@ public final class DependencySet {
             case ' ':
             case '\n':
             case '\r':
-              if (w > 0) {
-                outputFileName = new String(content, 0, w, ISO_8859_1);
-                w = 0;
+              if (scratchLen > 0) {
+                outputFileName = new String(scratch, 0, scratchLen, ISO_8859_1);
+                scratchLen = -1;
+                sliceStart = 0;
+                sliceEnd = 0;
+                sawTarget = true;
+              } else if (sliceStart < sliceEnd) {
+                outputFileName = new String(content, sliceStart, sliceEnd - sliceStart, ISO_8859_1);
+                sliceStart = 0;
+                sliceEnd = 0;
                 sawTarget = true;
               }
               continue;
             default:
-              content[w++] = c; // copy a colon to filename
-              continue;
+              break; // copy a colon to filename
           }
+          break;
 
         case '\\':
           // Peek ahead at the next character.
           switch (content[r]) {
-              // Backslashes are taken literally except when followed by whitespace.
-              // See the Windows tests for some of the nonsense we have to tolerate.
+            // Backslashes are taken literally except when followed by whitespace.
+            // See the Windows tests for some of the nonsense we have to tolerate.
             case ' ':
-              content[w++] = ' '; // copy a space to the filename
+              if (scratchLen < 0) {
+                int sliceLen = sliceEnd - sliceStart;
+                scratch = ensureScratchCapacity(scratch, sliceLen + 1);
+                if (sliceLen > 0) {
+                  System.arraycopy(content, sliceStart, scratch, 0, sliceLen);
+                }
+                scratchLen = sliceLen;
+              } else {
+                scratch = ensureScratchCapacity(scratch, scratchLen + 1);
+              }
+              scratch[scratchLen++] = ' '; // copy a space to the filename
               ++r; // skip over the space
               continue;
             case '\n':
@@ -214,23 +431,446 @@ public final class DependencySet {
               }
               continue;
             default:
-              content[w++] = c; // copy a backlash to the filename
-              continue;
+              break; // copy a backslash to the filename
           }
+          break;
 
         case '$':
           if (content[r] == '$') {
-            content[w++] = '$';
+            if (scratchLen < 0) {
+              int sliceLen = sliceEnd - sliceStart;
+              scratch = ensureScratchCapacity(scratch, sliceLen + 1);
+              if (sliceLen > 0) {
+                System.arraycopy(content, sliceStart, scratch, 0, sliceLen);
+              }
+              scratchLen = sliceLen;
+            } else {
+              scratch = ensureScratchCapacity(scratch, scratchLen + 1);
+            }
+            scratch[scratchLen++] = '$';
             ++r;
             continue;
           }
           // I don't think this can ever happen, but fall through nevertheless...
+          break;
 
         default:
-          content[w++] = c;
+          break;
+      }
+
+      if (scratchLen >= 0) {
+        scratch = ensureScratchCapacity(scratch, scratchLen + 1);
+        scratch[scratchLen++] = c;
+      } else if (sliceStart == sliceEnd) {
+        sliceStart = charPos;
+        sliceEnd = charPos + 1;
+      } else if (sliceEnd == charPos) {
+        sliceEnd++;
+      } else {
+        int sliceLen = sliceEnd - sliceStart;
+        scratch = ensureScratchCapacity(scratch, sliceLen + 1);
+        System.arraycopy(content, sliceStart, scratch, 0, sliceLen);
+        scratch[sliceLen] = c;
+        scratchLen = sliceLen + 1;
       }
     }
     return this;
+  }
+
+  private void processByteBuffer(ByteBuffer buf) {
+    final int limit = buf.limit();
+    byte[] scratch = null;
+    int scratchLen = -1;
+    int sliceStart = 0;
+    int sliceEnd = 0;
+    boolean sawTarget = false;
+    for (int r = buf.position(); r < limit; ) {
+      final int charPos = r;
+      final byte c = buf.get(r++);
+      switch (c) {
+        case ' ':
+          if (sawTarget) {
+            if (scratchLen > 0) {
+              addDependencyFromBytes(scratch, 0, scratchLen);
+              scratchLen = -1;
+              sliceStart = 0;
+              sliceEnd = 0;
+            } else if (sliceStart < sliceEnd) {
+              scratch =
+                  addDependencyFromByteBuffer(buf, sliceStart, sliceEnd - sliceStart, scratch);
+              sliceStart = 0;
+              sliceEnd = 0;
+            }
+          }
+          continue;
+
+        case '\r':
+          continue;
+
+        case '\n':
+          if (sawTarget) {
+            if (scratchLen > 0) {
+              addDependencyFromBytes(scratch, 0, scratchLen);
+            } else if (sliceStart < sliceEnd) {
+              scratch =
+                  addDependencyFromByteBuffer(buf, sliceStart, sliceEnd - sliceStart, scratch);
+            }
+          }
+          scratchLen = -1;
+          sliceStart = 0;
+          sliceEnd = 0;
+          sawTarget = false;
+          continue;
+
+        case ':':
+          switch (buf.get(r)) {
+            case ' ':
+            case '\n':
+            case '\r':
+              if (scratchLen > 0) {
+                outputFileName = new String(scratch, 0, scratchLen, ISO_8859_1);
+                scratchLen = -1;
+                sliceStart = 0;
+                sliceEnd = 0;
+                sawTarget = true;
+              } else if (sliceStart < sliceEnd) {
+                int sliceLen = sliceEnd - sliceStart;
+                scratch = ensureScratchCapacityForOverwrite(scratch, sliceLen);
+                buf.get(sliceStart, scratch, 0, sliceLen);
+                outputFileName = new String(scratch, 0, sliceLen, ISO_8859_1);
+                sliceStart = 0;
+                sliceEnd = 0;
+                sawTarget = true;
+              }
+              continue;
+            default:
+              break;
+          }
+          break;
+
+        case '\\':
+          switch (buf.get(r)) {
+            case ' ':
+              if (scratchLen < 0) {
+                int sliceLen = sliceEnd - sliceStart;
+                scratch = ensureScratchCapacity(scratch, sliceLen + 1);
+                if (sliceLen > 0) {
+                  buf.get(sliceStart, scratch, 0, sliceLen);
+                }
+                scratchLen = sliceLen;
+              } else {
+                scratch = ensureScratchCapacity(scratch, scratchLen + 1);
+              }
+              scratch[scratchLen++] = ' ';
+              ++r;
+              continue;
+            case '\n':
+              ++r;
+              continue;
+            case '\r':
+              if (buf.get(++r) == '\n') {
+                ++r;
+              }
+              continue;
+            default:
+              break;
+          }
+          break;
+
+        case '$':
+          if (buf.get(r) == '$') {
+            if (scratchLen < 0) {
+              int sliceLen = sliceEnd - sliceStart;
+              scratch = ensureScratchCapacity(scratch, sliceLen + 1);
+              if (sliceLen > 0) {
+                buf.get(sliceStart, scratch, 0, sliceLen);
+              }
+              scratchLen = sliceLen;
+            } else {
+              scratch = ensureScratchCapacity(scratch, scratchLen + 1);
+            }
+            scratch[scratchLen++] = '$';
+            ++r;
+            continue;
+          }
+          break;
+
+        default:
+          break;
+      }
+
+      if (scratchLen >= 0) {
+        scratch = ensureScratchCapacity(scratch, scratchLen + 1);
+        scratch[scratchLen++] = c;
+      } else if (sliceStart == sliceEnd) {
+        sliceStart = charPos;
+        sliceEnd = charPos + 1;
+      } else if (sliceEnd == charPos) {
+        sliceEnd++;
+      } else {
+        int sliceLen = sliceEnd - sliceStart;
+        scratch = ensureScratchCapacity(scratch, sliceLen + 1);
+        buf.get(sliceStart, scratch, 0, sliceLen);
+        scratch[sliceLen] = c;
+        scratchLen = sliceLen + 1;
+      }
+    }
+  }
+
+  private void processByteBuffers(List<ByteBuffer> buffers) {
+    final int numBuffers = buffers.size();
+    int bufIdx = 0;
+    while (bufIdx < numBuffers && !buffers.get(bufIdx).hasRemaining()) {
+      bufIdx++;
+    }
+    if (bufIdx == numBuffers) {
+      return;
+    }
+
+    ByteBuffer curBuf = buffers.get(bufIdx);
+    int r = curBuf.position();
+    int limit = curBuf.limit();
+
+    byte[] scratch = null;
+    int scratchLen = -1;
+    int sliceStart = 0;
+    int sliceEnd = 0;
+    boolean sawTarget = false;
+
+    while (true) {
+      if (r == limit) {
+        if (scratchLen < 0 && sliceStart < sliceEnd) {
+          int sliceLen = sliceEnd - sliceStart;
+          scratch = ensureScratchCapacity(scratch, sliceLen);
+          curBuf.get(sliceStart, scratch, 0, sliceLen);
+          scratchLen = sliceLen;
+        }
+        bufIdx++;
+        while (bufIdx < numBuffers && !buffers.get(bufIdx).hasRemaining()) {
+          bufIdx++;
+        }
+        if (bufIdx == numBuffers) {
+          break;
+        }
+        curBuf = buffers.get(bufIdx);
+        r = curBuf.position();
+        limit = curBuf.limit();
+        sliceStart = 0;
+        sliceEnd = 0;
+      }
+
+      final int charPos = r;
+      final byte c = curBuf.get(r++);
+      switch (c) {
+        case ' ':
+          if (sawTarget) {
+            if (scratchLen > 0) {
+              addDependencyFromBytes(scratch, 0, scratchLen);
+              scratchLen = -1;
+              sliceStart = 0;
+              sliceEnd = 0;
+            } else if (sliceStart < sliceEnd) {
+              scratch =
+                  addDependencyFromByteBuffer(curBuf, sliceStart, sliceEnd - sliceStart, scratch);
+              sliceStart = 0;
+              sliceEnd = 0;
+            }
+          }
+          continue;
+
+        case '\r':
+          continue;
+
+        case '\n':
+          if (sawTarget) {
+            if (scratchLen > 0) {
+              addDependencyFromBytes(scratch, 0, scratchLen);
+            } else if (sliceStart < sliceEnd) {
+              scratch =
+                  addDependencyFromByteBuffer(curBuf, sliceStart, sliceEnd - sliceStart, scratch);
+            }
+          }
+          scratchLen = -1;
+          sliceStart = 0;
+          sliceEnd = 0;
+          sawTarget = false;
+          continue;
+
+        case ':':
+          switch (peekNextByte(buffers, bufIdx, curBuf, r, limit)) {
+            case ' ':
+            case '\n':
+            case '\r':
+              if (scratchLen > 0) {
+                outputFileName = new String(scratch, 0, scratchLen, ISO_8859_1);
+                scratchLen = -1;
+                sliceStart = 0;
+                sliceEnd = 0;
+                sawTarget = true;
+              } else if (sliceStart < sliceEnd) {
+                int sliceLen = sliceEnd - sliceStart;
+                scratch = ensureScratchCapacityForOverwrite(scratch, sliceLen);
+                curBuf.get(sliceStart, scratch, 0, sliceLen);
+                outputFileName = new String(scratch, 0, sliceLen, ISO_8859_1);
+                sliceStart = 0;
+                sliceEnd = 0;
+                sawTarget = true;
+              }
+              continue;
+            default:
+              break;
+          }
+          break;
+
+        case '\\':
+          switch (peekNextByte(buffers, bufIdx, curBuf, r, limit)) {
+            case ' ':
+              if (scratchLen < 0) {
+                int sliceLen = sliceEnd - sliceStart;
+                scratch = ensureScratchCapacity(scratch, sliceLen + 1);
+                if (sliceLen > 0) {
+                  curBuf.get(sliceStart, scratch, 0, sliceLen);
+                }
+                scratchLen = sliceLen;
+              } else {
+                scratch = ensureScratchCapacity(scratch, scratchLen + 1);
+              }
+              scratch[scratchLen++] = ' ';
+              if (r < limit) {
+                ++r;
+              } else {
+                bufIdx = nextNonEmptyBuffer(buffers, bufIdx + 1);
+                curBuf = buffers.get(bufIdx);
+                r = curBuf.position() + 1;
+                limit = curBuf.limit();
+                sliceStart = 0;
+                sliceEnd = 0;
+              }
+              continue;
+            case '\n':
+              if (r < limit) {
+                ++r;
+              } else {
+                if (scratchLen < 0 && sliceStart < sliceEnd) {
+                  int sliceLen = sliceEnd - sliceStart;
+                  scratch = ensureScratchCapacity(scratch, sliceLen);
+                  curBuf.get(sliceStart, scratch, 0, sliceLen);
+                  scratchLen = sliceLen;
+                }
+                bufIdx = nextNonEmptyBuffer(buffers, bufIdx + 1);
+                curBuf = buffers.get(bufIdx);
+                r = curBuf.position() + 1;
+                limit = curBuf.limit();
+                sliceStart = 0;
+                sliceEnd = 0;
+              }
+              continue;
+            case '\r':
+              if (r < limit) {
+                ++r;
+              } else {
+                if (scratchLen < 0 && sliceStart < sliceEnd) {
+                  int sliceLen = sliceEnd - sliceStart;
+                  scratch = ensureScratchCapacity(scratch, sliceLen);
+                  curBuf.get(sliceStart, scratch, 0, sliceLen);
+                  scratchLen = sliceLen;
+                }
+                bufIdx = nextNonEmptyBuffer(buffers, bufIdx + 1);
+                curBuf = buffers.get(bufIdx);
+                r = curBuf.position() + 1;
+                limit = curBuf.limit();
+                sliceStart = 0;
+                sliceEnd = 0;
+              }
+              if (peekNextByte(buffers, bufIdx, curBuf, r, limit) == '\n') {
+                if (r < limit) {
+                  ++r;
+                } else {
+                  if (scratchLen < 0 && sliceStart < sliceEnd) {
+                    int sliceLen = sliceEnd - sliceStart;
+                    scratch = ensureScratchCapacity(scratch, sliceLen);
+                    curBuf.get(sliceStart, scratch, 0, sliceLen);
+                    scratchLen = sliceLen;
+                  }
+                  bufIdx = nextNonEmptyBuffer(buffers, bufIdx + 1);
+                  curBuf = buffers.get(bufIdx);
+                  r = curBuf.position() + 1;
+                  limit = curBuf.limit();
+                  sliceStart = 0;
+                  sliceEnd = 0;
+                }
+              }
+              continue;
+            default:
+              break;
+          }
+          break;
+
+        case '$':
+          if (peekNextByte(buffers, bufIdx, curBuf, r, limit) == '$') {
+            if (scratchLen < 0) {
+              int sliceLen = sliceEnd - sliceStart;
+              scratch = ensureScratchCapacity(scratch, sliceLen + 1);
+              if (sliceLen > 0) {
+                curBuf.get(sliceStart, scratch, 0, sliceLen);
+              }
+              scratchLen = sliceLen;
+            } else {
+              scratch = ensureScratchCapacity(scratch, scratchLen + 1);
+            }
+            scratch[scratchLen++] = '$';
+            if (r < limit) {
+              ++r;
+            } else {
+              bufIdx = nextNonEmptyBuffer(buffers, bufIdx + 1);
+              curBuf = buffers.get(bufIdx);
+              r = curBuf.position() + 1;
+              limit = curBuf.limit();
+              sliceStart = 0;
+              sliceEnd = 0;
+            }
+            continue;
+          }
+          break;
+
+        default:
+          break;
+      }
+
+      if (scratchLen >= 0) {
+        scratch = ensureScratchCapacity(scratch, scratchLen + 1);
+        scratch[scratchLen++] = c;
+      } else if (sliceStart == sliceEnd) {
+        sliceStart = charPos;
+        sliceEnd = charPos + 1;
+      } else if (sliceEnd == charPos) {
+        sliceEnd++;
+      } else {
+        int sliceLen = sliceEnd - sliceStart;
+        scratch = ensureScratchCapacity(scratch, sliceLen + 1);
+        curBuf.get(sliceStart, scratch, 0, sliceLen);
+        scratch[sliceLen] = c;
+        scratchLen = sliceLen + 1;
+      }
+    }
+  }
+
+  private static byte peekNextByte(
+      List<ByteBuffer> buffers, int bufIdx, ByteBuffer curBuf, int r, int limit) {
+    if (r < limit) {
+      return curBuf.get(r);
+    }
+    ByteBuffer next = buffers.get(nextNonEmptyBuffer(buffers, bufIdx + 1));
+    return next.get(next.position());
+  }
+
+  private static int nextNonEmptyBuffer(List<ByteBuffer> buffers, int startIdx) {
+    for (int i = startIdx, n = buffers.size(); i < n; i++) {
+      if (buffers.get(i).hasRemaining()) {
+        return i;
+      }
+    }
+    throw new IllegalStateException("Unexpected end of ByteString buffers");
   }
 
   /**

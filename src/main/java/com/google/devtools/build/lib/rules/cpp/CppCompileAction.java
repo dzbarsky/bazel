@@ -66,6 +66,7 @@ import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
 import com.google.devtools.build.lib.analysis.starlark.Args;
 import com.google.devtools.build.lib.bugreport.BugReport;
 import com.google.devtools.build.lib.cmdline.LabelConstants;
+import com.google.devtools.build.lib.collect.compacthashset.CompactHashSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetOwnerScope;
@@ -104,7 +105,6 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -1147,20 +1147,25 @@ public class CppCompileAction extends AbstractAction
     return mergeMaps(super.getExecutionInfo(), executionInfo);
   }
 
-  private static boolean validateInclude(
-      Set<Artifact> allowedIncludes, Iterable<PathFragment> ignoreDirs, Artifact include) {
+  private static boolean isAlwaysValidInclude(Artifact include) {
     // Only declared modules are added to an action and so they are always valid.
     return include.isFileType(CppFileTypes.CPP_MODULE)
-        ||
         // TODO(b/145253507): Exclude objc module maps from check, due to bad interaction with
         // local_objc_modules feature.
-        include.isFileType(CppFileTypes.OBJC_MODULE_MAP)
-        ||
-        // It's a declared include/
-        allowedIncludes.contains(include)
-        ||
-        // Ignore headers from built-in include directories.
-        FileSystemUtils.startsWithAny(include.getExecPath(), ignoreDirs);
+        || include.isFileType(CppFileTypes.OBJC_MODULE_MAP);
+  }
+
+  private static void removeValidatedIncludes(
+      CompactHashSet<Artifact> unvalidated, NestedSet<Artifact> allowedSet) {
+    if (unvalidated.isEmpty() || allowedSet.isEmpty()) {
+      return;
+    }
+    ImmutableList<Artifact> allowedList = allowedSet.toList();
+    for (int i = 0, size = allowedList.size(); i < size; i++) {
+      if (unvalidated.remove(allowedList.get(i)) && unvalidated.isEmpty()) {
+        return;
+      }
+    }
   }
 
   /**
@@ -1185,24 +1190,41 @@ public class CppCompileAction extends AbstractAction
   public void validateInclusions(
       ActionExecutionContext actionExecutionContext, NestedSet<Artifact> inputsForValidation)
       throws ActionExecutionException {
-    if (!needsIncludeValidation) {
+    if (!needsIncludeValidation || inputsForValidation.isEmpty()) {
       return;
     }
-    IncludeProblems errors = new IncludeProblems();
-    Set<Artifact> allowedIncludes = new HashSet<>();
-    allowedIncludes.addAll(mandatoryInputs.toList());
-    allowedIncludes.addAll(ccCompilationContext.getDeclaredIncludeSrcs().toList());
-    allowedIncludes.addAll(additionalPrunableHeaders.toList());
+    ImmutableList<Artifact> inputsList = inputsForValidation.toList();
+    // Collect the headers actually used by the compilation rather than indexing all transitively
+    // declared headers into a HashSet; the declared sets are typically much larger than the used
+    // set.
+    CompactHashSet<Artifact> unvalidated = CompactHashSet.createWithExpectedSize(inputsList.size());
+    for (int i = 0, size = inputsList.size(); i < size; i++) {
+      Artifact input = inputsList.get(i);
+      if (!isAlwaysValidInclude(input)) {
+        unvalidated.add(input);
+      }
+    }
+    if (unvalidated.isEmpty()) {
+      return;
+    }
+
+    removeValidatedIncludes(unvalidated, mandatoryInputs);
+    removeValidatedIncludes(unvalidated, ccCompilationContext.getDeclaredIncludeSrcs());
+    removeValidatedIncludes(unvalidated, additionalPrunableHeaders);
+    if (unvalidated.isEmpty()) {
+      return;
+    }
 
     Iterable<PathFragment> ignoreDirs =
         cppConfiguration().isStrictSystemIncludes()
             ? getBuiltInIncludeDirectories()
             : getValidationIgnoredDirs();
 
-    // Copy the nested sets to hash sets for fast contains checking, but do so lazily.
-    // Avoid immutable sets here to limit memory churn.
-    for (Artifact input : inputsForValidation.toList()) {
-      if (!validateInclude(allowedIncludes, ignoreDirs, input)) {
+    IncludeProblems errors = new IncludeProblems();
+    for (int i = 0, size = inputsList.size(); i < size; i++) {
+      Artifact input = inputsList.get(i);
+      if (unvalidated.contains(input)
+          && !FileSystemUtils.startsWithAny(input.getExecPath(), ignoreDirs)) {
         errors.add(input.getExecPath().toString());
       }
     }
@@ -1564,7 +1586,7 @@ public class CppCompileAction extends AbstractAction
     }
 
     ImmutableList<SpawnResult> spawnResults;
-    byte[] dotDContents;
+    ByteString dotDContents;
 
     try {
       spawnResults =
@@ -1731,12 +1753,9 @@ public class CppCompileAction extends AbstractAction
   }
 
   @Nullable
-  private byte[] getDotDContents(SpawnResult spawnResult) {
+  private ByteString getDotDContents(SpawnResult spawnResult) {
     if (getDotdFile() != null) {
-      ByteString content = spawnResult.getInMemoryOutput(getDotdFile());
-      if (content != null) {
-        return content.toByteArray();
-      }
+      return spawnResult.getInMemoryOutput(getDotdFile());
     }
     return null;
   }
@@ -1919,7 +1938,7 @@ public class CppCompileAction extends AbstractAction
       ActionExecutionContext actionExecutionContext,
       Path execRoot,
       ArtifactResolver artifactResolver,
-      byte[] dotDContents,
+      @Nullable ByteString dotDContents,
       PathMapper pathMapper)
       throws ActionExecutionException {
     Preconditions.checkNotNull(getDotdFile(), "Trying to scan .d file which is unset");
@@ -1936,7 +1955,9 @@ public class CppCompileAction extends AbstractAction
   }
 
   private DependencySet processDepset(
-      ActionExecutionContext actionExecutionContext, Path execRoot, byte[] dotDContents)
+      ActionExecutionContext actionExecutionContext,
+      Path execRoot,
+      @Nullable ByteString dotDContents)
       throws ActionExecutionException {
     try {
       DependencySet depSet = new DependencySet(execRoot);
