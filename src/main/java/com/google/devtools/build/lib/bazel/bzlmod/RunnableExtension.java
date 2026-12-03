@@ -21,6 +21,7 @@ import com.google.devtools.build.lib.bazel.repository.RepositoryOptions.RequireR
 import com.google.devtools.build.lib.rules.repository.RepoRecordedInput;
 import com.google.devtools.build.skyframe.SkyFunction.Environment;
 import javax.annotation.Nullable;
+import net.starlark.java.eval.EvalException;
 import net.starlark.java.eval.StarlarkSemantics;
 
 /**
@@ -60,7 +61,7 @@ interface RunnableExtension {
       ModuleExtensionId extensionId,
       Facts facts,
       RequireRepoExtensionMetadataMode requireRepoExtensionMetadataMode)
-      throws InterruptedException, ExternalDepsException;
+      throws InterruptedException, ExternalDepsException, EvalException;
 
   /* Holds the result data from running a module extension */
   record RunModuleExtensionResult(
