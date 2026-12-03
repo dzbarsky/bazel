@@ -185,6 +185,9 @@ public abstract class PersistentMap<K, V> extends ForwardingConcurrentMap<K, V> 
 
   /** Flushes the in-memory journal to disk. */
   public synchronized void flushJournal() {
+    if (journal.isEmpty()) {
+      return;
+    }
     // Append to a preexisting journal file, which may have been left around after the last save()
     // because shouldKeepJournal() was true.
     try (var journalOut = codec.createWriter(journalFile, version, /* overwrite= */ false)) {
@@ -273,8 +276,21 @@ public abstract class PersistentMap<K, V> extends ForwardingConcurrentMap<K, V> 
         deferredIOFailure = null;
       }
     }
+    if (!fullSave
+        && journal.isEmpty()
+        && !journalFile.exists()
+        && (mapFile.exists() || isEmpty())) {
+      return cacheSize();
+    }
     if (!fullSave && shouldKeepJournal()) {
       flushJournal();
+      if (deferredIOFailure != null) {
+        try {
+          throw new IOException(deferredIOFailure);
+        } finally {
+          deferredIOFailure = null;
+        }
+      }
     } else {
       Path mapTemp =
           mapFile.getRelative(FileSystemUtils.replaceExtension(mapFile.asFragment(), ".tmp"));

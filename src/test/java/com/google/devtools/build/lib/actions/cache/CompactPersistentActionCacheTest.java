@@ -816,6 +816,69 @@ public class CompactPersistentActionCacheTest {
                 Optional.of(resolvedPath)));
   }
 
+  @Test
+  public void testNoopSaveDoesNotTouchFiles() throws Exception {
+    putKey("key1");
+    putKey("key2");
+    long size = cache.save();
+    assertThat(mapFile.exists()).isTrue();
+    assertThat(indexFile.exists()).isTrue();
+    assertThat(timestampFile.exists()).isTrue();
+    assertThat(journalFile.exists()).isFalse();
+    assertThat(indexJournalFile.exists()).isFalse();
+    assertThat(timestampJournalFile.exists()).isFalse();
+
+    mapFile.setLastModifiedTimeNanos(1L);
+    indexFile.setLastModifiedTimeNanos(1L);
+    timestampFile.setLastModifiedTimeNanos(1L);
+
+    // Reading within the same minute should not dirty the timestamp map or trigger any disk I/O.
+    clock.advance(Duration.ofSeconds(30));
+    assertThat(cache.get(PathFragment.create("key1"))).isNotNull();
+    assertThat(cache.save()).isEqualTo(size);
+    assertThat(mapFile.getLastModifiedTimeNanos()).isEqualTo(1L);
+    assertThat(indexFile.getLastModifiedTimeNanos()).isEqualTo(1L);
+    assertThat(timestampFile.getLastModifiedTimeNanos()).isEqualTo(1L);
+    assertThat(journalFile.exists()).isFalse();
+    assertThat(indexJournalFile.exists()).isFalse();
+    assertThat(timestampJournalFile.exists()).isFalse();
+
+    // Advancing past the minute boundary and reading should dirty the timestamp map and persist.
+    clock.advance(Duration.ofMinutes(2));
+    assertThat(cache.get(PathFragment.create("key1"))).isNotNull();
+    cache.save();
+
+    CompactPersistentActionCache reloaded =
+        CompactPersistentActionCache.create(
+            cacheRoot, corruptedCacheRoot, tmpDir, clock, eventHandler);
+    verify(eventHandler, never()).handle(any());
+    assertThat(reloaded.getActionTimestampMap())
+        .containsEntry(PathFragment.create("key1"), EPOCH.plus(Duration.ofMinutes(2)));
+  }
+
+  @Test
+  public void testIncrementalSaveKeepsIndexJournal() throws Exception {
+    for (int i = 0; i < 300; i++) {
+      putKey("pkg/sub/action_" + i);
+    }
+    assertFullSave();
+    assertThat(indexFile.exists()).isTrue();
+    assertThat(indexJournalFile.exists()).isFalse();
+
+    indexFile.setLastModifiedTimeNanos(1L);
+    putKey("pkg/sub/incremental_action");
+    assertIncrementalSave(cache);
+    assertThat(indexJournalFile.exists()).isTrue();
+    assertThat(indexFile.getLastModifiedTimeNanos()).isEqualTo(1L);
+
+    CompactPersistentActionCache reloaded =
+        CompactPersistentActionCache.create(
+            cacheRoot, corruptedCacheRoot, tmpDir, clock, eventHandler);
+    verify(eventHandler, never()).handle(any());
+    assertKeyEquals(cache, reloaded, "pkg/sub/action_0");
+    assertKeyEquals(cache, reloaded, "pkg/sub/incremental_action");
+  }
+
   private static void assertKeyEquals(ActionCache cache1, ActionCache cache2, String key) {
     Object entry = cache1.get(PathFragment.create(key));
     assertThat(entry).isNotNull();

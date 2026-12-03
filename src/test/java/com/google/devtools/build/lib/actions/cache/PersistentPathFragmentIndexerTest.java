@@ -381,4 +381,54 @@ public final class PersistentPathFragmentIndexerTest {
     IOException e = assertThrows(IOException.class, () -> indexer.save());
     assertThat(e).hasMessageThat().contains(journalPath.getPathString() + " (Is a directory)");
   }
+
+  @Test
+  public void testIncrementalSaveKeepsJournalAndCompactsWhenLarge() throws Exception {
+    for (int i = 0; i < 300; i++) {
+      indexer.getOrCreateIndex(PathFragment.create("pkg/sub/file_" + i + ".cc"));
+    }
+    indexer.save();
+    assertThat(dataPath.exists()).isTrue();
+    assertThat(journalPath.exists()).isFalse();
+
+    dataPath.setLastModifiedTimeNanos(1L);
+    PathFragment incrementalPath = PathFragment.create("pkg/sub/incremental_1.cc");
+    int incrementalIndex = indexer.getOrCreateIndex(incrementalPath);
+    indexer.save();
+    assertThat(journalPath.exists()).isTrue();
+    assertThat(dataPath.getLastModifiedTimeNanos()).isEqualTo(1L);
+
+    PersistentPathFragmentIndexer reloaded =
+        PersistentPathFragmentIndexer.create(dataPath, journalPath, clock);
+    assertThat(reloaded.size()).isEqualTo(301);
+    assertThat(reloaded.getIndex(incrementalPath)).isEqualTo(incrementalIndex);
+    assertThat(reloaded.getPathForIndex(incrementalIndex)).isEqualTo(incrementalPath);
+
+    // Adding enough entries so journalSize * 100 >= cacheSize should compact into dataPath.
+    for (int i = 0; i < 50; i++) {
+      reloaded.getOrCreateIndex(PathFragment.create("pkg/sub/extra_" + i + ".cc"));
+    }
+    reloaded.save();
+    assertThat(dataPath.exists()).isTrue();
+    assertThat(journalPath.exists()).isFalse();
+
+    PersistentPathFragmentIndexer compacted =
+        PersistentPathFragmentIndexer.create(dataPath, journalPath, clock);
+    assertThat(compacted.size()).isEqualTo(351);
+    assertThat(compacted.getIndex(incrementalPath)).isEqualTo(incrementalIndex);
+  }
+
+  @Test
+  public void testNoopSaveDoesNotRewriteDataFile() throws Exception {
+    setupTestContent();
+    long size = indexer.save();
+    assertThat(dataPath.exists()).isTrue();
+    assertThat(journalPath.exists()).isFalse();
+
+    dataPath.setLastModifiedTimeNanos(1L);
+    long secondSize = indexer.save();
+    assertThat(secondSize).isEqualTo(size);
+    assertThat(dataPath.getLastModifiedTimeNanos()).isEqualTo(1L);
+    assertThat(journalPath.exists()).isFalse();
+  }
 }

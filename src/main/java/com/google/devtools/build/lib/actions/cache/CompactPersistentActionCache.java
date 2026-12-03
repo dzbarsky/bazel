@@ -292,6 +292,8 @@ public class CompactPersistentActionCache implements ActionCache {
   private final ImmutableMap<MissReason, AtomicInteger> misses;
   private final AtomicInteger hits = new AtomicInteger();
   private Duration loadTime;
+  private volatile boolean dirty;
+  private long lastSavedSize = -1;
 
   private CompactPersistentActionCache(
       Path cacheRoot,
@@ -580,7 +582,11 @@ public class CompactPersistentActionCache implements ActionCache {
     }
     ActionCache.Entry entry = decode(data);
     if (entry != null && !entry.isCorrupted()) {
-      timestampMap.put(index, Timestamp.fromInstant(clock.now()));
+      Timestamp now = Timestamp.fromInstant(clock.now());
+      if (!now.equals(timestampMap.get(index))) {
+        timestampMap.put(index, now);
+        dirty = true;
+      }
     }
     return entry;
   }
@@ -593,6 +599,7 @@ public class CompactPersistentActionCache implements ActionCache {
   private void put(PathFragment key, ActionCache.Entry entry, Instant timestamp) {
     // Encode record. Note that both methods may create new mappings in the indexer.
     Integer index = indexer.getOrCreateIndex(key);
+    dirty = true;
     byte[] content;
     try {
       content = encode(entry);
@@ -627,8 +634,11 @@ public class CompactPersistentActionCache implements ActionCache {
   public void remove(PathFragment key) {
     Integer index = indexer.getIndex(key);
     if (index != null) {
-      actionMap.remove(index);
-      timestampMap.remove(index);
+      boolean removedAction = actionMap.remove(index) != null;
+      boolean removedTimestamp = timestampMap.remove(index) != null;
+      if (removedAction || removedTimestamp) {
+        dirty = true;
+      }
     }
   }
 
@@ -648,8 +658,11 @@ public class CompactPersistentActionCache implements ActionCache {
       if (predicate.test(decodedEntry)) {
         // Although this is racy (the key might be concurrently set to a different value), we don't
         // care because it's a very small window and it only impacts performance, not correctness.
-        actionMap.remove(entry.getKey());
-        timestampMap.remove(entry.getKey());
+        boolean removedAction = actionMap.remove(entry.getKey()) != null;
+        boolean removedTimestamp = timestampMap.remove(entry.getKey()) != null;
+        if (removedAction || removedTimestamp) {
+          dirty = true;
+        }
       }
     }
   }
@@ -657,6 +670,10 @@ public class CompactPersistentActionCache implements ActionCache {
   @ThreadSafety.ThreadHostile
   @Override
   public long save() throws IOException {
+    if (!dirty && lastSavedSize >= 0) {
+      return lastSavedSize;
+    }
+
     // TODO(b/314086729): Remove after we understand the bug.
     try {
       validateIntegrity(indexer.size(), actionMap.get(VALIDATION_KEY));
@@ -668,12 +685,17 @@ public class CompactPersistentActionCache implements ActionCache {
     long indexSize = indexer.save();
     long actionMapSize = actionMap.save();
     long timestampMapSize = timestampMap.save();
-    return indexSize + actionMapSize + timestampMapSize;
+    long totalSize = indexSize + actionMapSize + timestampMapSize;
+    dirty = false;
+    lastSavedSize = totalSize;
+    return totalSize;
   }
 
   @ThreadSafety.ThreadHostile
   @Override
   public void clear() {
+    dirty = true;
+    lastSavedSize = -1;
     indexer.clear();
     actionMap.clear();
     timestampMap.clear();
