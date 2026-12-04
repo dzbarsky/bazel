@@ -270,7 +270,7 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     assertThat(packageEntry.isDirty()).isTrue();
     var label = parseCanonicalUnchecked("//scope:subject");
     var cachedKey =
-        getCommandEnvironment().getRemoteAnalysisCachingEventListener().getCacheHits().stream()
+        getSkycacheListener().getCacheHits().stream()
             .filter(key -> key instanceof ConfiguredTargetKey ct && ct.getLabel().equals(label))
             .findFirst()
             .orElseThrow();
@@ -319,7 +319,7 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     failingStore.changedFiles = ImmutableList.of("unrelated/file");
     assertDownloadSuccess("//queries:report");
     assertThat(
-            getCommandEnvironment().getRemoteAnalysisCachingEventListener().getCacheHits().stream()
+            getSkycacheListener().getCacheHits().stream()
                 .filter(key -> key instanceof ActionLookupKey)
                 .map(key -> ((ActionLookupKey) key).getLabel()))
         .contains(parseCanonicalUnchecked(cached));
@@ -334,7 +334,7 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     assertThat(ActionGraphContainer.parseFrom(bytes).getActions(0).getTemplateContent())
         .isEqualTo("second\n");
     assertThat(
-            getCommandEnvironment().getRemoteAnalysisCachingEventListener().getCacheHits().stream()
+            getSkycacheListener().getCacheHits().stream()
                 .filter(key -> key instanceof ActionLookupKey)
                 .map(key -> ((ActionLookupKey) key).getLabel()))
         .doesNotContain(parseCanonicalUnchecked("//queries:report"));
@@ -378,7 +378,7 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
         ActionGraphContainer.parseFrom(
             readContentAsByteArray(getArtifacts(target).iterator().next()));
     assertThat(
-            getCommandEnvironment().getRemoteAnalysisCachingEventListener().getCacheHits().stream()
+            getSkycacheListener().getCacheHits().stream()
                 .filter(key -> key instanceof ActionLookupKey)
                 .map(key -> ((ActionLookupKey) key).getLabel()))
         .contains(parseCanonicalUnchecked(target));
@@ -399,7 +399,7 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     assertThat(relocated.getActions(0).getActionKey())
         .isNotEqualTo(original.getActions(0).getActionKey());
     var hits =
-        getCommandEnvironment().getRemoteAnalysisCachingEventListener().getCacheHits().stream()
+        getSkycacheListener().getCacheHits().stream()
             .filter(key -> key instanceof ActionLookupKey)
             .map(key -> ((ActionLookupKey) key).getLabel())
             .toList();
@@ -519,7 +519,7 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     assertDownloadSuccess("//queries:report");
     assertThat(droppedState.get()).isTrue();
     assertThat(
-            getCommandEnvironment().getRemoteAnalysisCachingEventListener().getCacheHits().stream()
+            getSkycacheListener().getCacheHits().stream()
                 .filter(key -> key instanceof ActionLookupKey)
                 .map(key -> ((ActionLookupKey) key).getLabel()))
         .contains(parseCanonicalUnchecked("//scope:target"));
@@ -619,7 +619,7 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     failingStore.changedFiles = ImmutableList.of("unrelated/never_loaded.txt");
     assertDownloadSuccess("//queries:report");
     assertThat(
-            getCommandEnvironment().getRemoteAnalysisCachingEventListener().getCacheHits().stream()
+            getSkycacheListener().getCacheHits().stream()
                 .filter(key -> key instanceof ActionLookupKey)
                 .map(key -> ((ActionLookupKey) key).getLabel()))
         .contains(parseCanonicalUnchecked("//queries:report"));
@@ -633,7 +633,7 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     getSkyframeExecutor().resetEvaluator();
     buildTarget("//queries:report");
     assertThat(
-            getCommandEnvironment().getRemoteAnalysisCachingEventListener().getCacheHits().stream()
+            getSkycacheListener().getCacheHits().stream()
                 .filter(key -> key instanceof ActionLookupKey)
                 .map(key -> ((ActionLookupKey) key).getLabel()))
         .doesNotContain(parseCanonicalUnchecked("//queries:report"));
@@ -689,8 +689,7 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
                 .getRemoteAnalysisCachingEventListener()
                 .getSerializationExceptionCounts())
         .isEqualTo(1);
-    assertThat(getCommandEnvironment().getRemoteAnalysisCachingEventListener().getCacheHits())
-        .isEmpty();
+    assertThat(getSkycacheListener().getCacheHits()).isEmpty();
   }
 
   @Test
