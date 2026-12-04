@@ -19,10 +19,7 @@ import com.google.auto.value.AutoValue;
 import com.google.common.collect.ImmutableMap;
 import com.google.devtools.build.lib.bazel.repository.downloader.Checksum;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
-import com.google.devtools.build.lib.skyframe.serialization.VisibleForSerialization;
-import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.SerializationConstant;
-import com.google.devtools.build.skyframe.AbstractSkyKey;
 import com.google.devtools.build.skyframe.SkyFunctionName;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
@@ -37,10 +34,11 @@ import java.util.Optional;
  *
  * <ul>
  *   <li>the (regular) lockfile stored as MODULE.bazel.lock under the workspace directory;
- *   <li>per-extension hidden lockfiles stored under the output base.
+ *   <li>per-extension hidden lockfiles stored under the output base and managed by {@link
+ *       ModuleExtensionCache}.
  * </ul>
  *
- * See {@link #KEY} and {@link #hiddenKey} for more information.
+ * See {@link #KEY} for more information.
  */
 @AutoValue
 @GenerateTypeAdapter
@@ -78,51 +76,6 @@ public abstract class BazelLockFileValue implements SkyValue {
           return "BazelLockFileValue.KEY";
         }
       };
-
-  /**
-   * A hidden lockfile for one extension, stored under the output base. Partitioning the cache
-   * prevents an update from invalidating unrelated extension evaluations. Like the persistent
-   * action cache, this machine-local cache is cleared by {@code bazel clean --expunge}. Thus, it
-   *
-   * <ul>
-   *   <li>should only contain information known to be correct indefinitely and never needs to be
-   *       invalidated for a correct build;
-   *   <li>is not subject to the same space and mergeability constraints as the regular lockfile and
-   *       can thus contain more extensive information;
-   *   <li>may differ between users and checkouts of the same project as long as it doesn't affect
-   *       the outcome of the build, with one exception: the build may fail with an error due to
-   *       additional information in the hidden lockfile, e.g. if a module in a registry is changed
-   *       retroactively and thus causes a mismatch with the hash in the persistent lockfile.
-   * </ul>
-   */
-  public static HiddenKey hiddenKey(ModuleExtensionId extensionId) {
-    return HiddenKey.interner.intern(new HiddenKey(extensionId));
-  }
-
-  @AutoCodec
-  public static final class HiddenKey extends AbstractSkyKey<ModuleExtensionId> {
-    private static final SkyKeyInterner<HiddenKey> interner = SkyKey.newInterner();
-
-    private HiddenKey(ModuleExtensionId extensionId) {
-      super(extensionId);
-    }
-
-    @VisibleForSerialization
-    @AutoCodec.Interner
-    static HiddenKey intern(HiddenKey key) {
-      return interner.intern(key);
-    }
-
-    @Override
-    public SkyFunctionName functionName() {
-      return SkyFunctions.BAZEL_LOCK_FILE;
-    }
-
-    @Override
-    public SkyKeyInterner<HiddenKey> getSkyKeyInterner() {
-      return interner;
-    }
-  }
 
   static Builder builder() {
     return new AutoValue_BazelLockFileValue.Builder()

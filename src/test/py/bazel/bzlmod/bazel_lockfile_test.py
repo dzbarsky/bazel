@@ -94,9 +94,11 @@ class BazelLockfileTest(test_base.TestBase):
             '    attrs = {"value": attr.string()},',
             ')',
             'def _alpha_impl(ctx):',
+            '    print("evaluating alpha")',
             '    _repo(name = "alpha", value = "alpha")',
             '    return ctx.extension_metadata(reproducible = True)',
             'def _beta_impl(ctx):',
+            '    print("evaluating beta")',
             '    _repo(name = "beta", value = ctx.read(Label("//:value.txt")))',
             '    return ctx.extension_metadata(reproducible = True)',
             'alpha = module_extension(implementation = _alpha_impl)',
@@ -111,9 +113,21 @@ class BazelLockfileTest(test_base.TestBase):
     self.RunBazel(['build', '--nobuild', '//:both'])
     self.RunBazel(['build', '--nobuild', '//:both'])
 
+    def get_dirtied_counts(bep_path):
+      with open(self.Path(bep_path)) as stream:
+        events = (json.loads(line) for line in stream)
+        metrics = next(
+            event['buildMetrics'] for event in events if 'buildMetrics' in event
+        )
+      return {
+          entry['skyfunctionName']: int(entry.get('count', 0))
+          for entry in metrics['buildGraphMetrics'].get('dirtiedValues', [])
+      }
+
     self.ScratchFile('value.txt', ['after'])
     self.RunBazel(['build', '--nobuild', '@beta//:value'])
-    # Reading beta's updated cache must not dirty alpha or any other extension.
+    # Writing beta's updated cache must not dirty beta, alpha, or any other
+    # extension.
     self.RunBazel([
         'build',
         '--nobuild',
@@ -121,16 +135,38 @@ class BazelLockfileTest(test_base.TestBase):
         '--build_event_json_file=events.json',
         '//:both',
     ])
-    with open(self.Path('events.json')) as stream:
-      events = (json.loads(line) for line in stream)
-      metrics = next(
-          event['buildMetrics'] for event in events if 'buildMetrics' in event
-      )
-    dirtied = {
-        entry['skyfunctionName']: int(entry.get('count', 0))
-        for entry in metrics['buildGraphMetrics'].get('dirtiedValues', [])
-    }
-    self.assertEqual(dirtied.get('SINGLE_EXTENSION_EVAL', 0), 1)
+    self.assertEqual(get_dirtied_counts('events.json').get('SINGLE_EXTENSION_EVAL', 0), 0)
+
+    # Starting from a cold server with an existing MODULE.bazel.lock and an
+    # empty module_extension_cache, populating the cache on run 1 must not
+    # dirty any SINGLE_EXTENSION_EVAL nodes on run 2 (even with output-file
+    # checking enabled).
+    self.RunBazel(['shutdown'])
+    shutil.rmtree(self.hidden_extension_cache)
+    self.RunBazel(['build', '--nobuild', '//:both'])
+    self.RunBazel([
+        'build',
+        '--nobuild',
+        '--build_event_json_file=events_warm.json',
+        '//:both',
+    ])
+    self.assertEqual(
+        get_dirtied_counts('events_warm.json').get('SINGLE_EXTENSION_EVAL', 0), 0
+    )
+
+    # Even with output-file checking disabled, deleting MODULE.bazel.lock after
+    # populating the cache must still reuse the hidden cache without
+    # re-evaluating either reproducible extension.
+    os.remove(self.Path('MODULE.bazel.lock'))
+    _, _, stderr = self.RunBazel([
+        'build',
+        '--nobuild',
+        '--experimental_check_output_files=false',
+        '//:both',
+    ])
+    stderr_text = ''.join(stderr)
+    self.assertNotIn('evaluating alpha', stderr_text)
+    self.assertNotIn('evaluating beta', stderr_text)
 
   def testInvalidLockfile(self):
     self.ScratchFile('BUILD', ['filegroup(name = "hello")'])

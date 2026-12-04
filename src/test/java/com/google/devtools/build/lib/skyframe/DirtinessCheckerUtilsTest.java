@@ -197,6 +197,16 @@ public final class DirtinessCheckerUtilsTest {
   }
 
   @Test
+  public void moduleExtensionCacheFile_classifiedAsOutput() {
+    RootedPath cachePath =
+        RootedPath.toRootedPath(
+            Root.fromPath(outputBase),
+            LabelConstants.MODULE_EXTENSION_CACHE_DIRECTORY.getChild("extension.json"));
+    assertThat(externalFilesHelper.getAndNoteFileType(cachePath))
+        .isEqualTo(ExternalFilesHelper.FileType.OUTPUT);
+  }
+
+  @Test
   public void externalDiffChecker_doesntMatchType() {
     DirtinessCheckerUtils.ExternalDirtinessChecker underTest =
         new DirtinessCheckerUtils.ExternalDirtinessChecker(
