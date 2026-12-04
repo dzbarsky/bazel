@@ -48,6 +48,7 @@ import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
 import com.google.devtools.common.options.RegexPatternOption;
+import java.time.Instant;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -83,6 +84,7 @@ public class RemoteOutputChecker implements OutputChecker {
   private final boolean downloadCachedTestLogs;
   private final boolean downloadCachedTestXml;
   private final Set<PathFragment> pathsToSkip = ConcurrentHashMap.newKeySet();
+  private volatile boolean hasPathsToSkip;
 
   // Tree artifacts and their children are often checked many times per build, e.g. when they are
   // in the runfiles of many tests.
@@ -329,6 +331,9 @@ public class RemoteOutputChecker implements OutputChecker {
    */
   public void skipDownload(PathFragment execPath) {
     pathsToSkip.add(execPath);
+    if (!hasPathsToSkip) {
+      hasPathsToSkip = true;
+    }
   }
 
   private boolean shouldAddTopLevelTarget(@Nullable ConfiguredTarget configuredTarget) {
@@ -411,7 +416,7 @@ public class RemoteOutputChecker implements OutputChecker {
    */
   public boolean shouldDownloadOutput(
       PathFragment execPath, @Nullable PathFragment treeRootExecPath) {
-    if (pathsToSkip.contains(execPath)) {
+    if (hasPathsToSkip && pathsToSkip.contains(execPath)) {
       return false;
     }
     return isRequestedForDownload(execPath)
@@ -435,7 +440,7 @@ public class RemoteOutputChecker implements OutputChecker {
       TreeFileArtifact child = entry.getKey();
       PathFragment childExecPath = child.getExecPath();
       if (entry.getValue().isRemote()
-          && !pathsToSkip.contains(childExecPath)
+          && (!hasPathsToSkip || !pathsToSkip.contains(childExecPath))
           && (treeMatchesPattern
               || isRequestedForDownload(childExecPath)
               || childrenMatchingPattern.contains(child))) {
@@ -462,12 +467,42 @@ public class RemoteOutputChecker implements OutputChecker {
   /** Download implicit test outputs after a new execution, preserving toplevel output mode. */
   boolean shouldDownloadTestOutputAfterExecution(PathFragment execPath) {
     return outputsMode != RemoteOutputsMode.MINIMAL
-        && !pathsToSkip.contains(execPath)
+        && (!hasPathsToSkip || !pathsToSkip.contains(execPath))
         && testOutputs.contains(execPath);
   }
 
   @Override
+  public OutputChecker forBatchCheck() {
+    Clock currentClock = clock;
+    if (currentClock == null) {
+      return this;
+    }
+    Instant now = currentClock.now();
+    return new OutputChecker() {
+      @Override
+      public boolean shouldDownloadOutput(ActionInput output, FileArtifactValue metadata) {
+        return RemoteOutputChecker.this.shouldDownloadOutput(output, metadata);
+      }
+
+      @Override
+      public boolean shouldTrustMetadata(ActionInput file, FileArtifactValue metadata) {
+        return RemoteOutputChecker.this.shouldTrustMetadata(file, metadata, now);
+      }
+
+      @Override
+      public boolean shouldTrustCachedMetadata(ActionInput file, FileArtifactValue metadata) {
+        return RemoteOutputChecker.this.shouldTrustCachedMetadata(file, metadata, now);
+      }
+    };
+  }
+
+  @Override
   public boolean shouldTrustMetadata(ActionInput file, FileArtifactValue metadata) {
+    return shouldTrustMetadata(file, metadata, /* now= */ null);
+  }
+
+  private boolean shouldTrustMetadata(
+      ActionInput file, FileArtifactValue metadata, @Nullable Instant now) {
     // Local metadata is always trusted.
     if (!metadata.isRemote()) {
       return true;
@@ -495,8 +530,8 @@ public class RemoteOutputChecker implements OutputChecker {
       }
     }
 
-    if (clock != null) {
-      return isAlive(metadata);
+    if (now != null || clock != null) {
+      return isAlive(metadata, now);
     }
 
     // The remote metadata may have passed its TTL, but we are requested to optimistically assume
@@ -508,6 +543,11 @@ public class RemoteOutputChecker implements OutputChecker {
 
   @Override
   public boolean shouldTrustCachedMetadata(ActionInput file, FileArtifactValue metadata) {
+    return shouldTrustCachedMetadata(file, metadata, /* now= */ null);
+  }
+
+  private boolean shouldTrustCachedMetadata(
+      ActionInput file, FileArtifactValue metadata, @Nullable Instant now) {
     // Local metadata is always trusted.
     if (!metadata.isRemote()) {
       return true;
@@ -523,16 +563,16 @@ public class RemoteOutputChecker implements OutputChecker {
       }
     }
 
-    if (clock != null) {
-      return isAlive(metadata);
+    if (now != null || clock != null) {
+      return isAlive(metadata, now);
     }
 
     return true;
   }
 
-  private boolean isAlive(FileArtifactValue metadata) {
+  private boolean isAlive(FileArtifactValue metadata, @Nullable Instant now) {
     var expirationTime = metadata.getExpirationTime();
-    return expirationTime == null || expirationTime.isAfter(clock.now());
+    return expirationTime == null || expirationTime.isAfter(now != null ? now : clock.now());
   }
 
   public void maybeInvalidateSkyframeValues(MemoizingEvaluator memoizingEvaluator) {

@@ -38,4 +38,15 @@ public interface OutputChecker {
   default boolean shouldTrustCachedMetadata(ActionInput file, FileArtifactValue metadata) {
     return shouldTrustMetadata(file, metadata);
   }
+
+  /**
+   * Returns an {@link OutputChecker} suitable for a single batch of metadata checks (for example,
+   * one filesystem dirty-check pass).
+   *
+   * <p>Implementations may snapshot per-batch state such as the current wall-clock time to avoid
+   * redundant per-file overhead while keeping direct checks dynamically evaluated.
+   */
+  default OutputChecker forBatchCheck() {
+    return this;
+  }
 }
