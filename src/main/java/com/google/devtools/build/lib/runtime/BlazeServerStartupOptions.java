@@ -438,8 +438,9 @@ public abstract class BlazeServerStartupOptions extends OptionsBase {
       documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,
       effectTags = {OptionEffectTag.EAGERNESS_TO_EXIT},
       help =
-          "If true, interrupts any running command, waits for it to stop, and then runs this "
-              + "command. This option takes precedence over --noblock_for_lock.")
+          "Interrupts running server commands even if they did not specify --preemptible. "
+              + "Restarts the server if it cannot stop them. Waits for batch commands to release "
+              + "the output base lock. Takes precedence over --block_for_lock and --noblock_for_lock.")
   public abstract boolean getForcePreempt();
 
   @Option(

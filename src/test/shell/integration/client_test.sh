@@ -720,58 +720,82 @@ function test_block_for_lock_timeout_with_batch() {
       "Exiting because the output base lock is held and --block_for_lock=1000ms timeout expired."
 }
 
-function test_force_preempt() {
-  local -r ready="$TEST_TMPDIR/force-preempt-ready"
-  local -r first_log="$TEST_TMPDIR/force-preempt-first.log"
-  local -r second_log="$TEST_TMPDIR/force-preempt-second.log"
-  local -r server_pid="$(bazel info server_pid 2>>"$TEST_log")"
-
+function write_force_preempt_rule() {
+  local -r state="$1"
   mkdir -p force_preempt
   cat > force_preempt/BUILD <<EOF
 genrule(
-    name = "sleepy",
-    outs = ["sleepy.out"],
+    name = "blocking",
+    outs = ["out"],
     local = True,
-    cmd = "touch '$ready'; sleep 9999; touch \$@",
+    cmd = """
+      echo ready > '$state/ready'
+      for i in {1..60}; do
+        test -e '$state/release' && break
+        sleep 1
+      done
+      test -e '$state/release' && touch \$@
+    """,
 )
 EOF
+}
 
-  bazel build //force_preempt:sleepy >"$first_log" 2>&1 &
-  local -r first_pid="$!"
-  local wait_attempts=0
-  while [[ ! -e "$ready" && "$wait_attempts" -lt 30 ]]; do
-    if ! kill -0 "$first_pid" 2>/dev/null; then
-      cat "$first_log" >>"$TEST_log"
-      fail "first command exited before its action started"
-    fi
-    wait_attempts=$((wait_attempts + 1))
-    sleep 1
-  done
+function test_force_preempt() {
+  local state server_pid next_server_pid
+  state="$(mktemp -d "$TEST_TMPDIR/force-preempt.XXXXXXXX")"
+  write_force_preempt_rule "$state"
+  server_pid="$(bazel info server_pid 2>"$TEST_log")" || fail "bazel info failed"
 
-  if [[ ! -e "$ready" ]]; then
-    kill -INT "$first_pid" 2>/dev/null || true
-    wait "$first_pid" || true
-    cat "$first_log" >>"$TEST_log"
-    fail "first command did not start its action"
-  fi
+  bazel build //force_preempt:blocking >>"$TEST_log" 2>&1 &
+  local -r first_pid=$!
+  TEST_log="$state/ready" expect_log_with_timeout '^ready$' 60
 
-  local force_preempt_server_pid
-  if ! force_preempt_server_pid="$(
-      bazel --force_preempt --noblock_for_lock info server_pid 2>"$second_log"
-  )"; then
-    kill -INT "$first_pid" 2>/dev/null || true
-    wait "$first_pid" || true
-    cat "$first_log" "$second_log" >>"$TEST_log"
-    fail "force-preempting command failed"
-  fi
+  local next_status=0 first_status=0
+  next_server_pid="$(bazel --force_preempt --noblock_for_lock info server_pid \
+      2>>"$TEST_log")" || next_status=$?
+  touch "$state/release"
+  wait "$first_pid" || first_status=$?
 
-  local first_exit_code=0
-  wait "$first_pid" || first_exit_code=$?
-  cat "$first_log" "$second_log" >>"$TEST_log"
-
-  assert_equals 8 "$first_exit_code"
-  assert_equals "$server_pid" "$force_preempt_server_pid"
+  assert_equals 0 "$next_status"
+  assert_equals 8 "$first_status"
+  assert_equals "$server_pid" "$next_server_pid"
   expect_not_log "WARNING.* Running B\\(azel\\|laze\\) server needs to be killed"
+}
+
+function test_force_preempt_waits_for_batch_lock() {
+  local state
+  state="$(mktemp -d "$TEST_TMPDIR/force-preempt.XXXXXXXX")"
+  write_force_preempt_rule "$state"
+  bazel --batch build //force_preempt:blocking >"$TEST_log" 2>&1 &
+  local -r batch_pid=$!
+  TEST_log="$state/ready" expect_log_with_timeout '^ready$' 60
+
+  bazel --noblock_for_lock --force_preempt info server_pid >"$state/waiter.log" 2>&1 &
+  local -r waiter_pid=$!
+  TEST_log="$state/waiter.log" expect_log_with_timeout "Another command holds the output base lock" 30
+  touch "$state/release"
+  local batch_status=0 waiter_status=0
+  wait "$batch_pid" || batch_status=$?
+  wait "$waiter_pid" || waiter_status=$?
+  cat "$state/waiter.log" >>"$TEST_log"
+  assert_equals 0 "$batch_status"
+  assert_equals 0 "$waiter_status"
+}
+
+function test_force_preempt_batch_stops_unresponsive_server() {
+  is_linux || return 0
+  local server_pid
+  server_pid="$(bazel info server_pid 2>"$TEST_log")" || fail "bazel info failed"
+  kill -STOP "$server_pid" || fail "could not stop Bazel server"
+
+  local status=0
+  bazel --force_preempt --batch --connect_timeout_secs=1 info server_pid \
+      >>"$TEST_log" 2>&1 || status=$?
+  if ! grep -Fq "Killed non-responsive server process (pid=$server_pid)" "$TEST_log"; then
+    kill -CONT "$server_pid" 2>/dev/null || true
+    fail "batch command left the stopped server in the output base"
+  fi
+  assert_equals 0 "$status"
 }
 
 function test_no_arguments() {

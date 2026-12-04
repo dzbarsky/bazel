@@ -839,6 +839,15 @@ void ReleaseLock(LockHandle lock_handle) {
 
 bool KillServerProcess(int pid, const blaze_util::Path& output_base,
                        bool from_signal_handler) {
+  // killpg(0, ...) targets the client's group. On Linux, killpg(1, ...)
+  // can signal every permitted process in the PID namespace.
+  if (pid <= 1) {
+    if (from_signal_handler) {
+      return false;
+    }
+    BAZEL_DIE(blaze_exit_code::LOCAL_ENVIRONMENTAL_ERROR)
+        << "Invalid Bazel server process group: " << pid;
+  }
   // Kill the process and make sure it's dead before proceeding.
   errno = 0;
   if (killpg(pid, SIGKILL) == -1) {
