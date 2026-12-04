@@ -365,4 +365,31 @@ public final class DigestUtilsTest {
     assertThat(DigestUtils.toHexByteString(HexFormat.of().parseHex(hex)).toStringUtf8())
         .isEqualTo(hex);
   }
+
+  @Test
+  public void writeHex_allByteValuesAtOffset() {
+    byte[] allBytes = new byte[256];
+    for (int i = 0; i < 256; i++) {
+      allBytes[i] = (byte) i;
+    }
+    byte[] dest = new byte[4 + 512 + 4];
+    java.util.Arrays.fill(dest, (byte) 'X');
+
+    DigestUtils.writeHex(allBytes, 256, dest, 4);
+
+    assertThat(new String(dest, 0, 4, java.nio.charset.StandardCharsets.US_ASCII))
+        .isEqualTo("XXXX");
+    assertThat(new String(dest, 4 + 512, 4, java.nio.charset.StandardCharsets.US_ASCII))
+        .isEqualTo("XXXX");
+    assertThat(new String(dest, 4, 512, java.nio.charset.StandardCharsets.US_ASCII))
+        .isEqualTo(HexFormat.of().formatHex(allBytes));
+  }
+
+  @Test
+  public void toHexByteString_withLength_encodesPrefixOnly() {
+    byte[] bytes = {(byte) 0x01, (byte) 0xab, (byte) 0xcd, (byte) 0xff};
+    assertThat(DigestUtils.toHexByteString(bytes, 0).toStringUtf8()).isEmpty();
+    assertThat(DigestUtils.toHexByteString(bytes, 2).toStringUtf8()).isEqualTo("01ab");
+    assertThat(DigestUtils.toHexByteString(bytes, 4).toStringUtf8()).isEqualTo("01abcdff");
+  }
 }

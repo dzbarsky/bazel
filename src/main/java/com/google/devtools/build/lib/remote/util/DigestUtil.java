@@ -40,6 +40,8 @@ import com.google.protobuf.Message;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.security.DigestException;
+import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HexFormat;
@@ -55,11 +57,14 @@ public class DigestUtil {
 
   private final XattrProvider xattrProvider;
   private final DigestHashFunction hashFn;
+  private final boolean useReusableMessageDigest;
   private final DigestFunction.Value digestFunction;
 
   public DigestUtil(XattrProvider xattrProvider, DigestHashFunction hashFn) {
     this.xattrProvider = xattrProvider;
     this.hashFn = hashFn;
+    this.useReusableMessageDigest =
+        DigestHashFunction.getReusableDigestFunction(hashFn.getHashFunction()) == hashFn;
     this.digestFunction = getDigestFunctionFromHashFunction(hashFn);
   }
 
@@ -80,8 +85,13 @@ public class DigestUtil {
     return digestFunction;
   }
 
+  /** Returns the underlying {@link DigestHashFunction}. */
+  public DigestHashFunction getDigestHashFunction() {
+    return hashFn;
+  }
+
   public Digest compute(byte[] blob) {
-    return buildDigest(hashFn.getHashFunction().hashBytes(blob).asBytes(), blob.length);
+    return buildDigest(hash(blob), blob.length);
   }
 
   /**
@@ -93,11 +103,22 @@ public class DigestUtil {
    * @param length the number of bytes to hash
    */
   public Digest compute(byte[] data, int offset, int length) {
-    return buildDigest(hashFn.getHashFunction().hashBytes(data, offset, length).asBytes(), length);
+    return buildDigest(hash(data, offset, length), length);
   }
 
   /** Computes a digest of the given {@link ByteString} without copying its contents. */
   public Digest compute(ByteString blob) {
+    if (useReusableMessageDigest) {
+      MessageDigest md = hashFn.acquireMessageDigest();
+      try {
+        for (ByteBuffer buffer : blob.asReadOnlyByteBufferList()) {
+          md.update(buffer);
+        }
+        return buildDigest(md.digest(), blob.size());
+      } finally {
+        hashFn.releaseMessageDigest(md);
+      }
+    }
     Hasher hasher = hashFn.getHashFunction().newHasher();
     for (ByteBuffer buffer : blob.asReadOnlyByteBufferList()) {
       hasher.putBytes(buffer);
@@ -136,10 +157,42 @@ public class DigestUtil {
       throws IOException {
     // Stream the input as parameter files, which can be very large, are lazily computed from the
     // in-memory CommandLine object. This avoids allocating large byte arrays.
+    DigestHashFunction reusable = DigestHashFunction.getReusableDigestFunction(hashFunction);
+    if (reusable != null) {
+      MessageDigest md = reusable.acquireMessageDigest();
+      try {
+        var digestOut = new MessageDigestCountingOutputStream(md);
+        input.writeTo(digestOut);
+        return buildDigest(md.digest(), digestOut.size);
+      } finally {
+        reusable.releaseMessageDigest(md);
+      }
+    }
     try (DigestOutputStream digestOutputStream =
         new DigestOutputStream(hashFunction, OutputStream.nullOutputStream())) {
       input.writeTo(digestOutputStream);
       return digestOutputStream.digest();
+    }
+  }
+
+  private static final class MessageDigestCountingOutputStream extends OutputStream {
+    private final MessageDigest md;
+    long size;
+
+    MessageDigestCountingOutputStream(MessageDigest md) {
+      this.md = md;
+    }
+
+    @Override
+    public void write(int b) {
+      size++;
+      md.update((byte) b);
+    }
+
+    @Override
+    public void write(byte[] bytes, int off, int len) {
+      size += len;
+      md.update(bytes, off, len);
     }
   }
 
@@ -182,14 +235,74 @@ public class DigestUtil {
 
   /** Returns the hash of {@code data} in binary. */
   public byte[] hash(byte[] data) {
-    return hashFn.getHashFunction().hashBytes(data).asBytes();
+    return hash(data, 0, data.length);
+  }
+
+  /** Returns the hash of {@code data[offset .. offset + length)} in binary. */
+  public byte[] hash(byte[] data, int offset, int length) {
+    if (useReusableMessageDigest) {
+      return hashFn.hashBytes(data, offset, length);
+    }
+    return hashFn.getHashFunction().hashBytes(data, offset, length).asBytes();
+  }
+
+  /**
+   * Hashes up to three contiguous byte slices directly into {@code outDigest} and returns the
+   * number of digest bytes written.
+   */
+  public int hashSegments(
+      byte[] seg1,
+      int len1,
+      byte[] seg2,
+      int len2,
+      byte[] seg3,
+      int len3,
+      byte[] outDigest) {
+    if (useReusableMessageDigest) {
+      MessageDigest md = hashFn.acquireMessageDigest();
+      try {
+        if (len1 > 0) {
+          md.update(seg1, 0, len1);
+        }
+        if (len2 > 0) {
+          md.update(seg2, 0, len2);
+        }
+        if (len3 > 0) {
+          md.update(seg3, 0, len3);
+        }
+        return md.digest(outDigest, 0, outDigest.length);
+      } catch (DigestException e) {
+        throw new IllegalStateException("failed to digest", e);
+      } finally {
+        hashFn.releaseMessageDigest(md);
+      }
+    }
+    Hasher hasher = hashFn.getHashFunction().newHasher();
+    if (len1 > 0) {
+      hasher.putBytes(seg1, 0, len1);
+    }
+    if (len2 > 0) {
+      hasher.putBytes(seg2, 0, len2);
+    }
+    if (len3 > 0) {
+      hasher.putBytes(seg3, 0, len3);
+    }
+    byte[] bytes = hasher.hash().asBytes();
+    System.arraycopy(bytes, 0, outDigest, 0, bytes.length);
+    return bytes.length;
   }
 
   /** Builds a {@link Digest} from a binary hash. */
   public static Digest buildDigest(byte[] hash, long size) {
-    Preconditions.checkArgument(hash.length > 0, "A hash must contain at least 1 byte.");
+    return buildDigest(hash, hash.length, size);
+  }
+
+  /** Builds a {@link Digest} from the first {@code length} bytes of {@code hash}. */
+  public static Digest buildDigest(byte[] hash, int length, long size) {
+    Preconditions.checkArgument(
+        length > 0 && length <= hash.length, "Invalid hash length: %s", length);
     return Digest.newBuilder()
-        .setHashBytes(DigestUtils.toHexByteString(hash))
+        .setHashBytes(DigestUtils.toHexByteString(hash, length))
         .setSizeBytes(size)
         .build();
   }

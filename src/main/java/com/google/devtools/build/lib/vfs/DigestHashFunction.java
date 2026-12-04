@@ -88,6 +88,7 @@ public class DigestHashFunction {
   private final MessageDigest messageDigestPrototype;
   private final boolean messageDigestPrototypeSupportsClone;
   private final ImmutableList<String> names;
+  private final ThreadLocal<MessageDigest> threadLocalDigest = new ThreadLocal<>();
 
   private DigestHashFunction(
       HashFunction hashFunction, DigestLength digestLength, ImmutableList<String> names) {
@@ -198,6 +199,52 @@ public class DigestHashFunction {
       }
     } else {
       return getMessageDigestInstance();
+    }
+  }
+
+  /**
+   * Acquires a reset {@link MessageDigest} for this hash function from a per-thread pool, or
+   * creates a new instance if none is currently idle on the calling thread.
+   *
+   * <p>The returned instance is removed from the thread-local slot until returned via {@link
+   * #releaseMessageDigest}, making nested acquisitions and exception unwinds safe.
+   */
+  public MessageDigest acquireMessageDigest() {
+    MessageDigest md = threadLocalDigest.get();
+    if (md != null) {
+      threadLocalDigest.set(null);
+      return md;
+    }
+    return newMessageDigest();
+  }
+
+  /**
+   * Resets {@code md} and returns it to the calling thread's pool for this hash function.
+   *
+   * <p>Callers must only pass a {@link MessageDigest} previously obtained from this {@link
+   * DigestHashFunction}.
+   */
+  public void releaseMessageDigest(MessageDigest md) {
+    md.reset();
+    threadLocalDigest.set(md);
+  }
+
+  /** Computes the digest of {@code data} using a thread-local {@link MessageDigest}. */
+  public byte[] hashBytes(byte[] data) {
+    return hashBytes(data, 0, data.length);
+  }
+
+  /**
+   * Computes the digest of {@code data[offset .. offset + length)} using a thread-local {@link
+   * MessageDigest}.
+   */
+  public byte[] hashBytes(byte[] data, int offset, int length) {
+    MessageDigest md = acquireMessageDigest();
+    try {
+      md.update(data, offset, length);
+      return md.digest();
+    } finally {
+      releaseMessageDigest(md);
     }
   }
 

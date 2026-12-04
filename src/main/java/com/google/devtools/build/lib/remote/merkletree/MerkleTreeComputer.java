@@ -26,6 +26,7 @@ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.devtools.build.lib.util.StringEncoding.internalToUnicode;
 import static com.google.devtools.build.lib.vfs.PathFragment.HIERARCHICAL_COMPARATOR;
 import static java.lang.Math.max;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Comparator.comparing;
 import static java.util.Map.entry;
 
@@ -79,16 +80,22 @@ import com.google.devtools.build.lib.remote.common.RemoteActionExecutionContext.
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.TracingMetadataUtils;
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
+import com.google.devtools.build.lib.unsafe.StringUnsafe;
 import com.google.devtools.build.lib.util.TestType;
+import com.google.devtools.build.lib.vfs.DigestUtils;
 import com.google.devtools.build.lib.vfs.Dirent;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.Symlinks;
+import com.google.protobuf.ByteString;
 import com.google.protobuf.CodedOutputStream;
+import com.google.protobuf.MessageLite;
+import com.google.protobuf.WireFormat;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
@@ -146,10 +153,28 @@ public final class MerkleTreeComputer {
   //   it will never be entered again. At that point, the proto describing it can be built and
   //   digested and intermediate structures are no longer needed.
 
+  private static final byte[] EMPTY_BYTES = new byte[0];
+
   private static final NodeProperties TOOL_NODE_PROPERTIES =
       NodeProperties.newBuilder()
           .addProperties(NodeProperty.newBuilder().setName("bazel_tool_input"))
           .build();
+  private static final byte[] TOOL_FILE_NODE_PROPERTIES_BYTES =
+      encodeMessageField(FileNode.NODE_PROPERTIES_FIELD_NUMBER, TOOL_NODE_PROPERTIES);
+  private static final byte[] TOOL_SYMLINK_NODE_PROPERTIES_BYTES =
+      encodeMessageField(SymlinkNode.NODE_PROPERTIES_FIELD_NUMBER, TOOL_NODE_PROPERTIES);
+
+  private static byte[] encodeMessageField(int fieldNumber, MessageLite message) {
+    byte[] out = new byte[CodedOutputStream.computeMessageSize(fieldNumber, message)];
+    CodedOutputStream codedOut = CodedOutputStream.newInstance(out);
+    try {
+      codedOut.writeMessage(fieldNumber, message);
+    } catch (IOException e) {
+      throw new IllegalStateException(e);
+    }
+    codedOut.checkNoSpaceLeft();
+    return out;
+  }
   private static final Comparator<ActionInput> EXEC_PATH_COMPARATOR =
       comparing(ActionInput::getExecPath, HIERARCHICAL_COMPARATOR);
 
@@ -582,21 +607,31 @@ public final class MerkleTreeComputer {
     if (sortedInputs.isEmpty()) {
       return emptyTree;
     }
+    if (blobPolicy == BlobPolicy.DISCARD) {
+      return buildWithPrecomputedSubTreesDiscard(
+          subTreeRoots,
+          sortedInputs,
+          getPath,
+          getInput,
+          isToolInput,
+          spawnScrubber,
+          metadataProvider,
+          artifactPathResolver);
+    }
 
     long inputFiles = 0;
     long inputBytes = 0;
     var blobs =
-        blobPolicy == BlobPolicy.DISCARD
-            ? null
-            : new TreeMap<
-                /* Digest | FileArtifactValue */ Object,
-                /* byte[] | ActionInput | DeterministicWriter */ Object>(
-                MerkleTree.Uploadable.DIGEST_AND_METADATA_COMPARATOR);
-    byte[][] discardScratch = blobPolicy == BlobPolicy.DISCARD ? new byte[1][] : null;
+        new TreeMap<
+            /* Digest | FileArtifactValue */ Object,
+            /* byte[] | ActionInput | DeterministicWriter */ Object>(
+            MerkleTree.Uploadable.DIGEST_AND_METADATA_COMPARATOR);
     Deque<Directory.Builder> directoryStack = new ArrayDeque<>();
     directoryStack.push(Directory.newBuilder());
 
-    PathFragment currentParent = PathFragment.EMPTY_FRAGMENT;
+    String currentParentSource = "";
+    byte[] currentParentBytes = EMPTY_BYTES;
+    int currentParentLen = 0;
     PathFragment lastSourceDirPath = null;
     PathFragment lastPath = null;
     for (T rawInput : sortedInputs) {
@@ -624,36 +659,35 @@ public final class MerkleTreeComputer {
         lastSourceDirPath = null;
       }
       ActionInput input = getInput.apply(rawInput);
-      if (!path.isChildOf(currentParent)) {
-        PathFragment newParent = checkNotNull(path.getParentDirectory());
-        String currentParentString = currentParent.getPathString();
-        String newParentString = newParent.getPathString();
-        int commonPrefixLength = currentParent.getCommonPrefixLength(newParent);
-        // Only retain complete common segments, including when one string is a prefix of the
-        // other (e.g. "a/b" and "a/bc").
-        if ((commonPrefixLength < currentParentString.length()
-                && currentParentString.charAt(commonPrefixLength) != PathFragment.SEPARATOR_CHAR)
-            || (commonPrefixLength < newParentString.length()
-                && newParentString.charAt(commonPrefixLength) != PathFragment.SEPARATOR_CHAR)) {
-          commonPrefixLength =
-              max(
-                  0,
-                  currentParentString.lastIndexOf(
-                      PathFragment.SEPARATOR_CHAR, commonPrefixLength - 1));
-        }
+      String pathStr = path.getPathString();
+      int driveLen = path.getDriveStrLength();
+      if (pathStr.length() == driveLen) {
+        throw new NullPointerException();
+      }
+      int lastSlash = pathStr.lastIndexOf(PathFragment.SEPARATOR_CHAR);
+      int newParentLen = max(lastSlash, driveLen);
+      int baseStart = lastSlash < driveLen ? driveLen : lastSlash + 1;
+      byte[] pathBytes = StringUnsafe.getInternalStringBytes(pathStr);
+      if (newParentLen != currentParentLen
+          || !Arrays.equals(currentParentBytes, 0, currentParentLen, pathBytes, 0, newParentLen)) {
+        int commonPrefixLength =
+            computeCommonParentPrefixLength(
+                currentParentSource, currentParentBytes, currentParentLen, pathBytes, newParentLen);
         inputBytes +=
             unwindDirectoryStack(
-                directoryStack, currentParentString, commonPrefixLength, discardScratch, blobs);
-        for (int end = newParentString.length();
+                directoryStack, currentParentSource, currentParentLen, commonPrefixLength, blobs);
+        for (int end = newParentLen;
             end > commonPrefixLength;
-            end = max(0, newParentString.lastIndexOf(PathFragment.SEPARATOR_CHAR, end - 1))) {
+            end = max(0, pathStr.lastIndexOf(PathFragment.SEPARATOR_CHAR, end - 1))) {
           directoryStack.push(Directory.newBuilder());
         }
-        currentParent = newParent;
+        currentParentSource = pathStr;
+        currentParentBytes = pathBytes;
+        currentParentLen = newParentLen;
       }
 
       Directory.Builder currentDirectory = checkNotNull(directoryStack.peek());
-      String name = internalToUnicode(path.getBaseName());
+      String name = internalToUnicode(pathStr.substring(baseStart));
       var nodeProperties = isToolInput.test(path) ? TOOL_NODE_PROPERTIES : null;
 
       switch (input) {
@@ -718,7 +752,7 @@ public final class MerkleTreeComputer {
           } else {
             var digest = DigestUtil.buildDigest(metadata.getDigest(), metadata.getSize());
             addFile(currentDirectory, name, digest, nodeProperties);
-            if (blobPolicy != BlobPolicy.DISCARD && digest.getSizeBytes() != 0) {
+            if (digest.getSizeBytes() != 0) {
               // If there is both a Digest and a FileArtifactValue key for the same content, prefer
               // the FileArtifactValue as it is retained anyway.
               blobs.put(metadata, fileOrSourceDirectory);
@@ -730,7 +764,7 @@ public final class MerkleTreeComputer {
         case VirtualActionInput virtualActionInput -> {
           var digest = digestUtil.compute(virtualActionInput);
           addFile(currentDirectory, name, digest, nodeProperties);
-          if (blobPolicy != BlobPolicy.DISCARD && digest.getSizeBytes() != 0) {
+          if (digest.getSizeBytes() != 0) {
             blobs.putIfAbsent(digest, virtualActionInput);
           }
           inputFiles++;
@@ -755,7 +789,7 @@ public final class MerkleTreeComputer {
                   ? digestUtil.compute(inputPath, inputPath.stat())
                   : digestUtil.compute(input.getExecPath(), inputPath, inputPath.stat());
           addFile(currentDirectory, name, digest, nodeProperties);
-          if (blobPolicy != BlobPolicy.DISCARD && digest.getSizeBytes() != 0) {
+          if (digest.getSizeBytes() != 0) {
             blobs.putIfAbsent(digest, input);
           }
           inputFiles++;
@@ -767,42 +801,237 @@ public final class MerkleTreeComputer {
     inputBytes +=
         unwindDirectoryStack(
             directoryStack,
-            currentParent.getPathString(),
+            currentParentSource,
+            currentParentLen,
             /* targetLength= */ 0,
-            discardScratch,
             blobs);
 
-    Digest rootDirectoryBlobDigest =
-        computeDirectoryDigest(directoryStack.pop().build(), discardScratch, blobs);
+    Digest rootDirectoryBlobDigest = computeDirectoryDigest(directoryStack.pop().build(), blobs);
     inputBytes += rootDirectoryBlobDigest.getSizeBytes();
-    if (blobPolicy == BlobPolicy.DISCARD) {
-      // Make sure that we didn't unnecessarily retain any blobs.
-      checkState(blobs == null);
+    return new MerkleTree.Uploadable(
+        new MerkleTree.RootOnly.BlobsUploaded(rootDirectoryBlobDigest, inputFiles, inputBytes),
+        blobs);
+  }
+
+  /**
+   * Streaming zero-proto implementation of {@link #buildWithPrecomputedSubTrees} for {@link
+   * BlobPolicy#DISCARD}. Encodes {@code Directory} wire bytes directly into reusable per-frame
+   * byte buffers and hashes them in place, allocating only the root {@link Digest}.
+   */
+  private <T> MerkleTree.RootOnly.BlobsDiscarded buildWithPrecomputedSubTreesDiscard(
+      ImmutableMap<T, MerkleTree.RootOnly> subTreeRoots,
+      Collection<T> sortedInputs,
+      Function<? super T, PathFragment> getPath,
+      Function<? super T, ? extends ActionInput> getInput,
+      Predicate<PathFragment> isToolInput,
+      @Nullable SpawnScrubber spawnScrubber,
+      InputMetadataProvider metadataProvider,
+      ArtifactPathResolver artifactPathResolver)
+      throws IOException, InterruptedException {
+    int maxDigestLength =
+        digestUtil.getDigestHashFunction().getDigestLength().getDigestMaximumLength();
+    DiscardDirectoryEncoder encoder = DiscardDirectoryEncoder.acquire(maxDigestLength);
+    try {
+      long inputFiles = 0;
+      long inputBytes = 0;
+
+      String currentParentSource = "";
+      byte[] currentParentBytes = EMPTY_BYTES;
+      int currentParentLen = 0;
+      PathFragment lastSourceDirPath = null;
+      PathFragment lastPath = null;
+      for (T rawInput : sortedInputs) {
+        if (Thread.interrupted()) {
+          throw new InterruptedException();
+        }
+
+        PathFragment path = getPath.apply(rawInput);
+        if (path.equals(lastPath)) {
+          continue;
+        }
+        lastPath = path;
+        if (spawnScrubber != null && spawnScrubber.shouldOmitInput(path)) {
+          continue;
+        }
+        if (lastSourceDirPath != null) {
+          if (path.startsWith(lastSourceDirPath)) {
+            continue;
+          }
+          lastSourceDirPath = null;
+        }
+        ActionInput input = getInput.apply(rawInput);
+        String pathStr = path.getPathString();
+        int driveLen = path.getDriveStrLength();
+        if (pathStr.length() == driveLen) {
+          throw new NullPointerException();
+        }
+        int lastSlash = pathStr.lastIndexOf(PathFragment.SEPARATOR_CHAR);
+        int newParentLen = max(lastSlash, driveLen);
+        int baseStart = lastSlash < driveLen ? driveLen : lastSlash + 1;
+        int pathLen = pathStr.length();
+        byte[] pathBytes = StringUnsafe.getInternalStringBytes(pathStr);
+        if (newParentLen != currentParentLen
+            || !Arrays.equals(
+                currentParentBytes, 0, currentParentLen, pathBytes, 0, newParentLen)) {
+          int commonPrefixLength =
+              computeCommonParentPrefixLength(
+                  currentParentSource,
+                  currentParentBytes,
+                  currentParentLen,
+                  pathBytes,
+                  newParentLen);
+          inputBytes +=
+              encoder.unwind(
+                  currentParentSource,
+                  currentParentBytes,
+                  currentParentLen,
+                  commonPrefixLength,
+                  digestUtil,
+                  emptyDigest);
+          for (int end = newParentLen;
+              end > commonPrefixLength;
+              end = max(0, pathStr.lastIndexOf(PathFragment.SEPARATOR_CHAR, end - 1))) {
+            encoder.push();
+          }
+          currentParentSource = pathStr;
+          currentParentBytes = pathBytes;
+          currentParentLen = newParentLen;
+        }
+
+        switch (input) {
+          case TreeArtifact _, RunfilesArtifact _ -> {
+            var subTreeRoot =
+                Preconditions.checkNotNull(
+                    subTreeRoots.get(rawInput), "missing subtree for %s", input);
+            encoder.addDirectoryDigest(
+                pathStr, pathBytes, baseStart, pathLen, subTreeRoot.digest());
+            inputFiles += subTreeRoot.inputFiles();
+            inputBytes += subTreeRoot.inputBytes();
+          }
+          case UnresolvedSymlinkArtifact symlink -> {
+            var metadata =
+                checkNotNull(
+                    metadataProvider.getInputMetadata(symlink), "missing metadata: %s", symlink);
+            encoder.addSymlink(
+                pathStr,
+                pathBytes,
+                baseStart,
+                pathLen,
+                metadata.getUnresolvedSymlinkTarget(),
+                isToolInput.test(path));
+            inputFiles++;
+          }
+          case Artifact fileOrSourceDirectory -> {
+            var metadata =
+                checkNotNull(
+                    metadataProvider.getInputMetadata(fileOrSourceDirectory),
+                    "missing metadata: %s",
+                    fileOrSourceDirectory);
+            if (metadata.getType() == FileStateType.DIRECTORY) {
+              var subTreeRoot =
+                  Preconditions.checkNotNull(
+                      subTreeRoots.get(rawInput), "missing subtree for %s", input);
+              encoder.addDirectoryDigest(
+                  pathStr, pathBytes, baseStart, pathLen, subTreeRoot.digest());
+              inputFiles += subTreeRoot.inputFiles();
+              inputBytes += subTreeRoot.inputBytes();
+              lastSourceDirPath = path;
+            } else {
+              byte[] rawDigest = metadata.getDigest();
+              long size = metadata.getSize();
+              encoder.addFileBinaryDigest(
+                  pathStr, pathBytes, baseStart, pathLen, rawDigest, size, isToolInput.test(path));
+              inputFiles++;
+              inputBytes += size;
+            }
+          }
+          case VirtualActionInput virtualActionInput -> {
+            var digest = digestUtil.compute(virtualActionInput);
+            encoder.addFileDigest(
+                pathStr, pathBytes, baseStart, pathLen, digest, isToolInput.test(path));
+            inputFiles++;
+            inputBytes += digest.getSizeBytes();
+          }
+          case EmptyInputDirectory ignored ->
+              encoder.addDirectoryDigest(pathStr, pathBytes, baseStart, pathLen, emptyDigest);
+          case null -> {
+            encoder.addFileDigest(
+                pathStr, pathBytes, baseStart, pathLen, emptyDigest, isToolInput.test(path));
+            inputFiles++;
+          }
+          default -> {
+            var inputPath = resolveInputPath(input, artifactPathResolver);
+            var digest =
+                input instanceof PathActionInput
+                    ? digestUtil.compute(inputPath, inputPath.stat())
+                    : digestUtil.compute(input.getExecPath(), inputPath, inputPath.stat());
+            encoder.addFileDigest(
+                pathStr, pathBytes, baseStart, pathLen, digest, isToolInput.test(path));
+            inputFiles++;
+            inputBytes += digest.getSizeBytes();
+          }
+        }
+      }
+
+      inputBytes +=
+          encoder.unwind(
+              currentParentSource,
+              currentParentBytes,
+              currentParentLen,
+              /* targetLength= */ 0,
+              digestUtil,
+              emptyDigest);
+
+      Digest rootDirectoryBlobDigest = encoder.finishRoot(digestUtil, emptyDigest);
+      inputBytes += rootDirectoryBlobDigest.getSizeBytes();
       return new MerkleTree.RootOnly.BlobsDiscarded(
           rootDirectoryBlobDigest, inputFiles, inputBytes);
-    } else {
-      return new MerkleTree.Uploadable(
-          new MerkleTree.RootOnly.BlobsUploaded(rootDirectoryBlobDigest, inputFiles, inputBytes),
-          blobs);
+    } finally {
+      encoder.release();
     }
+  }
+
+  private static int computeCommonParentPrefixLength(
+      String currentParentSource,
+      byte[] currentParentBytes,
+      int currentParentLen,
+      byte[] newParentBytes,
+      int newParentLen) {
+    int commonPrefixLength =
+        Arrays.mismatch(currentParentBytes, 0, currentParentLen, newParentBytes, 0, newParentLen);
+    if (commonPrefixLength == -1) {
+      return currentParentLen;
+    }
+    // Only retain complete common segments, including when one string is a prefix of the
+    // other (e.g. "a/b" and "a/bc").
+    if ((commonPrefixLength < currentParentLen
+            && currentParentBytes[commonPrefixLength] != PathFragment.SEPARATOR_CHAR)
+        || (commonPrefixLength < newParentLen
+            && newParentBytes[commonPrefixLength] != PathFragment.SEPARATOR_CHAR)) {
+      commonPrefixLength =
+          max(
+              0,
+              currentParentSource.lastIndexOf(
+                  PathFragment.SEPARATOR_CHAR, commonPrefixLength - 1));
+    }
+    return commonPrefixLength;
   }
 
   private long unwindDirectoryStack(
       Deque<Directory.Builder> directoryStack,
-      String currentParentString,
+      String currentParentSource,
+      int currentParentLen,
       int targetLength,
-      @Nullable byte[][] discardScratch,
-      @Nullable Map<Object, Object> blobs) {
+      Map<Object, Object> blobs) {
     long addedBytes = 0;
-    for (int end = currentParentString.length(); end > targetLength; ) {
-      Digest directoryBlobDigest =
-          computeDirectoryDigest(directoryStack.pop().build(), discardScratch, blobs);
+    for (int end = currentParentLen; end > targetLength; ) {
+      Digest directoryBlobDigest = computeDirectoryDigest(directoryStack.pop().build(), blobs);
       addedBytes += directoryBlobDigest.getSizeBytes();
-      int start = currentParentString.lastIndexOf(PathFragment.SEPARATOR_CHAR, end - 1) + 1;
+      int start = currentParentSource.lastIndexOf(PathFragment.SEPARATOR_CHAR, end - 1) + 1;
       checkNotNull(directoryStack.peek())
           .addDirectories(
               DirectoryNode.newBuilder()
-                  .setName(internalToUnicode(currentParentString.substring(start, end)))
+                  .setName(internalToUnicode(currentParentSource.substring(start, end)))
                   .setDigest(directoryBlobDigest)
                   .build());
       end = max(0, start - 1);
@@ -810,34 +1039,518 @@ public final class MerkleTreeComputer {
     return addedBytes;
   }
 
-  private Digest computeDirectoryDigest(
-      Directory directory, @Nullable byte[][] discardScratch, @Nullable Map<Object, Object> blobs) {
-    if (discardScratch == null) {
-      byte[] directoryBlob = directory.toByteArray();
-      Digest digest = digestUtil.compute(directoryBlob);
-      if (digest.getSizeBytes() != 0) {
-        blobs.putIfAbsent(digest, directoryBlob);
+  private Digest computeDirectoryDigest(Directory directory, Map<Object, Object> blobs) {
+    byte[] directoryBlob = directory.toByteArray();
+    Digest digest = digestUtil.compute(directoryBlob);
+    if (digest.getSizeBytes() != 0) {
+      blobs.putIfAbsent(digest, directoryBlob);
+    }
+    return digest;
+  }
+
+  /**
+   * Thread-local streaming protobuf wire encoder for {@code build.bazel.remote.execution.v2}
+   * {@link Directory} trees in {@link BlobPolicy#DISCARD} mode.
+   *
+   * <p>Maintains a stack of directory frames, each with three contiguous growable buffers matching
+   * {@link Directory}'s field order ({@code files = 1}, {@code directories = 2}, {@code symlinks =
+   * 3}). When a frame is unwound, its three buffers are hashed in order without copying or
+   * constructing intermediate protobuf messages.
+   */
+  private static final class DiscardDirectoryEncoder {
+    private static final int MAX_RETAINED_DEPTH = 16;
+
+    private static final int TAG_DIRECTORY_FILES =
+        (Directory.FILES_FIELD_NUMBER << 3) | WireFormat.WIRETYPE_LENGTH_DELIMITED;
+    private static final int TAG_DIRECTORY_DIRECTORIES =
+        (Directory.DIRECTORIES_FIELD_NUMBER << 3) | WireFormat.WIRETYPE_LENGTH_DELIMITED;
+    private static final int TAG_DIRECTORY_SYMLINKS =
+        (Directory.SYMLINKS_FIELD_NUMBER << 3) | WireFormat.WIRETYPE_LENGTH_DELIMITED;
+
+    private static final int TAG_DIGEST_HASH =
+        (Digest.HASH_FIELD_NUMBER << 3) | WireFormat.WIRETYPE_LENGTH_DELIMITED;
+    private static final int TAG_DIGEST_SIZE_BYTES =
+        (Digest.SIZE_BYTES_FIELD_NUMBER << 3) | WireFormat.WIRETYPE_VARINT;
+
+    private static final int TAG_FILE_NODE_NAME =
+        (FileNode.NAME_FIELD_NUMBER << 3) | WireFormat.WIRETYPE_LENGTH_DELIMITED;
+    private static final int TAG_FILE_NODE_DIGEST =
+        (FileNode.DIGEST_FIELD_NUMBER << 3) | WireFormat.WIRETYPE_LENGTH_DELIMITED;
+    private static final int TAG_FILE_NODE_IS_EXECUTABLE =
+        (FileNode.IS_EXECUTABLE_FIELD_NUMBER << 3) | WireFormat.WIRETYPE_VARINT;
+
+    private static final int TAG_DIRECTORY_NODE_NAME =
+        (DirectoryNode.NAME_FIELD_NUMBER << 3) | WireFormat.WIRETYPE_LENGTH_DELIMITED;
+    private static final int TAG_DIRECTORY_NODE_DIGEST =
+        (DirectoryNode.DIGEST_FIELD_NUMBER << 3) | WireFormat.WIRETYPE_LENGTH_DELIMITED;
+
+    private static final int TAG_SYMLINK_NODE_NAME =
+        (SymlinkNode.NAME_FIELD_NUMBER << 3) | WireFormat.WIRETYPE_LENGTH_DELIMITED;
+    private static final int TAG_SYMLINK_NODE_TARGET =
+        (SymlinkNode.TARGET_FIELD_NUMBER << 3) | WireFormat.WIRETYPE_LENGTH_DELIMITED;
+
+    private static final ThreadLocal<DiscardDirectoryEncoder> IDLE_ENCODER = new ThreadLocal<>();
+
+    private final ArrayList<DirFrame> frames = new ArrayList<>();
+    private int depth = 0;
+    private byte[] scratchDigest = new byte[32];
+
+    static DiscardDirectoryEncoder acquire(int maxDigestLength) {
+      DiscardDirectoryEncoder encoder = IDLE_ENCODER.get();
+      if (encoder != null) {
+        IDLE_ENCODER.set(null);
+      } else {
+        encoder = new DiscardDirectoryEncoder();
       }
-      return digest;
+      if (encoder.scratchDigest.length < maxDigestLength) {
+        encoder.scratchDigest = new byte[maxDigestLength];
+      }
+      encoder.push();
+      return encoder;
     }
-    int size = directory.getSerializedSize();
-    if (size == 0) {
-      return emptyDigest;
+
+    void release() {
+      int retained = Math.min(frames.size(), MAX_RETAINED_DEPTH);
+      for (int i = 0; i < retained; i++) {
+        frames.get(i).trimForPool();
+      }
+      if (frames.size() > MAX_RETAINED_DEPTH) {
+        frames.subList(MAX_RETAINED_DEPTH, frames.size()).clear();
+      }
+      depth = 0;
+      IDLE_ENCODER.set(this);
     }
-    if (discardScratch[0] == null || discardScratch[0].length < size) {
-      discardScratch[0] = new byte[size];
+
+    void push() {
+      if (depth == frames.size()) {
+        frames.add(new DirFrame());
+      } else {
+        frames.get(depth).reset();
+      }
+      depth++;
     }
-    byte[] buf = discardScratch[0];
-    // Bound the stream to size so that checkNoSpaceLeft ignores spare capacity in buf.
-    CodedOutputStream out = CodedOutputStream.newInstance(buf, 0, size);
-    try {
-      directory.writeTo(out);
-    } catch (IOException e) {
-      // writeTo throws only when the declared size does not match the bytes written.
-      throw new IllegalStateException(e);
+
+    private DirFrame currentFrame() {
+      return frames.get(depth - 1);
     }
-    out.checkNoSpaceLeft();
-    return digestUtil.compute(buf, 0, size);
+
+    private DirFrame popFrame() {
+      return frames.get(--depth);
+    }
+
+    long unwind(
+        String currentParentSource,
+        byte[] currentParentBytes,
+        int currentParentLen,
+        int targetLength,
+        DigestUtil digestUtil,
+        Digest emptyDigest) {
+      long addedBytes = 0;
+      for (int end = currentParentLen; end > targetLength; ) {
+        DirFrame popped = popFrame();
+        long dirSize = popped.serializedSize();
+        int start = currentParentSource.lastIndexOf(PathFragment.SEPARATOR_CHAR, end - 1) + 1;
+        if (dirSize == 0) {
+          popped.reset();
+          addDirectoryDigest(currentParentSource, currentParentBytes, start, end, emptyDigest);
+        } else {
+          int digestLen =
+              digestUtil.hashSegments(
+                  popped.filesBuf.data,
+                  popped.filesBuf.size,
+                  popped.dirsBuf.data,
+                  popped.dirsBuf.size,
+                  popped.symlinksBuf.data,
+                  popped.symlinksBuf.size,
+                  scratchDigest);
+          popped.reset();
+          addDirectoryBinaryDigest(
+              currentParentSource,
+              currentParentBytes,
+              start,
+              end,
+              scratchDigest,
+              digestLen,
+              dirSize);
+          addedBytes += dirSize;
+        }
+        end = max(0, start - 1);
+      }
+      return addedBytes;
+    }
+
+    Digest finishRoot(DigestUtil digestUtil, Digest emptyDigest) {
+      DirFrame root = popFrame();
+      checkState(depth == 0);
+      long rootSize = root.serializedSize();
+      if (rootSize == 0) {
+        root.reset();
+        return emptyDigest;
+      }
+      int digestLen =
+          digestUtil.hashSegments(
+              root.filesBuf.data,
+              root.filesBuf.size,
+              root.dirsBuf.data,
+              root.dirsBuf.size,
+              root.symlinksBuf.data,
+              root.symlinksBuf.size,
+              scratchDigest);
+      root.reset();
+      return DigestUtil.buildDigest(scratchDigest, digestLen, rootSize);
+    }
+
+    void addFileBinaryDigest(
+        String nameSource,
+        byte[] nameSourceBytes,
+        int nameStart,
+        int nameEnd,
+        byte[] rawDigest,
+        long sizeBytes,
+        boolean isTool) {
+      Preconditions.checkArgument(rawDigest.length > 0, "A hash must contain at least 1 byte.");
+      writeFileNode(
+          nameSource,
+          nameSourceBytes,
+          nameStart,
+          nameEnd,
+          rawDigest,
+          rawDigest.length,
+          /* hashBytes= */ null,
+          sizeBytes,
+          isTool);
+    }
+
+    void addFileDigest(
+        String nameSource,
+        byte[] nameSourceBytes,
+        int nameStart,
+        int nameEnd,
+        Digest digest,
+        boolean isTool) {
+      writeFileNode(
+          nameSource,
+          nameSourceBytes,
+          nameStart,
+          nameEnd,
+          /* rawDigest= */ null,
+          /* rawDigestLen= */ 0,
+          digest.getHashBytes(),
+          digest.getSizeBytes(),
+          isTool);
+    }
+
+    private void writeFileNode(
+        String nameSource,
+        byte[] nameSourceBytes,
+        int nameStart,
+        int nameEnd,
+        @Nullable byte[] rawDigest,
+        int rawDigestLen,
+        @Nullable ByteString hashBytes,
+        long sizeBytes,
+        boolean isTool) {
+      byte[] nameBytes;
+      int nameOff;
+      int nameLen;
+      if (isAsciiSlice(nameSourceBytes, nameStart, nameEnd)) {
+        nameBytes = nameSourceBytes;
+        nameOff = nameStart;
+        nameLen = nameEnd - nameStart;
+      } else {
+        nameBytes = internalToUnicode(nameSource.substring(nameStart, nameEnd)).getBytes(UTF_8);
+        nameOff = 0;
+        nameLen = nameBytes.length;
+      }
+
+      int hexLen = rawDigest != null ? 2 * rawDigestLen : hashBytes.size();
+      int digestSize = computeDigestSize(hexLen, sizeBytes);
+      int fileNodeSize =
+          (nameLen > 0 ? 1 + CodedOutputStream.computeUInt32SizeNoTag(nameLen) + nameLen : 0)
+              + (1 + CodedOutputStream.computeUInt32SizeNoTag(digestSize) + digestSize)
+              + 2 // is_executable = true (0x20, 0x01)
+              + (isTool ? TOOL_FILE_NODE_PROPERTIES_BYTES.length : 0);
+      int outerSize = 1 + CodedOutputStream.computeUInt32SizeNoTag(fileNodeSize) + fileNodeSize;
+
+      ByteBuf buf = currentFrame().filesBuf;
+      buf.ensureAdditional(outerSize);
+      buf.writeByte(TAG_DIRECTORY_FILES);
+      buf.writeVarint32(fileNodeSize);
+      if (nameLen > 0) {
+        buf.writeByte(TAG_FILE_NODE_NAME);
+        buf.writeVarint32(nameLen);
+        buf.writeBytes(nameBytes, nameOff, nameLen);
+      }
+      buf.writeByte(TAG_FILE_NODE_DIGEST);
+      buf.writeVarint32(digestSize);
+      writeDigestFields(buf, rawDigest, rawDigestLen, hashBytes, hexLen, sizeBytes);
+      buf.writeByte(TAG_FILE_NODE_IS_EXECUTABLE);
+      buf.writeByte(1);
+      if (isTool) {
+        buf.writeBytes(TOOL_FILE_NODE_PROPERTIES_BYTES, 0, TOOL_FILE_NODE_PROPERTIES_BYTES.length);
+      }
+    }
+
+    void addDirectoryBinaryDigest(
+        String nameSource,
+        byte[] nameSourceBytes,
+        int nameStart,
+        int nameEnd,
+        byte[] rawDigest,
+        int rawDigestLen,
+        long sizeBytes) {
+      writeDirectoryNode(
+          nameSource,
+          nameSourceBytes,
+          nameStart,
+          nameEnd,
+          rawDigest,
+          rawDigestLen,
+          /* hashBytes= */ null,
+          sizeBytes);
+    }
+
+    void addDirectoryDigest(
+        String nameSource,
+        byte[] nameSourceBytes,
+        int nameStart,
+        int nameEnd,
+        Digest digest) {
+      writeDirectoryNode(
+          nameSource,
+          nameSourceBytes,
+          nameStart,
+          nameEnd,
+          /* rawDigest= */ null,
+          /* rawDigestLen= */ 0,
+          digest.getHashBytes(),
+          digest.getSizeBytes());
+    }
+
+    private void writeDirectoryNode(
+        String nameSource,
+        byte[] nameSourceBytes,
+        int nameStart,
+        int nameEnd,
+        @Nullable byte[] rawDigest,
+        int rawDigestLen,
+        @Nullable ByteString hashBytes,
+        long sizeBytes) {
+      byte[] nameBytes;
+      int nameOff;
+      int nameLen;
+      if (isAsciiSlice(nameSourceBytes, nameStart, nameEnd)) {
+        nameBytes = nameSourceBytes;
+        nameOff = nameStart;
+        nameLen = nameEnd - nameStart;
+      } else {
+        nameBytes = internalToUnicode(nameSource.substring(nameStart, nameEnd)).getBytes(UTF_8);
+        nameOff = 0;
+        nameLen = nameBytes.length;
+      }
+
+      int hexLen = rawDigest != null ? 2 * rawDigestLen : hashBytes.size();
+      int digestSize = computeDigestSize(hexLen, sizeBytes);
+      int dirNodeSize =
+          (nameLen > 0 ? 1 + CodedOutputStream.computeUInt32SizeNoTag(nameLen) + nameLen : 0)
+              + (1 + CodedOutputStream.computeUInt32SizeNoTag(digestSize) + digestSize);
+      int outerSize = 1 + CodedOutputStream.computeUInt32SizeNoTag(dirNodeSize) + dirNodeSize;
+
+      ByteBuf buf = currentFrame().dirsBuf;
+      buf.ensureAdditional(outerSize);
+      buf.writeByte(TAG_DIRECTORY_DIRECTORIES);
+      buf.writeVarint32(dirNodeSize);
+      if (nameLen > 0) {
+        buf.writeByte(TAG_DIRECTORY_NODE_NAME);
+        buf.writeVarint32(nameLen);
+        buf.writeBytes(nameBytes, nameOff, nameLen);
+      }
+      buf.writeByte(TAG_DIRECTORY_NODE_DIGEST);
+      buf.writeVarint32(digestSize);
+      writeDigestFields(buf, rawDigest, rawDigestLen, hashBytes, hexLen, sizeBytes);
+    }
+
+    void addSymlink(
+        String nameSource,
+        byte[] nameSourceBytes,
+        int nameStart,
+        int nameEnd,
+        String targetInternal,
+        boolean isTool) {
+      byte[] nameBytes;
+      int nameOff;
+      int nameLen;
+      if (isAsciiSlice(nameSourceBytes, nameStart, nameEnd)) {
+        nameBytes = nameSourceBytes;
+        nameOff = nameStart;
+        nameLen = nameEnd - nameStart;
+      } else {
+        nameBytes = internalToUnicode(nameSource.substring(nameStart, nameEnd)).getBytes(UTF_8);
+        nameOff = 0;
+        nameLen = nameBytes.length;
+      }
+
+      byte[] targetRaw = StringUnsafe.getInternalStringBytes(targetInternal);
+      byte[] targetBytes;
+      int targetLen;
+      if (isAsciiSlice(targetRaw, 0, targetRaw.length)) {
+        targetBytes = targetRaw;
+        targetLen = targetRaw.length;
+      } else {
+        targetBytes = internalToUnicode(targetInternal).getBytes(UTF_8);
+        targetLen = targetBytes.length;
+      }
+
+      int symlinkNodeSize =
+          (nameLen > 0 ? 1 + CodedOutputStream.computeUInt32SizeNoTag(nameLen) + nameLen : 0)
+              + (targetLen > 0
+                  ? 1 + CodedOutputStream.computeUInt32SizeNoTag(targetLen) + targetLen
+                  : 0)
+              + (isTool ? TOOL_SYMLINK_NODE_PROPERTIES_BYTES.length : 0);
+      int outerSize =
+          1 + CodedOutputStream.computeUInt32SizeNoTag(symlinkNodeSize) + symlinkNodeSize;
+
+      ByteBuf buf = currentFrame().symlinksBuf;
+      buf.ensureAdditional(outerSize);
+      buf.writeByte(TAG_DIRECTORY_SYMLINKS);
+      buf.writeVarint32(symlinkNodeSize);
+      if (nameLen > 0) {
+        buf.writeByte(TAG_SYMLINK_NODE_NAME);
+        buf.writeVarint32(nameLen);
+        buf.writeBytes(nameBytes, nameOff, nameLen);
+      }
+      if (targetLen > 0) {
+        buf.writeByte(TAG_SYMLINK_NODE_TARGET);
+        buf.writeVarint32(targetLen);
+        buf.writeBytes(targetBytes, 0, targetLen);
+      }
+      if (isTool) {
+        buf.writeBytes(
+            TOOL_SYMLINK_NODE_PROPERTIES_BYTES, 0, TOOL_SYMLINK_NODE_PROPERTIES_BYTES.length);
+      }
+    }
+
+    private static int computeDigestSize(int hexLen, long sizeBytes) {
+      int size = 0;
+      if (hexLen > 0) {
+        size += 1 + CodedOutputStream.computeUInt32SizeNoTag(hexLen) + hexLen;
+      }
+      if (sizeBytes != 0) {
+        size += 1 + CodedOutputStream.computeInt64SizeNoTag(sizeBytes);
+      }
+      return size;
+    }
+
+    private static void writeDigestFields(
+        ByteBuf buf,
+        @Nullable byte[] rawDigest,
+        int rawDigestLen,
+        @Nullable ByteString hashBytes,
+        int hexLen,
+        long sizeBytes) {
+      if (hexLen > 0) {
+        buf.writeByte(TAG_DIGEST_HASH);
+        buf.writeVarint32(hexLen);
+        if (rawDigest != null) {
+          DigestUtils.writeHex(rawDigest, rawDigestLen, buf.data, buf.size);
+        } else {
+          hashBytes.copyTo(buf.data, buf.size);
+        }
+        buf.size += hexLen;
+      }
+      if (sizeBytes != 0) {
+        buf.writeByte(TAG_DIGEST_SIZE_BYTES);
+        buf.writeVarint64(sizeBytes);
+      }
+    }
+
+    private static boolean isAsciiSlice(byte[] bytes, int start, int end) {
+      for (int i = start; i < end; i++) {
+        if (bytes[i] < 0) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    private static final class DirFrame {
+      final ByteBuf filesBuf = new ByteBuf();
+      final ByteBuf dirsBuf = new ByteBuf();
+      final ByteBuf symlinksBuf = new ByteBuf();
+
+      long serializedSize() {
+        return (long) filesBuf.size + dirsBuf.size + symlinksBuf.size;
+      }
+
+      void reset() {
+        filesBuf.reset();
+        dirsBuf.reset();
+        symlinksBuf.reset();
+      }
+
+      void trimForPool() {
+        filesBuf.trimForPool();
+        dirsBuf.trimForPool();
+        symlinksBuf.trimForPool();
+      }
+    }
+
+    private static final class ByteBuf {
+      private static final int INITIAL_CAPACITY = 256;
+      private static final int MAX_RETAINED_CAPACITY = 16 * 1024;
+
+      byte[] data = new byte[INITIAL_CAPACITY];
+      int size = 0;
+
+      void ensureAdditional(int additional) {
+        int required = size + additional;
+        if (required > data.length) {
+          int newCapacity = data.length << 1;
+          if (newCapacity < required) {
+            newCapacity = required;
+          }
+          data = Arrays.copyOf(data, newCapacity);
+        }
+      }
+
+      void reset() {
+        size = 0;
+      }
+
+      void trimForPool() {
+        size = 0;
+        if (data.length > MAX_RETAINED_CAPACITY) {
+          data = new byte[INITIAL_CAPACITY];
+        }
+      }
+
+      void writeByte(int b) {
+        data[size++] = (byte) b;
+      }
+
+      void writeBytes(byte[] src, int offset, int length) {
+        System.arraycopy(src, offset, data, size, length);
+        size += length;
+      }
+
+      void writeVarint32(int value) {
+        int v = value;
+        while ((v & ~0x7F) != 0) {
+          data[size++] = (byte) ((v & 0x7F) | 0x80);
+          v >>>= 7;
+        }
+        data[size++] = (byte) v;
+      }
+
+      void writeVarint64(long value) {
+        long v = value;
+        while ((v & ~0x7FL) != 0) {
+          data[size++] = (byte) (((int) v & 0x7F) | 0x80);
+          v >>>= 7;
+        }
+        data[size++] = (byte) v;
+      }
+    }
   }
 
   private <T> ListenableFuture<ImmutableMap<T, MerkleTree.RootOnly>> precomputeSubTrees(

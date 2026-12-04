@@ -58,4 +58,84 @@ public class DigestHashFunctionsTest {
   public void shortDigestIsConsistent() {
     assertHashFunctionAndMessageDigestEquivalentForInput("Bazel".getBytes(StandardCharsets.UTF_8));
   }
+
+  @Test
+  public void hashBytes_matchesHashFunctionAcrossSizesAndSlices() {
+    byte[] empty = new byte[0];
+    byte[] small = "Bazel-thread-local".getBytes(StandardCharsets.UTF_8);
+    byte[] large = new byte[10_000];
+    for (int i = 0; i < large.length; i++) {
+      large[i] = (byte) (i * 31 + 7);
+    }
+
+    assertThat(digestHashFunction.hashBytes(empty))
+        .isEqualTo(digestHashFunction.getHashFunction().hashBytes(empty).asBytes());
+    assertThat(digestHashFunction.hashBytes(small))
+        .isEqualTo(digestHashFunction.getHashFunction().hashBytes(small).asBytes());
+    assertThat(digestHashFunction.hashBytes(large))
+        .isEqualTo(digestHashFunction.getHashFunction().hashBytes(large).asBytes());
+    assertThat(digestHashFunction.hashBytes(large, 137, 4099))
+        .isEqualTo(digestHashFunction.getHashFunction().hashBytes(large, 137, 4099).asBytes());
+    // Reuse after a large payload (exercises reset/trim paths such as GitSha1).
+    assertThat(digestHashFunction.hashBytes(small))
+        .isEqualTo(digestHashFunction.getHashFunction().hashBytes(small).asBytes());
+  }
+
+  @Test
+  public void acquireRelease_reentrantAndMultithreaded() throws Exception {
+    byte[] outerData = "outer-payload-data".getBytes(StandardCharsets.UTF_8);
+    byte[] innerData = "inner-payload-data".getBytes(StandardCharsets.UTF_8);
+    byte[] expectedOuter = digestHashFunction.getHashFunction().hashBytes(outerData).asBytes();
+    byte[] expectedInner = digestHashFunction.getHashFunction().hashBytes(innerData).asBytes();
+
+    var outer = digestHashFunction.acquireMessageDigest();
+    try {
+      outer.update(outerData, 0, 6);
+      var inner = digestHashFunction.acquireMessageDigest();
+      try {
+        assertThat(inner).isNotSameInstanceAs(outer);
+        inner.update(innerData);
+        assertThat(inner.digest()).isEqualTo(expectedInner);
+      } finally {
+        digestHashFunction.releaseMessageDigest(inner);
+      }
+      outer.update(outerData, 6, outerData.length - 6);
+      assertThat(outer.digest()).isEqualTo(expectedOuter);
+    } finally {
+      digestHashFunction.releaseMessageDigest(outer);
+    }
+
+    int threadCount = 8;
+    var latch = new java.util.concurrent.CountDownLatch(threadCount);
+    var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+    var threads = new java.util.ArrayList<Thread>(threadCount);
+    for (int t = 0; t < threadCount; t++) {
+      int tid = t;
+      Thread thread =
+          new Thread(
+              () -> {
+                try {
+                  latch.countDown();
+                  latch.await();
+                  for (int i = 0; i < 100; i++) {
+                    byte[] payload = ("thread-" + tid + "-iter-" + i).getBytes(StandardCharsets.UTF_8);
+                    byte[] actual = digestHashFunction.hashBytes(payload);
+                    byte[] expected =
+                        digestHashFunction.getHashFunction().hashBytes(payload).asBytes();
+                    assertThat(actual).isEqualTo(expected);
+                  }
+                } catch (Throwable e) {
+                  failure.compareAndSet(null, e);
+                }
+              });
+      threads.add(thread);
+      thread.start();
+    }
+    for (Thread thread : threads) {
+      thread.join();
+    }
+    if (failure.get() != null) {
+      throw new AssertionError(failure.get());
+    }
+  }
 }

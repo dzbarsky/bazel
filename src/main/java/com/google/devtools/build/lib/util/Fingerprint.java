@@ -16,7 +16,6 @@ package com.google.devtools.build.lib.util;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
-import com.google.common.io.ByteStreams;
 import com.google.devtools.build.lib.actions.CommandLineItem;
 import com.google.devtools.build.lib.unsafe.StringUnsafe;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
@@ -27,8 +26,8 @@ import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.CodedOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.security.DigestException;
-import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.util.Collection;
 import java.util.HexFormat;
@@ -68,18 +67,50 @@ public final class Fingerprint implements BytesSink {
 
   private static final HexFormat HEX_FORMAT = HexFormat.of();
 
-  // Make novel use of a CodedOutputStream, which is good at efficiently serializing data. By
-  // flushing at the end of each digest we can continue to use the stream.
-  private final CodedOutputStream codedOut;
-  private final MessageDigest messageDigest;
+  // Per-thread pool of a CodedOutputStream and its reusable DigestSink. An encoder is removed from
+  // the ThreadLocal when acquired by a Fingerprint and returned only after flush() drains its
+  // internal buffer in digestAndReset(), so nested Fingerprints and abandoned instances can never
+  // corrupt pooled state.
+  private static final ThreadLocal<PooledEncoder> IDLE_ENCODER = new ThreadLocal<>();
+
+  private static final class DigestSink extends OutputStream {
+    @Nullable DigestHashFunction digestFunction;
+    @Nullable MessageDigest md;
+
+    MessageDigest ensureDigest() {
+      MessageDigest digest = md;
+      if (digest == null) {
+        digest = digestFunction.acquireMessageDigest();
+        md = digest;
+      }
+      return digest;
+    }
+
+    @Override
+    public void write(int b) {
+      ensureDigest().update((byte) b);
+    }
+
+    @Override
+    public void write(byte[] b, int off, int len) {
+      if (len > 0) {
+        ensureDigest().update(b, off, len);
+      }
+    }
+  }
+
+  private static final class PooledEncoder {
+    final DigestSink sink = new DigestSink();
+    final CodedOutputStream codedOut =
+        CodedOutputStream.newInstance(sink, /* bufferSize= */ 1024);
+  }
+
+  private final DigestHashFunction digestFunction;
+  @Nullable private PooledEncoder encoder;
 
   /** Creates and initializes a new instance. */
   public Fingerprint(DigestHashFunction digestFunction) {
-    messageDigest = digestFunction.newMessageDigest();
-    codedOut =
-        CodedOutputStream.newInstance(
-            new DigestOutputStream(ByteStreams.nullOutputStream(), messageDigest),
-            /* bufferSize= */ 1024);
+    this.digestFunction = digestFunction;
   }
 
   public Fingerprint() {
@@ -88,25 +119,66 @@ public final class Fingerprint implements BytesSink {
     this(DigestHashFunction.SHA256);
   }
 
+  private CodedOutputStream ensureCodedOut() {
+    PooledEncoder enc = encoder;
+    if (enc == null) {
+      enc = IDLE_ENCODER.get();
+      if (enc != null) {
+        IDLE_ENCODER.set(null);
+      } else {
+        enc = new PooledEncoder();
+      }
+      enc.sink.digestFunction = digestFunction;
+      encoder = enc;
+    }
+    return enc.codedOut;
+  }
+
   /** Returns the length in bytes of the digests produced by this instance. */
   public int getDigestLength() {
-    return messageDigest.getDigestLength();
+    return digestFunction.getDigestLength().getDigestMaximumLength();
   }
 
   /**
    * Completes the hash computation by doing final operations and resets the underlying state,
    * allowing this instance to be used again.
    *
-   * @return the digest as a 16-byte array
+   * @return the digest bytes
    * @see java.security.MessageDigest#digest()
    */
   public byte[] digestAndReset() {
+    PooledEncoder enc = encoder;
+    if (enc == null) {
+      MessageDigest md = digestFunction.acquireMessageDigest();
+      try {
+        return md.digest();
+      } finally {
+        digestFunction.releaseMessageDigest(md);
+      }
+    }
+    encoder = null;
+    boolean flushed = false;
+    MessageDigest md = null;
     try {
-      codedOut.flush();
+      enc.codedOut.flush();
+      flushed = true;
+      md = enc.sink.ensureDigest();
+      return md.digest();
     } catch (IOException e) {
       throw new IllegalStateException("failed to flush", e);
+    } finally {
+      if (md == null) {
+        md = enc.sink.md;
+      }
+      enc.sink.md = null;
+      enc.sink.digestFunction = null;
+      if (md != null) {
+        digestFunction.releaseMessageDigest(md);
+      }
+      if (flushed) {
+        IDLE_ENCODER.set(enc);
+      }
     }
-    return messageDigest.digest();
   }
 
   /**
@@ -119,13 +191,42 @@ public final class Fingerprint implements BytesSink {
    * @see java.security.MessageDigest#digest()
    */
   public void digestAndReset(byte[] buf, int offset, int len) {
+    PooledEncoder enc = encoder;
+    if (enc == null) {
+      MessageDigest md = digestFunction.acquireMessageDigest();
+      try {
+        md.digest(buf, offset, len);
+        return;
+      } catch (DigestException e) {
+        throw new IllegalStateException("failed to digest", e);
+      } finally {
+        digestFunction.releaseMessageDigest(md);
+      }
+    }
+    encoder = null;
+    boolean flushed = false;
+    MessageDigest md = null;
     try {
-      codedOut.flush();
-      messageDigest.digest(buf, offset, len);
+      enc.codedOut.flush();
+      flushed = true;
+      md = enc.sink.ensureDigest();
+      md.digest(buf, offset, len);
     } catch (IOException e) {
       throw new IllegalStateException("failed to flush", e);
     } catch (DigestException e) {
       throw new IllegalStateException("failed to digest", e);
+    } finally {
+      if (md == null) {
+        md = enc.sink.md;
+      }
+      enc.sink.md = null;
+      enc.sink.digestFunction = null;
+      if (md != null) {
+        digestFunction.releaseMessageDigest(md);
+      }
+      if (flushed) {
+        IDLE_ENCODER.set(enc);
+      }
     }
   }
 
@@ -144,7 +245,7 @@ public final class Fingerprint implements BytesSink {
   @CanIgnoreReturnValue
   public Fingerprint addBytes(ByteString bytes) {
     try {
-      codedOut.writeRawBytes(bytes);
+      ensureCodedOut().writeRawBytes(bytes);
     } catch (IOException e) {
       throw new IllegalStateException("failed to write bytes", e);
     }
@@ -167,7 +268,7 @@ public final class Fingerprint implements BytesSink {
   @CanIgnoreReturnValue
   public Fingerprint addBytes(byte[] input, int offset, int len) {
     try {
-      codedOut.write(input, offset, len);
+      ensureCodedOut().write(input, offset, len);
     } catch (IOException e) {
       throw new IllegalStateException("failed to write bytes", e);
     }
@@ -183,7 +284,7 @@ public final class Fingerprint implements BytesSink {
   @CanIgnoreReturnValue
   public Fingerprint addBoolean(boolean input) {
     try {
-      codedOut.writeBoolNoTag(input);
+      ensureCodedOut().writeBoolNoTag(input);
     } catch (IOException e) {
       throw new IllegalStateException("failed to write bool", e);
     }
@@ -206,7 +307,7 @@ public final class Fingerprint implements BytesSink {
   @CanIgnoreReturnValue
   public Fingerprint addInt(int x) {
     try {
-      codedOut.writeInt32NoTag(x);
+      ensureCodedOut().writeInt32NoTag(x);
     } catch (IOException e) {
       throw new IllegalStateException("failed to write int", e);
     }
@@ -217,7 +318,7 @@ public final class Fingerprint implements BytesSink {
   @CanIgnoreReturnValue
   public Fingerprint addLong(long x) {
     try {
-      codedOut.writeInt64NoTag(x);
+      ensureCodedOut().writeInt64NoTag(x);
     } catch (IOException e) {
       throw new IllegalStateException("failed to write long", e);
     }
@@ -248,7 +349,7 @@ public final class Fingerprint implements BytesSink {
   @CanIgnoreReturnValue
   public Fingerprint addString(String input) {
     try {
-      codedOut.writeByteArrayNoTag(StringUnsafe.getInternalStringBytes(input));
+      ensureCodedOut().writeByteArrayNoTag(StringUnsafe.getInternalStringBytes(input));
     } catch (IOException e) {
       throw new IllegalStateException("failed to write string", e);
     }
@@ -281,15 +382,16 @@ public final class Fingerprint implements BytesSink {
    */
   @CanIgnoreReturnValue
   public Fingerprint addPath(PathFragment input) {
+    CodedOutputStream out = ensureCodedOut();
     try {
-      codedOut.writeUInt32NoTag(input.getPathStringLength());
+      out.writeUInt32NoTag(input.getPathStringLength());
     } catch (IOException e) {
       throw new IllegalStateException("failed to write path", e);
     }
     input.forEachPathStringChunk(
         (bytes, offset, length) -> {
           try {
-            codedOut.write(bytes, offset, length);
+            out.write(bytes, offset, length);
           } catch (IOException e) {
             throw new IllegalStateException("failed to write path", e);
           }
@@ -383,6 +485,6 @@ public final class Fingerprint implements BytesSink {
     // use the value from DigestHashFunction.getDefault(). However, this gets called during class
     // loading in a few places, before setDefault() has been called, so these call-sites should be
     // removed before this can be done safely.
-    return hexDigest(DigestHashFunction.SHA256.newMessageDigest().digest(input.getBytes(UTF_8)));
+    return hexDigest(DigestHashFunction.SHA256.hashBytes(input.getBytes(UTF_8)));
   }
 }

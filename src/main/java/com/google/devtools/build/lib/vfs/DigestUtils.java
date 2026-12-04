@@ -24,7 +24,6 @@ import com.google.common.base.Preconditions;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.UnsafeByteOperations;
 import java.io.IOException;
-import java.util.HexFormat;
 import javax.annotation.Nullable;
 
 /**
@@ -52,7 +51,18 @@ public class DigestUtils {
   // Typical size for a digest byte array.
   public static final int ESTIMATED_SIZE = 32;
 
-  private static final HexFormat HEX_FORMAT = HexFormat.of();
+  // Lookup table mapping each unsigned byte value 0..255 to its two lowercase ASCII hex digits
+  // packed big-endian: high digit in bits 8..15, low digit in bits 0..7.
+  private static final short[] HEX_PAIRS = new short[256];
+
+  static {
+    byte[] digits = {
+      '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+    };
+    for (int i = 0; i < 256; i++) {
+      HEX_PAIRS[i] = (short) ((digits[i >>> 4] << 8) | digits[i & 0x0F]);
+    }
+  }
 
   /**
    * The digest of a file together with the metadata of the file it was computed from, for files
@@ -267,13 +277,29 @@ public class DigestUtils {
     return combineUnordered(rhs, lhs);
   }
 
+  /**
+   * Writes the lowercase ASCII hex encoding of the first {@code length} bytes of {@code bytes} into
+   * {@code dest} starting at {@code destOffset}.
+   */
+  public static void writeHex(byte[] bytes, int length, byte[] dest, int destOffset) {
+    int out = destOffset;
+    for (int i = 0; i < length; i++) {
+      int pair = HEX_PAIRS[bytes[i] & 0xFF];
+      dest[out] = (byte) (pair >>> 8);
+      dest[out + 1] = (byte) pair;
+      out += 2;
+    }
+  }
+
+  /** Returns the lowercase hex encoding of the first {@code length} bytes of {@code bytes}. */
+  public static ByteString toHexByteString(byte[] bytes, int length) {
+    byte[] hex = new byte[2 * length];
+    writeHex(bytes, length, hex, 0);
+    return UnsafeByteOperations.unsafeWrap(hex);
+  }
+
   /** Returns the lowercase hex encoding of the given bytes. */
   public static ByteString toHexByteString(byte[] bytes) {
-    byte[] hex = new byte[2 * bytes.length];
-    for (int i = 0; i < bytes.length; i++) {
-      hex[2 * i] = (byte) HEX_FORMAT.toHighHexDigit(bytes[i]);
-      hex[2 * i + 1] = (byte) HEX_FORMAT.toLowHexDigit(bytes[i]);
-    }
-    return UnsafeByteOperations.unsafeWrap(hex);
+    return toHexByteString(bytes, bytes.length);
   }
 }

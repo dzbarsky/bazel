@@ -22,6 +22,7 @@ import static java.util.Objects.requireNonNull;
 import com.google.common.base.MoreObjects;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Maps;
 import com.google.common.io.BaseEncoding;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
@@ -305,7 +306,7 @@ public interface ActionCache {
       // which holds because an action cannot have an output among its own inputs. Note that the
       // per-map deduplication by exec path is load-bearing: an action's input set may contain
       // distinct Artifact objects sharing an exec path (see b/148692668).
-      private final HashMap<PathFragment, FileArtifactValue> outputMetadataMap = new HashMap<>();
+      private final HashMap<PathFragment, FileArtifactValue> outputMetadataMap;
       @Nullable private HashMap<PathFragment, FileArtifactValue> inputMetadataMap;
       @Nullable private byte[] inputDigest;
 
@@ -343,12 +344,57 @@ public interface ActionCache {
           String actionExecutionSalt,
           OutputPermissions outputPermissions,
           boolean useArchivedTreeArtifacts) {
+        this(
+            actionKey,
+            discoversInputs,
+            clientEnv,
+            actionExecutionSalt,
+            outputPermissions,
+            useArchivedTreeArtifacts,
+            /* expectedOutputCount= */ 0);
+      }
+
+      /**
+       * Creates a new builder with a capacity hint for the output metadata map.
+       *
+       * @param discoversInputs whether the action discovers inputs.
+       * @param outputPermissions the requested output permissions.
+       * @param useArchivedTreeArtifacts whether archived tree artifacts are enabled.
+       * @param expectedOutputCount expected number of output artifacts, or 0 if unknown.
+       */
+      public Builder(
+          String actionKey,
+          boolean discoversInputs,
+          ImmutableMap<String, String> clientEnv,
+          String actionExecutionSalt,
+          OutputPermissions outputPermissions,
+          boolean useArchivedTreeArtifacts,
+          int expectedOutputCount) {
         this.actionKey = actionKey;
+        this.outputMetadataMap =
+            expectedOutputCount > 0
+                ? Maps.newHashMapWithExpectedSize(expectedOutputCount)
+                : new HashMap<>();
         this.clientEnv = clientEnv;
         this.actionExecutionSalt = actionExecutionSalt;
         this.discoveredInputPaths = discoversInputs ? ImmutableList.builder() : null;
         this.outputPermissions = outputPermissions;
         this.useArchivedTreeArtifacts = useArchivedTreeArtifacts;
+      }
+
+      /**
+       * Hints the expected number of input files to presize the internal input metadata map and
+       * avoid rehashing.
+       */
+      @CanIgnoreReturnValue
+      public Builder reserveInputFiles(int expectedCount) {
+        checkState(
+            inputDigest == null,
+            "Cannot reserve input files when input digest is already set or computed");
+        if (inputMetadataMap == null && expectedCount > 0) {
+          inputMetadataMap = Maps.newHashMapWithExpectedSize(expectedCount);
+        }
+        return this;
       }
 
       /** Adds metadata of an input file. */
@@ -519,11 +565,13 @@ public interface ActionCache {
           String actionExecutionSalt,
           OutputPermissions outputPermissions,
           boolean useArchivedTreeArtifacts) {
+        // Compute envDigest before opening fp so both reuse the same thread-local encoder.
+        byte[] envDigest = computeMapDigest(clientEnv);
         Fingerprint fp = new Fingerprint();
         fp.addString(actionKey);
         fp.addBoolean(discoversInputs);
         fp.addBytes(metadataDigest);
-        fp.addBytes(computeMapDigest(clientEnv));
+        fp.addBytes(envDigest);
         fp.addString(actionExecutionSalt);
         fp.addInt(outputPermissions.getPermissionsMode());
         fp.addBoolean(useArchivedTreeArtifacts);
