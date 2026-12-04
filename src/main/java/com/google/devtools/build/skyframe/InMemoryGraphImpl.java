@@ -17,6 +17,8 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 
 import com.google.common.collect.ForwardingConcurrentMap;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.Label.LabelInterner;
@@ -38,6 +40,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.locks.Lock;
@@ -66,6 +69,8 @@ public class InMemoryGraphImpl implements InMemoryGraph {
       };
 
   protected ConcurrentHashMap<SkyKey, InMemoryNodeEntry> nodeMap;
+  private final ImmutableMap<SkyFunctionName, ConcurrentHashMap<SkyKey, InMemoryNodeEntry>>
+      secondaryIndices;
   private final NodeBatch getBatch;
   private final NodeBatch createIfAbsentBatch;
   private final boolean usePooledInterning;
@@ -79,15 +84,32 @@ public class InMemoryGraphImpl implements InMemoryGraph {
    * bind {@code SkyKeyInterner#globalPool} to the second {@link InMemoryGraph}.
    */
   InMemoryGraphImpl(boolean usePooledInterning) {
-    this(/* initialCapacity= */ 1 << 10, usePooledInterning);
+    this(/* initialCapacity= */ 1 << 10, usePooledInterning, ImmutableSet.of());
+  }
+
+  InMemoryGraphImpl(boolean usePooledInterning, Set<SkyFunctionName> indexedFunctionNames) {
+    this(/* initialCapacity= */ 1 << 10, usePooledInterning, indexedFunctionNames);
   }
 
   protected InMemoryGraphImpl(int initialCapacity) {
-    this(initialCapacity, /* usePooledInterning= */ true);
+    this(initialCapacity, /* usePooledInterning= */ true, ImmutableSet.of());
   }
 
-  private InMemoryGraphImpl(int initialCapacity, boolean usePooledInterning) {
+  private InMemoryGraphImpl(
+      int initialCapacity,
+      boolean usePooledInterning,
+      Set<SkyFunctionName> indexedFunctionNames) {
     this.nodeMap = new ConcurrentHashMap<>(initialCapacity);
+    if (indexedFunctionNames.isEmpty()) {
+      this.secondaryIndices = ImmutableMap.of();
+    } else {
+      ImmutableMap.Builder<SkyFunctionName, ConcurrentHashMap<SkyKey, InMemoryNodeEntry>> builder =
+          ImmutableMap.builderWithExpectedSize(indexedFunctionNames.size());
+      for (SkyFunctionName functionName : indexedFunctionNames) {
+        builder.put(functionName, new ConcurrentHashMap<>());
+      }
+      this.secondaryIndices = builder.buildOrThrow();
+    }
     this.getBatch = this::getIfPresent;
     this.createIfAbsentBatch = this::createIfAbsent;
     this.usePooledInterning = usePooledInterning;
@@ -100,7 +122,24 @@ public class InMemoryGraphImpl implements InMemoryGraph {
   @Override
   public void remove(SkyKey skyKey) {
     weakInternSkyKey(skyKey);
-    InMemoryNodeEntry nodeEntry = nodeMap.remove(skyKey);
+    InMemoryNodeEntry nodeEntry;
+    ConcurrentHashMap<SkyKey, InMemoryNodeEntry> index =
+        secondaryIndices.isEmpty() ? null : secondaryIndices.get(skyKey.functionName());
+    if (index == null) {
+      nodeEntry = nodeMap.remove(skyKey);
+    } else {
+      // Mutate the secondary index while holding the nodeMap bin lock (same lock order as
+      // createIfAbsent) so concurrent create/remove operations stay linearizable and deadlock-free.
+      InMemoryNodeEntry[] removed = new InMemoryNodeEntry[1];
+      nodeMap.computeIfPresent(
+          skyKey,
+          (k, e) -> {
+            index.remove(k);
+            removed[0] = e;
+            return null;
+          });
+      nodeEntry = removed[0];
+    }
     weakInternPackageTargetsLabelsIfPackageoid(skyKey, nodeEntry);
   }
 
@@ -110,6 +149,13 @@ public class InMemoryGraphImpl implements InMemoryGraph {
         key,
         (k, e) -> {
           if (e.isDone()) {
+            if (!secondaryIndices.isEmpty()) {
+              ConcurrentHashMap<SkyKey, InMemoryNodeEntry> index =
+                  secondaryIndices.get(k.functionName());
+              if (index != null) {
+                index.remove(k);
+              }
+            }
             weakInternSkyKey(k);
             weakInternPackageTargetsLabelsIfPackageoid(k, e);
             return null;
@@ -217,11 +263,22 @@ public class InMemoryGraphImpl implements InMemoryGraph {
     return entry == null ? createIfAbsent(key) : entry;
   }
 
+  private InMemoryNodeEntry createAndIndexNodeEntry(SkyKey key) {
+    InMemoryNodeEntry entry = newNodeEntry(key);
+    if (!secondaryIndices.isEmpty()) {
+      ConcurrentHashMap<SkyKey, InMemoryNodeEntry> index = secondaryIndices.get(key.functionName());
+      if (index != null) {
+        index.put(key, entry);
+      }
+    }
+    return entry;
+  }
+
   @CanIgnoreReturnValue
   private InMemoryNodeEntry createIfAbsent(SkyKey skyKey) {
     SkyKeyInterner<?> interner = skyKey.getSkyKeyInterner();
     if (!usePooledInterning || interner == null) {
-      return nodeMap.computeIfAbsent(skyKey, this::newNodeEntry);
+      return nodeMap.computeIfAbsent(skyKey, this::createAndIndexNodeEntry);
     }
 
     // The key is typically already present. Record whether this thread newly created a node so that
@@ -232,7 +289,7 @@ public class InMemoryGraphImpl implements InMemoryGraph {
             skyKey,
             k -> {
               newlyCreated[0] = true;
-              return newNodeEntry(k);
+              return createAndIndexNodeEntry(k);
             });
     if (newlyCreated[0]) {
       interner.removeWeak(skyKey);
@@ -274,9 +331,42 @@ public class InMemoryGraphImpl implements InMemoryGraph {
   }
 
   @Override
+  public void parallelForEach(
+      SkyFunctionName functionName, Consumer<InMemoryNodeEntry> consumer) {
+    ConcurrentHashMap<SkyKey, InMemoryNodeEntry> index = secondaryIndices.get(functionName);
+    if (index != null) {
+      index.forEachValue(PARALLELISM_THRESHOLD, consumer);
+      return;
+    }
+    InMemoryGraph.super.parallelForEach(functionName, consumer);
+  }
+
+  @Override
+  public void parallelForEach(
+      Set<SkyFunctionName> functionNames, Consumer<InMemoryNodeEntry> consumer) {
+    if (functionNames.isEmpty()) {
+      return;
+    }
+    if (functionNames.size() == 1) {
+      parallelForEach(functionNames.iterator().next(), consumer);
+      return;
+    }
+    if (!secondaryIndices.isEmpty() && secondaryIndices.keySet().containsAll(functionNames)) {
+      for (SkyFunctionName functionName : functionNames) {
+        secondaryIndices.get(functionName).forEachValue(PARALLELISM_THRESHOLD, consumer);
+      }
+      return;
+    }
+    InMemoryGraph.super.parallelForEach(functionNames, consumer);
+  }
+
+  @Override
   public void cleanupInterningPools() {
     if (!usePooledInterning) {
       return;
+    }
+    for (ConcurrentHashMap<SkyKey, InMemoryNodeEntry> index : secondaryIndices.values()) {
+      index.clear();
     }
     try (AutoProfiler ignored =
         GoogleAutoProfilerUtils.logged("Cleaning up interning pools", Duration.ofMillis(2L))) {

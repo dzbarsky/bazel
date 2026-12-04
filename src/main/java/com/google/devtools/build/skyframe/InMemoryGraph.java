@@ -17,6 +17,7 @@ import com.google.devtools.build.skyframe.InMemoryGraphImpl.EdgelessInMemoryGrap
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.util.Collection;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -32,6 +33,15 @@ public interface InMemoryGraph extends ProcessableGraph {
 
   static InMemoryGraph create(boolean usePooledInterning) {
     return new InMemoryGraphImpl(usePooledInterning);
+  }
+
+  /**
+   * Creates a new in-memory graph suitable for incremental builds with secondary indices maintained
+   * for the specified {@link SkyFunctionName}s.
+   */
+  static InMemoryGraph create(
+      boolean usePooledInterning, Set<SkyFunctionName> indexedFunctionNames) {
+    return new InMemoryGraphImpl(usePooledInterning, indexedFunctionNames);
   }
 
   /**
@@ -114,11 +124,91 @@ public interface InMemoryGraph extends ProcessableGraph {
     return result;
   }
 
+  /**
+   * Returns the values of the done nodes whose keys have the given {@link SkyFunctionName}.
+   *
+   * <p>Unlike {@link #getDoneValues()}, the result is not a live view: matching nodes are walked in
+   * parallel, using secondary indices when available.
+   */
+  default Map<SkyKey, SkyValue> collectDoneValues(SkyFunctionName functionName) {
+    return collectDoneValues(Set.of(functionName), /* doneFilter= */ null);
+  }
+
+  /**
+   * Returns the values of the done nodes whose keys have one of the given {@link SkyFunctionName}s.
+   */
+  default Map<SkyKey, SkyValue> collectDoneValues(Set<SkyFunctionName> functionNames) {
+    return collectDoneValues(functionNames, /* doneFilter= */ null);
+  }
+
+  /**
+   * Returns the values of the done nodes whose keys have one of the given {@link SkyFunctionName}s
+   * and match the optional {@code doneFilter}.
+   *
+   * <p>The {@code doneFilter} is applied only to done entries with usable values and may be called
+   * concurrently.
+   */
+  default Map<SkyKey, SkyValue> collectDoneValues(
+      Set<SkyFunctionName> functionNames, @Nullable Predicate<SkyKey> doneFilter) {
+    var result = new ConcurrentHashMap<SkyKey, SkyValue>();
+    parallelForEach(
+        functionNames,
+        entry -> {
+          var value = ValueWithMetadata.justValue(entry.getValueMaybeWithMetadata());
+          var key = entry.getKey();
+          if (value != null && entry.isDone() && (doneFilter == null || doneFilter.test(key))) {
+            result.put(key, value);
+          }
+        });
+    return result;
+  }
+
   /** Returns an unmodifiable collection of all nodes in the graph. */
   Collection<InMemoryNodeEntry> getAllNodeEntries();
 
   /** Applies the given consumer to each node in the graph, potentially in parallel. */
   void parallelForEach(Consumer<InMemoryNodeEntry> consumer);
+
+  /**
+   * Applies the given consumer to each node in the graph whose key has the given {@link
+   * SkyFunctionName}, potentially in parallel.
+   *
+   * <p>Implementations with secondary indices for {@code functionName} avoid scanning unrelated
+   * nodes.
+   */
+  default void parallelForEach(
+      SkyFunctionName functionName, Consumer<InMemoryNodeEntry> consumer) {
+    parallelForEach(
+        entry -> {
+          if (entry.getKey().functionName().equals(functionName)) {
+            consumer.accept(entry);
+          }
+        });
+  }
+
+  /**
+   * Applies the given consumer to each node in the graph whose key has one of the given {@link
+   * SkyFunctionName}s, potentially in parallel.
+   *
+   * <p>Implementations with secondary indices for all of {@code functionNames} avoid scanning
+   * unrelated nodes.
+   */
+  default void parallelForEach(
+      Set<SkyFunctionName> functionNames, Consumer<InMemoryNodeEntry> consumer) {
+    if (functionNames.isEmpty()) {
+      return;
+    }
+    if (functionNames.size() == 1) {
+      parallelForEach(functionNames.iterator().next(), consumer);
+      return;
+    }
+    parallelForEach(
+        entry -> {
+          if (functionNames.contains(entry.getKey().functionName())) {
+            consumer.accept(entry);
+          }
+        });
+  }
 
   /**
    * Removes the node entry associated with the given {@link SkyKey} from the graph if it is done.

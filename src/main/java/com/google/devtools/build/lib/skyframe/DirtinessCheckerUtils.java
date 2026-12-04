@@ -19,6 +19,8 @@ import static com.google.devtools.build.lib.vfs.FileStateKey.FILE_STATE;
 import com.google.common.base.Objects;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import com.google.devtools.build.lib.actions.FileStateValue;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.skyframe.ExternalFilesHelper.FileType;
@@ -26,6 +28,7 @@ import com.google.devtools.build.lib.util.io.TimestampGranularityMonitor;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.RootedPath;
 import com.google.devtools.build.lib.vfs.SyscallCache;
+import com.google.devtools.build.skyframe.SkyFunctionName;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.Version;
@@ -41,11 +44,24 @@ import javax.annotation.Nullable;
 public class DirtinessCheckerUtils {
   private DirtinessCheckerUtils() {}
 
+  private static final ImmutableSet<SkyFunctionName> FILE_STATE_FUNCTION_NAMES =
+      ImmutableSet.of(FILE_STATE);
+  private static final ImmutableSet<SkyFunctionName> DIRECTORY_LISTING_STATE_FUNCTION_NAMES =
+      ImmutableSet.of(DIRECTORY_LISTING_STATE);
+  private static final UnionDirtinessChecker BASIC_FILESYSTEM_DIRTINESS_CHECKER =
+      new UnionDirtinessChecker(
+          ImmutableList.of(new FileDirtinessChecker(), new DirectoryDirtinessChecker()));
+
   /** Checks dirtiness of file keys in the graph. */
   public static class FileDirtinessChecker extends SkyValueDirtinessChecker {
     @Override
     public boolean applies(SkyKey skyKey) {
       return skyKey.functionName().equals(FILE_STATE);
+    }
+
+    @Override
+    public ImmutableSet<SkyFunctionName> getApplicableFunctionNames() {
+      return FILE_STATE_FUNCTION_NAMES;
     }
 
     @Override
@@ -62,6 +78,11 @@ public class DirtinessCheckerUtils {
     @Override
     public boolean applies(SkyKey skyKey) {
       return skyKey.functionName().equals(DIRECTORY_LISTING_STATE);
+    }
+
+    @Override
+    public ImmutableSet<SkyFunctionName> getApplicableFunctionNames() {
+      return DIRECTORY_LISTING_STATE_FUNCTION_NAMES;
     }
 
     @Override
@@ -85,6 +106,11 @@ public class DirtinessCheckerUtils {
     public boolean applies(SkyKey key) {
       return checker.applies(key)
           && missingDiffPackageRoots.contains(((RootedPath) key.argument()).getRoot());
+    }
+
+    @Override
+    public ImmutableSet<SkyFunctionName> getApplicableFunctionNames() {
+      return checker.getApplicableFunctionNames();
     }
 
     @Override
@@ -122,6 +148,11 @@ public class DirtinessCheckerUtils {
       }
       FileType fileType = externalFilesHelper.getAndNoteFileType((RootedPath) key.argument());
       return fileTypesToCheck.contains(fileType);
+    }
+
+    @Override
+    public ImmutableSet<SkyFunctionName> getApplicableFunctionNames() {
+      return checker.getApplicableFunctionNames();
     }
 
     @Override
@@ -201,21 +232,44 @@ public class DirtinessCheckerUtils {
   }
 
   static UnionDirtinessChecker createBasicFilesystemDirtinessChecker() {
-    return new UnionDirtinessChecker(
-        ImmutableList.of(new FileDirtinessChecker(), new DirectoryDirtinessChecker()));
+    return BASIC_FILESYSTEM_DIRTINESS_CHECKER;
   }
 
   /** {@link SkyValueDirtinessChecker} that encompasses a union of other dirtiness checkers. */
   public static final class UnionDirtinessChecker extends SkyValueDirtinessChecker {
-    private final Iterable<SkyValueDirtinessChecker> dirtinessCheckers;
+    private final SkyValueDirtinessChecker[] dirtinessCheckers;
+    @Nullable private final ImmutableSet<SkyFunctionName> applicableFunctionNames;
 
     public UnionDirtinessChecker(Iterable<SkyValueDirtinessChecker> dirtinessCheckers) {
-      this.dirtinessCheckers = dirtinessCheckers;
+      this.dirtinessCheckers =
+          Iterables.toArray(dirtinessCheckers, SkyValueDirtinessChecker.class);
+      this.applicableFunctionNames = computeApplicableFunctionNames(this.dirtinessCheckers);
+    }
+
+    @Nullable
+    private static ImmutableSet<SkyFunctionName> computeApplicableFunctionNames(
+        SkyValueDirtinessChecker[] checkers) {
+      ImmutableSet.Builder<SkyFunctionName> builder = ImmutableSet.builder();
+      for (int i = 0; i < checkers.length; i++) {
+        ImmutableSet<SkyFunctionName> names = checkers[i].getApplicableFunctionNames();
+        if (names == null) {
+          return null;
+        }
+        builder.addAll(names);
+      }
+      return builder.build();
+    }
+
+    @Override
+    @Nullable
+    public ImmutableSet<SkyFunctionName> getApplicableFunctionNames() {
+      return applicableFunctionNames;
     }
 
     @Nullable
     private SkyValueDirtinessChecker getChecker(SkyKey key) {
-      for (SkyValueDirtinessChecker dirtinessChecker : dirtinessCheckers) {
+      for (int i = 0; i < dirtinessCheckers.length; i++) {
+        SkyValueDirtinessChecker dirtinessChecker = dirtinessCheckers[i];
         if (dirtinessChecker.applies(key)) {
           return dirtinessChecker;
         }

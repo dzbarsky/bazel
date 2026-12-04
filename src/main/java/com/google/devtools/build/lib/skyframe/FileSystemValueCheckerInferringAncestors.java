@@ -19,6 +19,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.Futures;
 import com.google.devtools.build.lib.actions.FileStateType;
@@ -234,8 +235,9 @@ public final class FileSystemValueCheckerInferringAncestors {
         }
       }
 
-      // FSVs and DLSVs do not track their parents, so we need to look at all keys.
+      // FSVs and DLSVs do not track their parents, so we need to look at all FSV/DLSV keys.
       inMemoryGraph.parallelForEach(
+          ImmutableSet.of(FileStateKey.FILE_STATE, SkyFunctions.DIRECTORY_LISTING_STATE),
           entry -> {
             var key = entry.getKey();
             RootedPath path;

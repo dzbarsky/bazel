@@ -42,7 +42,9 @@ import com.google.devtools.build.skyframe.SkyFunction.Environment;
 import com.google.devtools.build.skyframe.SkyKey;
 import java.io.IOException;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -55,8 +57,12 @@ public class ExternalFilesHelper {
   private final AtomicReference<PathPackageLocator> pkgLocator;
   private final ExternalFileAction externalFileAction;
   private final BlazeDirectories directories;
+  @Nullable private final Path externalDirectory;
   private final int maxNumExternalFilesToLog;
   private final Supplier<Path> repoContentsCachePathSupplier;
+  // Shared across clones created by cloneWithFreshExternalFilesKnowledge() so short-lived helpers
+  // used during diffing reuse the already-warmed Root -> FileType classification cache.
+  private final AtomicReference<FileTypeCache> fileTypeCache;
   private final AtomicInteger numExternalFilesLogged = new AtomicInteger(0);
   private static final int MAX_EXTERNAL_FILES_TO_TRACK = 2500;
   private static final Interner<Root> repoContentsCacheEntryRoots =
@@ -77,11 +83,32 @@ public class ExternalFilesHelper {
       BlazeDirectories directories,
       Supplier<Path> repoContentsCachePathSupplier,
       int maxNumExternalFilesToLog) {
+    this(
+        pkgLocator,
+        externalFileAction,
+        directories,
+        repoContentsCachePathSupplier,
+        maxNumExternalFilesToLog,
+        new AtomicReference<>());
+  }
+
+  private ExternalFilesHelper(
+      AtomicReference<PathPackageLocator> pkgLocator,
+      ExternalFileAction externalFileAction,
+      BlazeDirectories directories,
+      Supplier<Path> repoContentsCachePathSupplier,
+      int maxNumExternalFilesToLog,
+      AtomicReference<FileTypeCache> fileTypeCache) {
     this.pkgLocator = pkgLocator;
     this.externalFileAction = externalFileAction;
     this.directories = directories;
+    this.externalDirectory =
+        directories != null && directories.getOutputBase() != null
+            ? directories.getOutputBase().getRelative(LabelConstants.EXTERNAL_REPOSITORY_LOCATION)
+            : null;
     this.repoContentsCachePathSupplier = repoContentsCachePathSupplier;
     this.maxNumExternalFilesToLog = maxNumExternalFilesToLog;
+    this.fileTypeCache = fileTypeCache;
   }
 
   public static ExternalFilesHelper create(
@@ -290,7 +317,8 @@ public class ExternalFilesHelper {
         externalFileAction,
         directories,
         repoContentsCachePathSupplier,
-        maxNumExternalFilesToLog);
+        maxNumExternalFilesToLog,
+        fileTypeCache);
   }
 
   boolean isExternalRepoFile(RootedPath rootedPath) {
@@ -319,43 +347,153 @@ public class ExternalFilesHelper {
     return fileType;
   }
 
-  /**
-   * Returns the classification of a path, and updates this instance's state regarding what kinds of
-   * paths have been seen.
-   */
+  /** Returns the classification of a path. */
   private FileType detectFileType(RootedPath rootedPath) {
-    if (rootedPath.getRoot().getFileSystem() instanceof BundledFileSystem) {
+    Root root = rootedPath.getRoot();
+    if (root.getFileSystem() instanceof BundledFileSystem) {
       return FileType.BUNDLED;
     }
     PathPackageLocator packageLocator = pkgLocator.get();
-    if (packageLocator.getPathEntries().contains(rootedPath.getRoot())) {
+    if (packageLocator.getPathEntries().contains(root)) {
       return FileType.INTERNAL;
     }
-    var repoContentsCachePath = repoContentsCachePathSupplier.get();
-    if (repoContentsCachePath != null
-        && rootedPath.asPath().startsWith(repoContentsCachePath)
-        && !rootedPath.asPath().relativeTo(repoContentsCachePath).isMultiSegment()) {
-      return FileType.REPO_CONTENTS_CACHE_DIRS;
+    return getFileTypeCache(packageLocator).detectExternalFileType(rootedPath);
+  }
+
+  private FileTypeCache getFileTypeCache(PathPackageLocator packageLocator) {
+    Path repoContentsCachePath = repoContentsCachePathSupplier.get();
+    FileTypeCache cache = fileTypeCache.get();
+    if (cache != null && cache.matches(packageLocator, repoContentsCachePath)) {
+      return cache;
     }
-    // The outputBase may be null if we're not actually running a build.
-    Path outputBase = packageLocator.getOutputBase();
-    if (outputBase == null) {
-      return FileType.EXTERNAL_OTHER;
+    FileTypeCache newCache = new FileTypeCache(packageLocator, repoContentsCachePath);
+    if (fileTypeCache.compareAndSet(cache, newCache)) {
+      return newCache;
     }
-    if (rootedPath.asPath().startsWith(outputBase)) {
-      Path externalRepoDir = outputBase.getRelative(LabelConstants.EXTERNAL_REPOSITORY_LOCATION);
-      if (rootedPath.asPath().startsWith(externalRepoDir)) {
+    FileTypeCache current = fileTypeCache.get();
+    return current != null && current.matches(packageLocator, repoContentsCachePath)
+        ? current
+        : newCache;
+  }
+
+  /**
+   * Caches {@link Root}-level {@link FileType} classifications and precomputed output-base
+   * subdirectories for a specific {@code (PathPackageLocator, repoContentsCachePath)} pair.
+   *
+   * <p>During diffing, {@link ExternalFilesHelper} classifies potentially millions of {@link
+   * RootedPath} keys that share a small number of {@link Root}s (external repositories, repo
+   * contents cache entries, output roots). Caching uniform roots avoids resolving {@link
+   * RootedPath#asPath()} and recomputing output-base relative paths on every key.
+   */
+  private static final class FileTypeCache {
+    private static final Object AMBIGUOUS_ROOT = new Object();
+
+    private final PathPackageLocator packageLocator;
+    @Nullable private final Path repoContentsCachePath;
+    @Nullable private final Path outputBase;
+    @Nullable private final Path externalRepoDir;
+    @Nullable private final Path moduleExtensionCacheDir;
+    private final ConcurrentHashMap<Root, Object> rootFileTypes = new ConcurrentHashMap<>();
+
+    private FileTypeCache(
+        PathPackageLocator packageLocator, @Nullable Path repoContentsCachePath) {
+      this.packageLocator = packageLocator;
+      this.repoContentsCachePath = repoContentsCachePath;
+      this.outputBase = packageLocator.getOutputBase();
+      if (outputBase != null) {
+        this.externalRepoDir = outputBase.getRelative(LabelConstants.EXTERNAL_REPOSITORY_LOCATION);
+        this.moduleExtensionCacheDir =
+            outputBase.getRelative(LabelConstants.MODULE_EXTENSION_CACHE_DIRECTORY);
+      } else {
+        this.externalRepoDir = null;
+        this.moduleExtensionCacheDir = null;
+      }
+    }
+
+    private boolean matches(
+        PathPackageLocator packageLocator, @Nullable Path repoContentsCachePath) {
+      // PathPackageLocator is immutable and its equals() ignores transient outputBase, so use
+      // reference identity to invalidate whenever package roots or outputBase change.
+      return this.packageLocator == packageLocator
+          && Objects.equals(this.repoContentsCachePath, repoContentsCachePath);
+    }
+
+    private FileType detectExternalFileType(RootedPath rootedPath) {
+      // When the root-relative path has no uplevel ("..") segments, rootedPath.asPath() stays
+      // under rootedPath.getRoot().asPath(), so roots whose entire subtree has a single FileType
+      // can be classified in O(1) without allocating a resolved Path.
+      if (!rootedPath.getRootRelativePath().containsUplevelReferences()) {
+        Root root = rootedPath.getRoot();
+        Object cached = rootFileTypes.get(root);
+        if (cached == null) {
+          cached = classifyUniformRoot(root);
+          Object existing = rootFileTypes.putIfAbsent(root, cached);
+          if (existing != null) {
+            cached = existing;
+          }
+        }
+        if (cached != AMBIGUOUS_ROOT) {
+          return (FileType) cached;
+        }
+      }
+      return detectFileTypeFromPath(rootedPath.asPath());
+    }
+
+    private Object classifyUniformRoot(Root root) {
+      Path rootPath = root.asPath();
+      if (rootPath == null) {
+        return AMBIGUOUS_ROOT;
+      }
+      if (repoContentsCachePath != null
+          && (repoContentsCachePath.startsWith(rootPath)
+              || (rootPath.startsWith(repoContentsCachePath)
+                  && !rootPath.relativeTo(repoContentsCachePath).isMultiSegment()))) {
+        return AMBIGUOUS_ROOT;
+      }
+      if (outputBase == null) {
+        return FileType.EXTERNAL_OTHER;
+      }
+      if (rootPath.startsWith(externalRepoDir)) {
         return FileType.EXTERNAL_REPO;
       }
-      if (rootedPath
-          .asPath()
-          .startsWith(outputBase.getRelative(LabelConstants.MODULE_EXTENSION_CACHE_DIRECTORY))) {
+      if (rootPath.startsWith(moduleExtensionCacheDir)) {
         // Keep module-resolution metadata current even when output-file checks are disabled.
         return FileType.EXTERNAL_OTHER;
       }
-      return FileType.OUTPUT;
+      if (rootPath.startsWith(outputBase)) {
+        if (externalRepoDir.startsWith(rootPath) || moduleExtensionCacheDir.startsWith(rootPath)) {
+          return AMBIGUOUS_ROOT;
+        }
+        return FileType.OUTPUT;
+      }
+      if (outputBase.startsWith(rootPath)) {
+        return AMBIGUOUS_ROOT;
+      }
+      return FileType.EXTERNAL_OTHER;
     }
-    return FileType.EXTERNAL_OTHER;
+
+    private FileType detectFileTypeFromPath(Path path) {
+      if (repoContentsCachePath != null
+          && path.startsWith(repoContentsCachePath)
+          && !path.relativeTo(repoContentsCachePath).isMultiSegment()) {
+        return FileType.REPO_CONTENTS_CACHE_DIRS;
+      }
+      // The outputBase may be null if we're not actually running a build.
+      if (outputBase == null) {
+        return FileType.EXTERNAL_OTHER;
+      }
+      if (path.startsWith(outputBase)) {
+        if (path.startsWith(externalRepoDir)) {
+          return FileType.EXTERNAL_REPO;
+        }
+        if (path.startsWith(moduleExtensionCacheDir)) {
+          // Keep module-resolution metadata current even when output-file checks are disabled.
+          return FileType.EXTERNAL_OTHER;
+        }
+        return FileType.OUTPUT;
+      }
+      return FileType.EXTERNAL_OTHER;
+    }
   }
 
   /**
@@ -500,6 +638,8 @@ public class ExternalFilesHelper {
   }
 
   private Path getExternalDirectory() {
-    return directories.getOutputBase().getRelative(LabelConstants.EXTERNAL_REPOSITORY_LOCATION);
+    return externalDirectory != null
+        ? externalDirectory
+        : directories.getOutputBase().getRelative(LabelConstants.EXTERNAL_REPOSITORY_LOCATION);
   }
 }

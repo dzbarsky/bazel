@@ -16,6 +16,7 @@ package com.google.devtools.build.skyframe;
 import com.google.devtools.build.skyframe.NotifyingHelper.Order;
 import java.util.Collection;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
 
@@ -102,6 +103,18 @@ class NotifyingInMemoryGraph extends NotifyingHelper.NotifyingProcessableGraph
   @Override
   public void parallelForEach(Consumer<InMemoryNodeEntry> consumer) {
     ((InMemoryGraph) delegate).parallelForEach(consumer);
+  }
+
+  @Override
+  public void parallelForEach(
+      SkyFunctionName functionName, Consumer<InMemoryNodeEntry> consumer) {
+    ((InMemoryGraph) delegate).parallelForEach(functionName, consumer);
+  }
+
+  @Override
+  public void parallelForEach(
+      Set<SkyFunctionName> functionNames, Consumer<InMemoryNodeEntry> consumer) {
+    ((InMemoryGraph) delegate).parallelForEach(functionNames, consumer);
   }
 
   @Override

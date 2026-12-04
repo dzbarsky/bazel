@@ -57,6 +57,7 @@ import com.google.devtools.build.skyframe.Differencer;
 import com.google.devtools.build.skyframe.Differencer.DiffWithDelta.Delta;
 import com.google.devtools.build.skyframe.FunctionHermeticity;
 import com.google.devtools.build.skyframe.InMemoryGraph;
+import com.google.devtools.build.skyframe.InMemoryNodeEntry;
 import com.google.devtools.build.skyframe.QueryableGraph.Reason;
 import com.google.devtools.build.skyframe.SkyFunctionName;
 import com.google.devtools.build.skyframe.SkyKey;
@@ -65,6 +66,7 @@ import com.google.devtools.build.skyframe.Version;
 import com.google.devtools.build.skyframe.WalkableGraph;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -135,6 +137,17 @@ public class FilesystemValueChecker {
   public ImmutableBatchDirtyResult getDirtyKeys(
       InMemoryGraph inMemoryGraph, SkyValueDirtinessChecker dirtinessChecker)
       throws InterruptedException {
+    ImmutableSet<SkyFunctionName> applicableFunctionNames =
+        dirtinessChecker.getApplicableFunctionNames();
+    if (applicableFunctionNames != null) {
+      List<SkyKey> candidateKeys = collectKeys(inMemoryGraph, applicableFunctionNames);
+      return getDirtyValues(
+          new InMemoryGraphBackedValueFetcher(inMemoryGraph),
+          candidateKeys,
+          dirtinessChecker,
+          /* checkMissingValues= */ false,
+          inMemoryGraph);
+    }
     Map<SkyKey, SkyValue> valuesMap = inMemoryGraph.getValues();
     return getDirtyValues(
         new MapBackedValueFetcher(valuesMap),
@@ -142,6 +155,27 @@ public class FilesystemValueChecker {
         dirtinessChecker,
         /* checkMissingValues= */ false,
         inMemoryGraph);
+  }
+
+  private static List<SkyKey> collectKeys(
+      InMemoryGraph inMemoryGraph, ImmutableSet<SkyFunctionName> functionNames) {
+    int numShards = Runtime.getRuntime().availableProcessors() * 4;
+    List<List<SkyKey>> shards = new ArrayList<>(numShards);
+    for (int i = 0; i < numShards; i++) {
+      shards.add(Collections.synchronizedList(new ArrayList<>()));
+    }
+    inMemoryGraph.parallelForEach(
+        functionNames,
+        entry -> shards.get(ThreadLocalRandom.current().nextInt(numShards)).add(entry.getKey()));
+    int totalSize = 0;
+    for (List<SkyKey> shard : shards) {
+      totalSize += shard.size();
+    }
+    List<SkyKey> keys = new ArrayList<>(totalSize);
+    for (List<SkyKey> shard : shards) {
+      keys.addAll(shard);
+    }
+    return keys;
   }
 
   /**
@@ -194,6 +228,21 @@ public class FilesystemValueChecker {
     }
   }
 
+  private static class InMemoryGraphBackedValueFetcher implements ValueFetcher {
+    private final InMemoryGraph inMemoryGraph;
+
+    private InMemoryGraphBackedValueFetcher(InMemoryGraph inMemoryGraph) {
+      this.inMemoryGraph = inMemoryGraph;
+    }
+
+    @Override
+    @Nullable
+    public SkyValue get(SkyKey key) {
+      InMemoryNodeEntry entry = inMemoryGraph.getIfPresent(key);
+      return entry != null ? entry.toValue() : null;
+    }
+  }
+
   /** Callback for modified output files for logging/metrics. */
   @FunctionalInterface
   @ThreadSafe
@@ -207,6 +256,39 @@ public class FilesystemValueChecker {
      * @param artifact Modified output artifact.
      */
     void reportModifiedOutputFile(long maybeModifiedTime, Artifact artifact);
+  }
+
+  /**
+   * Return a collection of action values which have output files that are not in-sync with the
+   * on-disk file value (were modified externally).
+   */
+  Collection<SkyKey> getDirtyActionValues(
+      InMemoryGraph inMemoryGraph,
+      @Nullable final BatchStat batchStatter,
+      ModifiedFileSet modifiedOutputFiles,
+      OutputChecker outputChecker,
+      ModifiedOutputsReceiver modifiedOutputsReceiver)
+      throws InterruptedException {
+    if (modifiedOutputFiles == ModifiedFileSet.NOTHING_MODIFIED) {
+      logger.atInfo().log("Not checking for dirty actions since nothing was modified");
+      return ImmutableList.of();
+    }
+
+    logger.atInfo().log("Accumulating dirty actions and batching them into shards");
+    int numShards = Runtime.getRuntime().availableProcessors() * 4;
+    Collection<List<Map.Entry<SkyKey, ActionExecutionValue>>> actionKeyShards;
+    try (SilentCloseable c =
+        Profiler.instance().profile("getDirtyActionValues/filterAndBatchActions")) {
+      actionKeyShards = batchActionKeysIntoShards(numShards, inMemoryGraph);
+    }
+
+    return checkDirtyActionKeyShards(
+        numShards,
+        actionKeyShards,
+        batchStatter,
+        modifiedOutputFiles,
+        outputChecker,
+        modifiedOutputsReceiver);
   }
 
   /**
@@ -233,6 +315,23 @@ public class FilesystemValueChecker {
       actionKeyShards = batchActionKeysIntoShards(numShards, valuesMap);
     }
 
+    return checkDirtyActionKeyShards(
+        numShards,
+        actionKeyShards,
+        batchStatter,
+        modifiedOutputFiles,
+        outputChecker,
+        modifiedOutputsReceiver);
+  }
+
+  private Collection<SkyKey> checkDirtyActionKeyShards(
+      int numShards,
+      Collection<List<Map.Entry<SkyKey, ActionExecutionValue>>> actionKeyShards,
+      @Nullable final BatchStat batchStatter,
+      ModifiedFileSet modifiedOutputFiles,
+      OutputChecker outputChecker,
+      ModifiedOutputsReceiver modifiedOutputsReceiver)
+      throws InterruptedException {
     ExecutorService executor =
         Executors.newFixedThreadPool(
             numShards,
@@ -299,6 +398,22 @@ public class FilesystemValueChecker {
       throw new InterruptedException();
     }
     return dirtyKeys;
+  }
+
+  private Collection<List<Map.Entry<SkyKey, ActionExecutionValue>>> batchActionKeysIntoShards(
+      int numShards, InMemoryGraph inMemoryGraph) {
+    List<List<Map.Entry<SkyKey, ActionExecutionValue>>> shards = new ArrayList<>(numShards);
+    for (int i = 0; i < numShards; i++) {
+      shards.add(Collections.synchronizedList(new ArrayList<>()));
+    }
+    inMemoryGraph.parallelForEach(
+        SkyFunctions.ACTION_EXECUTION,
+        entry ->
+            shards
+                .get(ThreadLocalRandom.current().nextInt(numShards))
+                .add(Maps.immutableEntry(entry.getKey(), (ActionExecutionValue) entry.toValue())));
+    shards.removeIf(List::isEmpty);
+    return shards;
   }
 
   @SuppressWarnings("unchecked")
@@ -730,7 +845,7 @@ public class FilesystemValueChecker {
                 return true;
               });
       // Keep interruptible graph fetches separate so cancellation cannot start another fetch.
-      int batchSize = fetcher instanceof MapBackedValueFetcher ? 64 : 1;
+      int batchSize = fetcher instanceof WalkableGraphBackedValueFetcher ? 1 : 64;
       for (List<SkyKey> batch : Iterables.partition(applicableKeys, batchSize)) {
         executor.execute(
             () -> {

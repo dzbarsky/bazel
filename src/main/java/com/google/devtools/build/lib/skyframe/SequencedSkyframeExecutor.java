@@ -216,6 +216,18 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
     diffAwarenessManager.reset();
   }
 
+  /**
+   * SkyFunction types scanned on incremental builds (output-file invalidation, filesystem diffing,
+   * and configuration lookups). Maintaining secondary indices for these avoids scanning the full
+   * graph.
+   */
+  private static final ImmutableSet<SkyFunctionName> INDEXED_SKY_FUNCTIONS =
+      ImmutableSet.of(
+          FileStateKey.FILE_STATE,
+          SkyFunctions.DIRECTORY_LISTING_STATE,
+          SkyFunctions.ACTION_EXECUTION,
+          SkyFunctions.BUILD_CONFIGURATION);
+
   @Override
   protected MemoizingEvaluator createEvaluator(
       ImmutableMap<SkyFunctionName, SkyFunction> skyFunctions,
@@ -229,7 +241,8 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
         trackIncrementalState ? DEFAULT_EVENT_FILTER_WITH_ACTIONS : EventFilter.NO_STORAGE,
         emittedEventState,
         trackIncrementalState,
-        /* usePooledInterning= */ true);
+        /* usePooledInterning= */ true,
+        trackIncrementalState ? INDEXED_SKY_FUNCTIONS : ImmutableSet.of());
   }
 
   @Override
@@ -532,7 +545,7 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
     BatchStat batchStatter = outputService.getBatchStatter();
     recordingDiffer.invalidate(
         fsvc.getDirtyActionValues(
-            memoizingEvaluator.getValues(),
+            memoizingEvaluator.getInMemoryGraph(),
             batchStatter,
             modifiedOutputFiles,
             outputChecker,
