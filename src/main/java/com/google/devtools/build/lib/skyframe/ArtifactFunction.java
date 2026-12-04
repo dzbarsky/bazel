@@ -499,7 +499,7 @@ public final class ArtifactFunction implements SkyFunction {
         return null;
       }
       ActionAnalysisMetadata result =
-          actionLookupValue.getActions().get(artifact.getGeneratingActionKey().getActionIndex());
+          actionLookupValue.getActionMetadata(artifact.getGeneratingActionKey().getActionIndex());
       return result instanceof ActionTemplate ? (ActionTemplate<?>) result : null;
     }
 

@@ -357,7 +357,7 @@ public final class GenAquery
             }
             var generating = derived.getGeneratingActionKey();
             if (scope.getValue(generating.getActionLookupKey()) instanceof ActionLookupValue owner
-                && owner.getActions().get(generating.getActionIndex())
+                && owner.getActionMetadata(generating.getActionIndex())
                     instanceof ParameterFileWriteAction parameter) {
               return parameter.getArguments();
             }

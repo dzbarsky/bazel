@@ -35,6 +35,7 @@ import com.google.devtools.build.lib.skyframe.TargetCompletionValue;
 import com.google.devtools.build.lib.skyframe.TopLevelAspectsValue;
 import com.google.devtools.build.lib.skyframe.TopLevelStatusEvents.AspectBuiltEvent;
 import com.google.devtools.build.lib.skyframe.TopLevelStatusEvents.TopLevelTargetBuiltEvent;
+import com.google.devtools.build.lib.skyframe.WorkspaceStatusValue;
 import com.google.devtools.build.lib.util.JavaSleeper;
 import com.google.devtools.build.lib.util.Sleeper;
 import com.google.devtools.build.skyframe.ErrorInfo;
@@ -87,10 +88,28 @@ public final class ExecutionProgressReceiver
     this.eventBus = eventBus;
   }
 
+  @Nullable
+  private static ActionLookupData actionLookupDataForProgress(SkyKey skyKey) {
+    SkyFunctionName type = skyKey.functionName();
+    if (type.equals(SkyFunctions.ACTION_EXECUTION)) {
+      ActionLookupData actionLookupData = (ActionLookupData) skyKey.argument();
+      // Workspace status artifacts are split across two projection ActionLookupData keys that both
+      // delegate to the single WORKSPACE_STATUS_EXECUTION node; track the execution node instead.
+      if (WorkspaceStatusValue.BUILD_INFO_KEY.equals(actionLookupData.getActionLookupKey())) {
+        return null;
+      }
+      return actionLookupData;
+    }
+    if (type.equals(SkyFunctions.WORKSPACE_STATUS_EXECUTION)) {
+      return WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA;
+    }
+    return null;
+  }
+
   @Override
   public void enqueueing(SkyKey skyKey) {
-    if (skyKey.functionName().equals(SkyFunctions.ACTION_EXECUTION)) {
-      ActionLookupData actionLookupData = (ActionLookupData) skyKey.argument();
+    ActionLookupData actionLookupData = actionLookupDataForProgress(skyKey);
+    if (actionLookupData != null) {
       // Remember all enqueued actions for the benefit of progress reporting.
       // We discover most actions early in the build, well before we start executing them.
       // Some of these will be cache hits and won't be executed, so we'll need to account for them
@@ -106,13 +125,14 @@ public final class ExecutionProgressReceiver
       @Nullable SkyValue newValue,
       @Nullable ErrorInfo newError,
       @Nullable GroupedDeps directDeps) {
-    SkyFunctionName type = skyKey.functionName();
-    if (type.equals(SkyFunctions.ACTION_EXECUTION)) {
+    ActionLookupData actionLookupData = actionLookupDataForProgress(skyKey);
+    if (actionLookupData != null) {
       // Remember all completed actions, even those in error, regardless of having been cached or
       // really executed.
-      actionCompleted((ActionLookupData) skyKey.argument());
+      actionCompleted(actionLookupData);
       return;
     }
+    SkyFunctionName type = skyKey.functionName();
 
     if (!state.succeeded()) {
       return;
@@ -159,17 +179,19 @@ public final class ExecutionProgressReceiver
 
   @Override
   public void dirtied(SkyKey skyKey, NodeEntry.DirtyType dirtyType) {
-    if (dirtyType == NodeEntry.DirtyType.REWIND
-        && skyKey.functionName().equals(SkyFunctions.ACTION_EXECUTION)) {
-      completedActions.remove((ActionLookupData) skyKey.argument());
+    if (dirtyType == NodeEntry.DirtyType.REWIND) {
+      ActionLookupData actionLookupData = actionLookupDataForProgress(skyKey);
+      if (actionLookupData != null) {
+        completedActions.remove(actionLookupData);
+      }
     }
   }
 
   @Override
   public void changePruned(SkyKey skyKey) {
-    if (skyKey.functionName().equals(SkyFunctions.ACTION_EXECUTION)) {
-      eventBus.post(
-          new ActionChangePrunedEvent((ActionLookupData) skyKey.argument(), BlazeClock.nanoTime()));
+    ActionLookupData actionLookupData = actionLookupDataForProgress(skyKey);
+    if (actionLookupData != null) {
+      eventBus.post(new ActionChangePrunedEvent(actionLookupData, BlazeClock.nanoTime()));
     }
   }
 

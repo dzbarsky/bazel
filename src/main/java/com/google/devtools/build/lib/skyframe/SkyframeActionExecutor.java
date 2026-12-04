@@ -612,7 +612,7 @@ public final class SkyframeActionExecutor {
       // owner is missing, then rewinding has not occurred.
       return false;
     }
-    return wasRewound(lookupValue.getActions().get(lookupData.getActionIndex()));
+    return wasRewound(lookupValue.getActionMetadata(lookupData.getActionIndex()));
   }
 
   /**

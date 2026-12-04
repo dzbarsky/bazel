@@ -1004,7 +1004,12 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
             this::getSkycacheReaderDepsProvider));
     map.put(SkyFunctions.BUILD_INFO, new WorkspaceStatusFunction(this::makeWorkspaceStatusAction));
     map.put(SkyFunctions.COVERAGE_REPORT, new CoverageReportFunction(actionKeyContext));
-    map.put(SkyFunctions.ACTION_EXECUTION, newActionExecutionFunction());
+    SkyFunction actionExecutionFunction = newActionExecutionFunction();
+    map.put(SkyFunctions.ACTION_EXECUTION, actionExecutionFunction);
+    if (actionExecutionFunction instanceof ActionExecutionFunction aef) {
+      map.put(
+          SkyFunctions.WORKSPACE_STATUS_EXECUTION, aef.asWorkspaceStatusExecutionFunction());
+    }
     map.put(
         SkyFunctions.RECURSIVE_FILESYSTEM_TRAVERSAL,
         new RecursiveFilesystemTraversalFunction(
@@ -2207,7 +2212,10 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   public void setSaltAndDeleteActionsIfChanged(String executionSalt) throws AbruptExitException {
     try (SilentCloseable c = Profiler.instance().profile("setSaltAndDeleteActionsIfChanged")) {
       if (lastExecutionSalt != null && !lastExecutionSalt.equals(executionSalt)) {
-        memoizingEvaluator.delete(k -> k.functionName().equals(SkyFunctions.ACTION_EXECUTION));
+        memoizingEvaluator.delete(
+            k ->
+                k.functionName().equals(SkyFunctions.ACTION_EXECUTION)
+                    || k.functionName().equals(SkyFunctions.WORKSPACE_STATUS_EXECUTION));
       }
       lastExecutionSalt = executionSalt;
     }
@@ -2938,7 +2946,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
         return null;
       }
       ActionLookupValue actionLookupValue = result.get(lookupKey);
-      return actionLookupValue.getActions().get(generatingActionKey.getActionIndex());
+      return actionLookupValue.getActionMetadata(generatingActionKey.getActionIndex());
     }
   }
 

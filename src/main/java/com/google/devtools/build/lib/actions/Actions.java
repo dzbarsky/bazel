@@ -444,6 +444,6 @@ public final class Actions {
       WalkableGraph graph, ActionLookupData actionLookupData) throws InterruptedException {
     var actionLookupKey = actionLookupData.getActionLookupKey();
     var actionLookupValue = (ActionLookupValue) graph.getValue(actionLookupKey);
-    return actionLookupValue.getActions().get(actionLookupData.getActionIndex());
+    return actionLookupValue.getActionMetadata(actionLookupData.getActionIndex());
   }
 }

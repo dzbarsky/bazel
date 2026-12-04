@@ -173,11 +173,86 @@ public class ActionExecutionFunction implements SkyFunction {
     this.consumedArtifactsTrackerSupplier = consumedArtifactsTrackerSupplier;
   }
 
+  /**
+   * Returns a {@link SkyFunction} for {@link SkyFunctions#WORKSPACE_STATUS_EXECUTION} that executes
+   * the single {@link com.google.devtools.build.lib.analysis.WorkspaceStatusAction} once per build.
+   */
+  public SkyFunction asWorkspaceStatusExecutionFunction() {
+    return (skyKey, env) -> {
+      checkState(WorkspaceStatusValue.EXECUTION_KEY.equals(skyKey), "Unexpected key: %s", skyKey);
+      return computeWorkspaceStatusExecution(env);
+    };
+  }
+
+  @Nullable
+  private SkyValue computeWorkspaceStatusExecution(Environment env)
+      throws ActionExecutionFunctionException, InterruptedException {
+    WorkspaceStatusValue workspaceStatusValue =
+        (WorkspaceStatusValue) env.getValue(WorkspaceStatusValue.BUILD_INFO_KEY);
+    if (workspaceStatusValue == null) {
+      return null;
+    }
+    Action action = workspaceStatusValue.getAction(WorkspaceStatusValue.STABLE_ACTION_INDEX);
+    try {
+      return computeInternal(WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA, action, env);
+    } catch (ActionExecutionFunctionException e) {
+      skyframeActionExecutor.recordExecutionError();
+      throw e;
+    } catch (UndoneInputsException e) {
+      return actionRewindStrategy.patchNestedSetGraphToPropagateError(
+          WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA, action, e.undoneInputs, e.inputDepKeys);
+    }
+  }
+
+  @Nullable
+  private static SkyValue computeWorkspaceStatusArtifact(
+      ActionLookupData actionLookupData, Environment env) throws InterruptedException {
+    SkyframeLookupResult result =
+        env.getValuesAndExceptions(
+            ImmutableList.of(
+                WorkspaceStatusValue.BUILD_INFO_KEY, WorkspaceStatusValue.EXECUTION_KEY));
+    WorkspaceStatusValue workspaceStatusValue =
+        (WorkspaceStatusValue) result.get(WorkspaceStatusValue.BUILD_INFO_KEY);
+    ActionExecutionValue fullValue =
+        (ActionExecutionValue) result.get(WorkspaceStatusValue.EXECUTION_KEY);
+    if (workspaceStatusValue == null || fullValue == null) {
+      return null;
+    }
+    Artifact volatileArtifact = workspaceStatusValue.getVolatileArtifact();
+    int actionIndex = actionLookupData.getActionIndex();
+    if (actionIndex == WorkspaceStatusValue.VOLATILE_ACTION_INDEX) {
+      return ActionExecutionValue.create(
+          ImmutableMap.of(
+              volatileArtifact, fullValue.getExistingFileArtifactValue(volatileArtifact)),
+          /* treeArtifactData= */ ImmutableMap.of(),
+          /* richArtifactData= */ null,
+          NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+    }
+    checkState(
+        actionIndex == WorkspaceStatusValue.STABLE_ACTION_INDEX,
+        "Unexpected workspace status action index: %s",
+        actionLookupData);
+    ImmutableMap.Builder<Artifact, FileArtifactValue> stableOutputs = ImmutableMap.builder();
+    for (Map.Entry<Artifact, FileArtifactValue> entry : fullValue.getAllFileValues().entrySet()) {
+      if (!entry.getKey().equals(volatileArtifact)) {
+        stableOutputs.put(entry);
+      }
+    }
+    return ActionExecutionValue.create(
+        stableOutputs.buildOrThrow(),
+        fullValue.getAllTreeArtifactValues(),
+        fullValue.getRichArtifactData(),
+        fullValue.getDiscoveredModules());
+  }
+
   @Override
   @Nullable
   public SkyValue compute(SkyKey skyKey, Environment env)
       throws ActionExecutionFunctionException, InterruptedException {
     ActionLookupData actionLookupData = (ActionLookupData) skyKey.argument();
+    if (WorkspaceStatusValue.BUILD_INFO_KEY.equals(actionLookupData.getActionLookupKey())) {
+      return computeWorkspaceStatusArtifact(actionLookupData, env);
+    }
     SkycacheReaderDepsProvider remoteCachingDependencies = cachingDependenciesSupplier.get();
     if (remoteCachingDependencies.mode().isRetrievalEnabled()
         && !remoteCachingDependencies.getSkycacheAnalysisOnly()

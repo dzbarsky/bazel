@@ -29,6 +29,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.common.flogger.GoogleLogger;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeFileArtifact;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
@@ -97,7 +98,17 @@ public class FilesystemValueChecker {
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
 
   private static final Predicate<SkyKey> ACTION_FILTER =
-      SkyFunctionName.functionIs(SkyFunctions.ACTION_EXECUTION);
+      skyKey -> {
+        SkyFunctionName functionName = skyKey.functionName();
+        if (functionName.equals(SkyFunctions.WORKSPACE_STATUS_EXECUTION)) {
+          return true;
+        }
+        if (functionName.equals(SkyFunctions.ACTION_EXECUTION)) {
+          ActionLookupData actionLookupData = (ActionLookupData) skyKey.argument();
+          return !WorkspaceStatusValue.BUILD_INFO_KEY.equals(actionLookupData.getActionLookupKey());
+        }
+        return false;
+      };
 
   @Nullable private final TimestampGranularityMonitor tsgm;
   private final SyscallCache syscallCache;

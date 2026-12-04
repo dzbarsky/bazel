@@ -21,6 +21,7 @@ import com.google.devtools.build.lib.skyframe.AspectCompletionValue.AspectComple
 import com.google.devtools.build.lib.skyframe.TargetCompletionValue.TargetCompletionKey;
 import com.google.devtools.build.lib.skyframe.TestCompletionValue.TestCompletionKey;
 import com.google.devtools.build.lib.skyframe.TopLevelActionLookupKeyWrapper;
+import com.google.devtools.build.lib.skyframe.WorkspaceStatusValue;
 import com.google.devtools.build.skyframe.SkyKey;
 
 /** Rewinding-related utilities used by {@link RewindableGraphInconsistencyReceiver}. */
@@ -37,6 +38,7 @@ public final class RewindingInconsistencyUtils {
   /** Returns whether the key specifies a node which may be rewound by a failed action. */
   public static boolean isRewindable(SkyKey key) {
     return key instanceof ActionLookupData
+        || key instanceof WorkspaceStatusValue.ExecutionKey
         || key instanceof ArtifactNestedSetKey
         || key instanceof Artifact;
   }
