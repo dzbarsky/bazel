@@ -115,6 +115,7 @@ import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.skyframe.Differencer.DiffWithDelta.Delta;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import com.google.protobuf.ByteString;
 import com.google.testing.junit.testparameterinjector.TestParameter;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.io.IOException;
@@ -2040,6 +2041,83 @@ public final class CppCompileActionTest extends BuildViewTestCase {
         .containsExactly(sourceFile, headerFile);
 
     assertThat(compile.inputsKnown()).isTrue();
+  }
+
+  @Test
+  public void testHeaderDiscoveryFromInMemoryByteStringDotd() throws Exception {
+    writeHelloLibraryFiles();
+    ConfiguredTarget mainBinary = getConfiguredTarget("//main:main");
+    boolean usePic = usePicForBinaries(mainBinary);
+    String maybePicObjectName = usePic ? "main.pic.o" : "main.o";
+
+    Artifact executable = getFilesToBuild(mainBinary).getSingleton();
+    Action link = getGeneratingAction(executable);
+    Artifact objectFile = ActionsTestUtil.getInput(link, maybePicObjectName);
+    CppCompileAction compile = (CppCompileAction) getGeneratingAction(objectFile);
+    Artifact sourceFile = ActionsTestUtil.getInput(compile, "main.cc");
+
+    // Provide the .d contents strictly in memory (do not create the .d file on disk).
+    ByteString dotdContents =
+        ByteString.copyFromUtf8(
+            maybePicObjectName + ": \\\n  main/main.cc \\\n  hello_library/hello_library.h\n");
+
+    NestedSet<Artifact> discoveredInputs =
+        compile.discoverInputsFromDotdFiles(
+            new ActionExecutionContextBuilder().build(),
+            getExecRoot(),
+            view.getArtifactFactory(),
+            dotdContents,
+            PathMapper.NOOP);
+    compile.updateActionInputs(discoveredInputs);
+
+    Artifact headerFile = ActionsTestUtil.getInput(compile, "hello_library.h");
+    assertThat(Iterables.filter(compile.getInputs().toList(), MockCcSupport.CC_ARTIFACT_FILTER))
+        .containsExactly(sourceFile, headerFile);
+    assertThat(compile.inputsKnown()).isTrue();
+  }
+
+  @Test
+  public void testValidateInclusions_declaredPassesAndUndeclaredPreservesOrder() throws Exception {
+    writeHelloLibraryFiles();
+    scratch.file("undeclared/first.h", "// undeclared 1");
+    scratch.file("undeclared/second.h", "// undeclared 2");
+    ConfiguredTarget mainBinary = getConfiguredTarget("//main:main");
+    boolean usePic = usePicForBinaries(mainBinary);
+    String maybePicObjectName = usePic ? "main.pic.o" : "main.o";
+
+    Artifact executable = getFilesToBuild(mainBinary).getSingleton();
+    Action link = getGeneratingAction(executable);
+    Artifact objectFile = ActionsTestUtil.getInput(link, maybePicObjectName);
+    CppCompileAction compile = (CppCompileAction) getGeneratingAction(objectFile);
+    Artifact declaredHeader =
+        mainBinary
+            .get(CcInfo.PROVIDER)
+            .getCcCompilationContext()
+            .getDeclaredIncludeSrcs()
+            .getSingleton();
+
+    ActionExecutionContext context = new ActionExecutionContextBuilder().build();
+    // Empty inputs and declared inputs should validate cleanly.
+    compile.validateInclusions(context, NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+    compile.validateInclusions(
+        context, NestedSetBuilder.create(Order.STABLE_ORDER, declaredHeader));
+
+    // Undeclared inputs should fail and preserve input order in the error message.
+    Artifact undeclared1 = getSourceArtifact("undeclared/first.h");
+    Artifact undeclared2 = getSourceArtifact("undeclared/second.h");
+    ActionExecutionException e =
+        assertThrows(
+            ActionExecutionException.class,
+            () ->
+                compile.validateInclusions(
+                    context,
+                    NestedSetBuilder.create(
+                        Order.STABLE_ORDER, undeclared1, declaredHeader, undeclared2)));
+    String msg = e.getMessage();
+    assertThat(msg).contains("undeclared/first.h");
+    assertThat(msg).contains("undeclared/second.h");
+    assertThat(msg).doesNotContain("hello_library.h");
+    assertThat(msg.indexOf("undeclared/first.h")).isLessThan(msg.indexOf("undeclared/second.h"));
   }
 
   @Test
