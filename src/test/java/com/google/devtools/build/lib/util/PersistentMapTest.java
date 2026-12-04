@@ -302,4 +302,53 @@ public final class PersistentMapTest {
       assertThat(bazValue).isEqualTo("bar" + (numIters - 1));
     }
   }
+
+  @Test
+  public void noopSaveDoesNotRewriteMapOrCreateJournal() throws Exception {
+    createMap();
+    map.put("foo", "bar");
+    map.put("baz", "bang");
+    long size = map.save();
+    assertThat(mapFile.exists()).isTrue();
+    assertThat(journalFile.exists()).isFalse();
+
+    mapFile.setLastModifiedTimeNanos(1L);
+    long secondSize = map.save();
+    assertThat(secondSize).isEqualTo(size);
+    assertThat(mapFile.getLastModifiedTimeNanos()).isEqualTo(1L);
+    assertThat(journalFile.exists()).isFalse();
+  }
+
+  @Test
+  public void flushJournalWhenEmptyDoesNotCreateJournalFile() throws Exception {
+    createMap();
+    map.put("foo", "bar");
+    map.save();
+    assertThat(journalFile.exists()).isFalse();
+
+    map.flushJournal();
+    assertThat(journalFile.exists()).isFalse();
+  }
+
+  @Test
+  public void noopSaveWhileKeepingJournalDoesNotGrowJournalFile() throws Exception {
+    createMap();
+    map.put("foo", "bar");
+    map.save();
+    map.flushJournal = false;
+    map.keepJournal = true;
+
+    map.put("baz", "bang");
+    long size = map.save();
+    assertThat(journalFile.exists()).isTrue();
+    long journalSize = journalFile.getFileSize();
+
+    mapFile.setLastModifiedTimeNanos(1L);
+    journalFile.setLastModifiedTimeNanos(1L);
+    long secondSize = map.save();
+    assertThat(secondSize).isEqualTo(size);
+    assertThat(mapFile.getLastModifiedTimeNanos()).isEqualTo(1L);
+    assertThat(journalFile.getLastModifiedTimeNanos()).isEqualTo(1L);
+    assertThat(journalFile.getFileSize()).isEqualTo(journalSize);
+  }
 }
