@@ -228,6 +228,9 @@ public final class FilesystemValueCheckerTest {
   private static final class MockFileSystem extends InMemoryFileSystem {
     boolean statThrowsRuntimeException;
     boolean readlinkThrowsIoException;
+    boolean caseOrNormalizationInsensitive;
+    final AtomicInteger statCount = new AtomicInteger();
+    final AtomicInteger getDirectoryEntriesCount = new AtomicInteger();
 
     MockFileSystem() {
       this(new ManualClock());
@@ -237,12 +240,35 @@ public final class FilesystemValueCheckerTest {
       super(clock, DigestHashFunction.SHA256);
     }
 
+    void resetCounters() {
+      statCount.set(0);
+      getDirectoryEntriesCount.set(0);
+    }
+
+    @Override
+    public boolean mayBeCaseOrNormalizationInsensitive() {
+      return caseOrNormalizationInsensitive;
+    }
+
+    @Override
+    public FileStatus stat(PathFragment path, boolean followSymlinks) throws IOException {
+      statCount.incrementAndGet();
+      return super.stat(path, followSymlinks);
+    }
+
     @Override
     public FileStatus statIfFound(PathFragment path, boolean followSymlinks) throws IOException {
+      statCount.incrementAndGet();
       if (statThrowsRuntimeException) {
         throw new RuntimeException("bork");
       }
       return super.statIfFound(path, followSymlinks);
+    }
+
+    @Override
+    public synchronized Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
+      getDirectoryEntriesCount.incrementAndGet();
+      return super.getDirectoryEntries(path);
     }
 
     @Override
@@ -2203,6 +2229,610 @@ public final class FilesystemValueCheckerTest {
                     CHECK_TTL,
                     (ignored, ignored2) -> {}))
         .containsExactly(actionKey);
+  }
+
+  @Test
+  public void testRemoteOutputs_sameParentDirSkipsPerFileStat() throws Exception {
+    int count = 20;
+    Map<SkyKey, Delta> toInject = new LinkedHashMap<>();
+    List<SkyKey> keys = new ArrayList<>();
+    Artifact targetArtifact = null;
+    SkyKey targetKey = null;
+
+    fs.getPath("/bin/pkg").createDirectoryAndParents();
+    for (int i = 0; i < count; i++) {
+      SkyKey key = ActionLookupData.create(ACTION_LOOKUP_KEY, i);
+      Artifact out = createDerivedArtifact("pkg/f" + i);
+      toInject.put(key, actionValueWithMetadata(out, createRemoteMetadata("content-" + i)));
+      keys.add(key);
+      if (i == 7) {
+        targetArtifact = out;
+        targetKey = key;
+      }
+    }
+    // Also include outputs whose parent directory does not exist at all.
+    for (int i = 0; i < 5; i++) {
+      SkyKey key = ActionLookupData.create(ACTION_LOOKUP_KEY, count + i);
+      Artifact out = createDerivedArtifact("missing_pkg/m" + i);
+      toInject.put(key, actionValueWithMetadata(out, createRemoteMetadata("missing-" + i)));
+      keys.add(key);
+    }
+
+    differencer.inject(toInject);
+    assertThat(evaluator.evaluate(keys, EVALUATION_OPTIONS).hasError()).isFalse();
+
+    fs.resetCounters();
+    Collection<SkyKey> dirty =
+        new FilesystemValueChecker(
+                /* tsgm= */ null,
+                SyscallCache.NO_CACHE,
+                XattrProviderOverrider.NO_OVERRIDE,
+                FSVC_THREADS_FOR_TEST)
+            .getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_ALL,
+                (ignored, ignored2) -> {});
+    assertThat(dirty).isEmpty();
+    assertThat(fs.statCount.get()).isEqualTo(0);
+    assertThat(fs.getDirectoryEntriesCount.get()).isEqualTo(2);
+
+    // Externally creating one output invalidates only that action and stats only that file.
+    FileSystemUtils.writeContentAsLatin1(targetArtifact.getPath(), "external-content");
+    fs.resetCounters();
+    dirty =
+        new FilesystemValueChecker(
+                /* tsgm= */ null,
+                SyscallCache.NO_CACHE,
+                XattrProviderOverrider.NO_OVERRIDE,
+                FSVC_THREADS_FOR_TEST)
+            .getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_ALL,
+                (ignored, ignored2) -> {});
+    assertThat(dirty).containsExactly(targetKey);
+    // Only the dirty output is statted (statIfFound + getLastModifiedTimeNanos); the other 24
+    // absent remote outputs still skip stat.
+    assertThat(fs.statCount.get()).isEqualTo(2);
+    assertThat(fs.getDirectoryEntriesCount.get()).isEqualTo(2);
+  }
+
+  @Test
+  public void testRemoteOutputs_caseInsensitiveFsFallsBackForNonEmptyDir() throws Exception {
+    fs.caseOrNormalizationInsensitive = true;
+
+    fs.getPath("/bin/empty_pkg").createDirectoryAndParents();
+    Map<SkyKey, Delta> toInject = new LinkedHashMap<>();
+    List<SkyKey> keys = new ArrayList<>();
+    for (int i = 0; i < 5; i++) {
+      SkyKey key = ActionLookupData.create(ACTION_LOOKUP_KEY, i);
+      Artifact out = createDerivedArtifact("empty_pkg/e" + i);
+      toInject.put(key, actionValueWithMetadata(out, createRemoteMetadata("e-" + i)));
+      keys.add(key);
+    }
+    differencer.inject(toInject);
+    assertThat(evaluator.evaluate(keys, EVALUATION_OPTIONS).hasError()).isFalse();
+
+    // Empty parent directory still skips per-file stats even on case-insensitive filesystems.
+    fs.resetCounters();
+    assertThat(
+            new FilesystemValueChecker(
+                    /* tsgm= */ null,
+                    SyscallCache.NO_CACHE,
+                    XattrProviderOverrider.NO_OVERRIDE,
+                    FSVC_THREADS_FOR_TEST)
+                .getDirtyActionValues(
+                    evaluator.getValues(),
+                    /* batchStatter= */ null,
+                    ModifiedFileSet.EVERYTHING_MODIFIED,
+                    OutputChecker.TRUST_ALL,
+                    (ignored, ignored2) -> {}))
+        .isEmpty();
+    assertThat(fs.statCount.get()).isEqualTo(0);
+    assertThat(fs.getDirectoryEntriesCount.get()).isEqualTo(1);
+
+    // Once the directory is non-empty, case-insensitive filesystems must fall back to stat.
+    FileSystemUtils.writeContentAsLatin1(fs.getPath("/bin/empty_pkg/UNRELATED"), "x");
+    fs.resetCounters();
+    assertThat(
+            new FilesystemValueChecker(
+                    /* tsgm= */ null,
+                    SyscallCache.NO_CACHE,
+                    XattrProviderOverrider.NO_OVERRIDE,
+                    FSVC_THREADS_FOR_TEST)
+                .getDirtyActionValues(
+                    evaluator.getValues(),
+                    /* batchStatter= */ null,
+                    ModifiedFileSet.EVERYTHING_MODIFIED,
+                    OutputChecker.TRUST_ALL,
+                    (ignored, ignored2) -> {}))
+        .isEmpty();
+    assertThat(fs.statCount.get()).isEqualTo(5);
+    assertThat(fs.getDirectoryEntriesCount.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void testRemoteTreeArtifact_skipsPerChildStat() throws Exception {
+    SkyKey actionKey = ActionLookupData.create(ACTION_LOOKUP_KEY, 0);
+    TreeArtifact treeArtifact = createTreeArtifact("remote_tree");
+    treeArtifact.getPath().createDirectoryAndParents();
+    TreeArtifactValue.Builder builder = TreeArtifactValue.newBuilder(treeArtifact);
+    for (int i = 0; i < 20; i++) {
+      builder.putChild(
+          TreeFileArtifact.createTreeOutput(treeArtifact, "c" + i),
+          createRemoteMetadata("child-" + i));
+    }
+    differencer.inject(
+        ImmutableMap.of(actionKey, actionValueWithTreeArtifact(treeArtifact, builder.build())));
+    assertThat(evaluator.evaluate(ImmutableList.of(actionKey), EVALUATION_OPTIONS).hasError())
+        .isFalse();
+
+    fs.resetCounters();
+    assertThat(
+            new FilesystemValueChecker(
+                    /* tsgm= */ null,
+                    SyscallCache.NO_CACHE,
+                    XattrProviderOverrider.NO_OVERRIDE,
+                    FSVC_THREADS_FOR_TEST)
+                .getDirtyActionValues(
+                    evaluator.getValues(),
+                    /* batchStatter= */ null,
+                    ModifiedFileSet.EVERYTHING_MODIFIED,
+                    OutputChecker.TRUST_ALL,
+                    (ignored, ignored2) -> {}))
+        .isEmpty();
+    // Only the tree root NOFOLLOW stat should run; none of the 20 absent remote children.
+    assertThat(fs.statCount.get()).isEqualTo(1);
+
+    // Planting an external child invalidates the tree.
+    Path planted = treeArtifact.getPath().getRelative("c5");
+    FileSystemUtils.writeContentAsLatin1(planted, "external");
+    assertThat(
+            new FilesystemValueChecker(
+                    /* tsgm= */ null,
+                    SyscallCache.NO_CACHE,
+                    XattrProviderOverrider.NO_OVERRIDE,
+                    FSVC_THREADS_FOR_TEST)
+                .getDirtyActionValues(
+                    evaluator.getValues(),
+                    /* batchStatter= */ null,
+                    ModifiedFileSet.EVERYTHING_MODIFIED,
+                    OutputChecker.TRUST_ALL,
+                    (ignored, ignored2) -> {}))
+        .containsExactly(actionKey);
+    planted.delete();
+
+    // Expired remote child metadata is still caught in-memory without statting children.
+    TreeArtifactValue expiredTree =
+        TreeArtifactValue.newBuilder(treeArtifact)
+            .putChild(
+                TreeFileArtifact.createTreeOutput(treeArtifact, "c0"),
+                createRemoteMetadata("child-0"))
+            .putChild(
+                TreeFileArtifact.createTreeOutput(treeArtifact, "c1"),
+                createRemoteMetadata("child-1", Instant.ofEpochMilli(1)))
+            .build();
+    differencer.inject(
+        ImmutableMap.of(actionKey, actionValueWithTreeArtifact(treeArtifact, expiredTree)));
+    assertThat(evaluator.evaluate(ImmutableList.of(actionKey), EVALUATION_OPTIONS).hasError())
+        .isFalse();
+
+    fs.resetCounters();
+    assertThat(
+            new FilesystemValueChecker(
+                    /* tsgm= */ null,
+                    SyscallCache.NO_CACHE,
+                    XattrProviderOverrider.NO_OVERRIDE,
+                    FSVC_THREADS_FOR_TEST)
+                .getDirtyActionValues(
+                    evaluator.getValues(),
+                    /* batchStatter= */ null,
+                    ModifiedFileSet.EVERYTHING_MODIFIED,
+                    CHECK_TTL,
+                    (ignored, ignored2) -> {}))
+        .containsExactly(actionKey);
+    assertThat(fs.statCount.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void remoteSymlinkToMissingTarget_relativeAndChained_isNotDirty() throws Exception {
+    Path target = fs.getPath("/remote/child/missing-target");
+    target.getParentDirectory().createDirectoryAndParents();
+    FileArtifactValue metadata =
+        FileArtifactValue.createFromExistingWithResolvedPath(
+            createRemoteMetadata("remote-content"), target.asFragment());
+
+    // Direct relative symlink: /bin/rel-alias -> ../remote/child/missing-target
+    Artifact relOutput = createDerivedArtifact("rel-alias");
+    relOutput.getPath().createSymbolicLink(PathFragment.create("../remote/child/missing-target"));
+    assertThat(dirtyActionsForSymlink(relOutput, metadata, OutputChecker.TRUST_ALL)).isEmpty();
+
+    // Chained symlinks: /bin/chain1 -> chain2 -> ../remote/child/missing-target
+    Artifact chainOutput = createDerivedArtifact("chain1");
+    Path chain2 = fs.getPath("/bin/chain2");
+    chain2.createSymbolicLink(PathFragment.create("../remote/child/missing-target"));
+    chainOutput.getPath().createSymbolicLink(PathFragment.create("chain2"));
+    assertThat(dirtyActionsForSymlink(chainOutput, metadata, OutputChecker.TRUST_ALL)).isEmpty();
+
+    // Retargeting the intermediate link invalidates the action.
+    chain2.delete();
+    chain2.createSymbolicLink(PathFragment.create("../remote/child/other-target"));
+    assertThat(dirtyActionsForSymlink(chainOutput, metadata, OutputChecker.TRUST_ALL)).hasSize(1);
+
+    // Restore chain2, then retarget an ancestor directory into a symlink -> dirty.
+    chain2.delete();
+    chain2.createSymbolicLink(PathFragment.create("../remote/child/missing-target"));
+    fs.getPath("/remote").renameTo(fs.getPath("/moved"));
+    fs.getPath("/remote").createSymbolicLink(fs.getPath("/moved").asFragment());
+    assertThat(dirtyActionsForSymlink(chainOutput, metadata, OutputChecker.TRUST_ALL)).hasSize(1);
+  }
+
+  private enum AdversarialPosixSymlinkCase {
+    HOP_SYMLINK_DOTDOT,
+    MISSING_DIR_DOTDOT,
+    TRAILING_SLASH_ON_FILE,
+    MISSING_SUFFIX_DOT,
+    SYMLINK_LOOP,
+    TRAVERSE_REGULAR_FILE
+  }
+
+  @Test
+  public void remoteSymlinkToMissingTarget_adversarialPosixPaths_areDirty(
+      @TestParameter AdversarialPosixSymlinkCase testCase) throws Exception {
+    assumeTrue(OS.getCurrent() != OS.WINDOWS);
+    FileSystem realFs = FileSystems.getNativeFileSystem();
+    Path root =
+        realFs
+            .getPath(TestUtils.tmpDir())
+            .resolveSymbolicLinks()
+            .getRelative(UUID.randomUUID().toString());
+    Path remoteDir = root.getRelative("remote");
+    remoteDir.createDirectoryAndParents();
+    Path target = remoteDir.getRelative("file");
+    Path outputPath = root.getRelative("bin/alias");
+    outputPath.getParentDirectory().createDirectoryAndParents();
+    Artifact output =
+        ActionsTestUtil.createArtifact(
+            ArtifactRoot.asDerivedRoot(root, RootType.OUTPUT, "bin"), outputPath);
+
+    java.nio.file.Path rawOutputPath =
+        java.nio.file.Path.of(StringEncoding.internalToPlatform(outputPath.getPathString()));
+    switch (testCase) {
+      case HOP_SYMLINK_DOTDOT -> {
+        Path redirect = root.getRelative("different/dir");
+        redirect.createDirectoryAndParents();
+        remoteDir.getRelative("hop").createSymbolicLink(redirect.asFragment());
+        Files.createSymbolicLink(rawOutputPath, java.nio.file.Path.of("../remote/hop/../file"));
+      }
+      case MISSING_DIR_DOTDOT ->
+          Files.createSymbolicLink(
+              rawOutputPath, java.nio.file.Path.of("../remote/missing_dir/../file"));
+      case TRAILING_SLASH_ON_FILE -> {
+        // java.nio.file.Path.of strips trailing slashes; use ln -s to preserve the raw target.
+        int exitCode =
+            new ProcessBuilder("ln", "-s", "../remote/file/", rawOutputPath.toString())
+                .start()
+                .waitFor();
+        assertThat(exitCode).isEqualTo(0);
+        assertThat(realFs.readSymbolicLinkRaw(outputPath.asFragment()))
+            .isEqualTo("../remote/file/");
+      }
+      case MISSING_SUFFIX_DOT ->
+          Files.createSymbolicLink(rawOutputPath, java.nio.file.Path.of("../remote/file/."));
+      case SYMLINK_LOOP -> {
+        Path loop2 = root.getRelative("bin/loop2");
+        Files.createSymbolicLink(rawOutputPath, java.nio.file.Path.of("loop2"));
+        Files.createSymbolicLink(
+            java.nio.file.Path.of(StringEncoding.internalToPlatform(loop2.getPathString())),
+            java.nio.file.Path.of("alias"));
+      }
+      case TRAVERSE_REGULAR_FILE -> {
+        FileSystemUtils.writeContentAsLatin1(remoteDir.getRelative("regular"), "not-a-dir");
+        Files.createSymbolicLink(
+            rawOutputPath, java.nio.file.Path.of("../remote/regular/../file"));
+      }
+    }
+
+    FileArtifactValue metadata =
+        FileArtifactValue.createFromExistingWithResolvedPath(
+            createRemoteMetadata("remote-content"), target.asFragment());
+    assertThat(dirtyActionsForSymlink(output, metadata, OutputChecker.TRUST_ALL)).hasSize(1);
+  }
+
+  private enum LocalSymlinkedTreeInvalidation {
+    INTACT,
+    RETARGETED,
+    REPLACED_WITH_DIR,
+    TARGET_DELETED
+  }
+
+  @Test
+  public void symlinkedTreeArtifact_local(
+      @TestParameter LocalSymlinkedTreeInvalidation scenario) throws Exception {
+    SkyKey actionKey = ActionLookupData.create(ACTION_LOOKUP_KEY, 0);
+    TreeArtifact treeArtifact = createTreeArtifact("tree_link");
+    Path targetDir = fs.getPath("/target/tree_dir");
+    targetDir.createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(targetDir.getRelative("a.txt"), "hello");
+    treeArtifact.getPath().createSymbolicLink(targetDir.asFragment());
+
+    TreeFileArtifact child = TreeFileArtifact.createTreeOutput(treeArtifact, "a.txt");
+    TreeArtifactValue tree =
+        TreeArtifactValue.newBuilder(treeArtifact)
+            .setResolvedPath(targetDir.asFragment())
+            .putChild(child, createMetadataFromFileSystem(child))
+            .build();
+    differencer.inject(ImmutableMap.of(actionKey, actionValueWithTreeArtifact(treeArtifact, tree)));
+    assertThat(evaluator.evaluate(ImmutableList.of(actionKey), EVALUATION_OPTIONS).hasError())
+        .isFalse();
+
+    switch (scenario) {
+      case INTACT -> {}
+      case RETARGETED -> {
+        Path otherDir = fs.getPath("/target/other_dir");
+        otherDir.createDirectoryAndParents();
+        FileSystemUtils.writeContentAsLatin1(otherDir.getRelative("a.txt"), "hello");
+        treeArtifact.getPath().delete();
+        treeArtifact.getPath().createSymbolicLink(otherDir.asFragment());
+      }
+      case REPLACED_WITH_DIR -> {
+        treeArtifact.getPath().delete();
+        treeArtifact.getPath().createDirectoryAndParents();
+        FileSystemUtils.writeContentAsLatin1(
+            treeArtifact.getPath().getRelative("a.txt"), "hello");
+      }
+      case TARGET_DELETED -> targetDir.deleteTree();
+    }
+
+    Collection<SkyKey> dirty =
+        new FilesystemValueChecker(
+                /* tsgm= */ null,
+                SyscallCache.NO_CACHE,
+                XattrProviderOverrider.NO_OVERRIDE,
+                FSVC_THREADS_FOR_TEST)
+            .getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_ALL,
+                (ignored, ignored2) -> {});
+    if (scenario == LocalSymlinkedTreeInvalidation.INTACT) {
+      assertThat(dirty).isEmpty();
+    } else {
+      assertThat(dirty).containsExactly(actionKey);
+    }
+  }
+
+  @Test
+  public void symlinkedTreeArtifact_localEmptyTargetDeletedIsDirty() throws Exception {
+    SkyKey actionKey = ActionLookupData.create(ACTION_LOOKUP_KEY, 0);
+    TreeArtifact treeArtifact = createTreeArtifact("empty_tree_link");
+    Path targetDir = fs.getPath("/target/empty_dir");
+    targetDir.createDirectoryAndParents();
+    treeArtifact.getPath().createSymbolicLink(targetDir.asFragment());
+
+    TreeArtifactValue tree =
+        TreeArtifactValue.newBuilder(treeArtifact).setResolvedPath(targetDir.asFragment()).build();
+    differencer.inject(ImmutableMap.of(actionKey, actionValueWithTreeArtifact(treeArtifact, tree)));
+    assertThat(evaluator.evaluate(ImmutableList.of(actionKey), EVALUATION_OPTIONS).hasError())
+        .isFalse();
+
+    // Intact empty symlinked tree is clean.
+    assertThat(
+            new FilesystemValueChecker(
+                    /* tsgm= */ null,
+                    SyscallCache.NO_CACHE,
+                    XattrProviderOverrider.NO_OVERRIDE,
+                    FSVC_THREADS_FOR_TEST)
+                .getDirtyActionValues(
+                    evaluator.getValues(),
+                    /* batchStatter= */ null,
+                    ModifiedFileSet.EVERYTHING_MODIFIED,
+                    OutputChecker.TRUST_ALL,
+                    (ignored, ignored2) -> {}))
+        .isEmpty();
+
+    // Deleting the target directory must invalidate even though Builder sets entirelyRemote=true
+    // on empty trees.
+    targetDir.delete();
+    assertThat(
+            new FilesystemValueChecker(
+                    /* tsgm= */ null,
+                    SyscallCache.NO_CACHE,
+                    XattrProviderOverrider.NO_OVERRIDE,
+                    FSVC_THREADS_FOR_TEST)
+                .getDirtyActionValues(
+                    evaluator.getValues(),
+                    /* batchStatter= */ null,
+                    ModifiedFileSet.EVERYTHING_MODIFIED,
+                    OutputChecker.TRUST_ALL,
+                    (ignored, ignored2) -> {}))
+        .containsExactly(actionKey);
+  }
+
+  private enum RemoteSymlinkedTreeInvalidation {
+    INTACT_ABSOLUTE,
+    INTACT_RELATIVE,
+    RETARGETED,
+    EXPIRED_CHILD,
+    SYMLINK_DELETED,
+    CHILD_MATERIALIZED_AS_TOPLEVEL
+  }
+
+  @Test
+  public void symlinkedTreeArtifact_remoteDangling(
+      @TestParameter RemoteSymlinkedTreeInvalidation scenario) throws Exception {
+    SkyKey actionKey = ActionLookupData.create(ACTION_LOOKUP_KEY, 0);
+    TreeArtifact treeArtifact = createTreeArtifact("remote_tree_link");
+    Path targetDir = fs.getPath("/remote/tree_dir");
+    targetDir.getParentDirectory().createDirectoryAndParents();
+    if (scenario == RemoteSymlinkedTreeInvalidation.INTACT_RELATIVE) {
+      treeArtifact.getPath().createSymbolicLink(PathFragment.create("../remote/tree_dir"));
+    } else {
+      treeArtifact.getPath().createSymbolicLink(targetDir.asFragment());
+    }
+
+    TreeArtifactValue.Builder builder =
+        TreeArtifactValue.newBuilder(treeArtifact).setResolvedPath(targetDir.asFragment());
+    FileArtifactValue firstChildMetadata =
+        createRemoteMetadata(
+            "child-0",
+            scenario == RemoteSymlinkedTreeInvalidation.EXPIRED_CHILD
+                ? Instant.ofEpochMilli(1)
+                : null);
+    if (scenario == RemoteSymlinkedTreeInvalidation.CHILD_MATERIALIZED_AS_TOPLEVEL) {
+      firstChildMetadata.setMaterializedAsToplevelOutput(true);
+    }
+    builder.putChild(TreeFileArtifact.createTreeOutput(treeArtifact, "c0"), firstChildMetadata);
+    for (int i = 1; i < 10; i++) {
+      builder.putChild(
+          TreeFileArtifact.createTreeOutput(treeArtifact, "c" + i),
+          createRemoteMetadata("child-" + i));
+    }
+    differencer.inject(
+        ImmutableMap.of(actionKey, actionValueWithTreeArtifact(treeArtifact, builder.build())));
+    assertThat(evaluator.evaluate(ImmutableList.of(actionKey), EVALUATION_OPTIONS).hasError())
+        .isFalse();
+
+    if (scenario == RemoteSymlinkedTreeInvalidation.RETARGETED) {
+      treeArtifact.getPath().delete();
+      treeArtifact.getPath().createSymbolicLink(fs.getPath("/remote/other_dir").asFragment());
+    } else if (scenario == RemoteSymlinkedTreeInvalidation.SYMLINK_DELETED) {
+      treeArtifact.getPath().delete();
+    }
+
+    fs.resetCounters();
+    Collection<SkyKey> dirty =
+        new FilesystemValueChecker(
+                /* tsgm= */ null,
+                SyscallCache.NO_CACHE,
+                XattrProviderOverrider.NO_OVERRIDE,
+                FSVC_THREADS_FOR_TEST)
+            .getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                CHECK_TTL,
+                (ignored, ignored2) -> {});
+
+    if (scenario == RemoteSymlinkedTreeInvalidation.INTACT_ABSOLUTE
+        || scenario == RemoteSymlinkedTreeInvalidation.INTACT_RELATIVE) {
+      assertThat(dirty).isEmpty();
+      // Must not stat all 10 children when the dangling symlinked tree is trusted.
+      assertThat(fs.statCount.get()).isLessThan(10);
+    } else {
+      assertThat(dirty).containsExactly(actionKey);
+    }
+
+    if (scenario == RemoteSymlinkedTreeInvalidation.CHILD_MATERIALIZED_AS_TOPLEVEL) {
+      // The materialization record was cleared, so a subsequent check trusts the dangling tree.
+      assertThat(
+              new FilesystemValueChecker(
+                      /* tsgm= */ null,
+                      SyscallCache.NO_CACHE,
+                      XattrProviderOverrider.NO_OVERRIDE,
+                      FSVC_THREADS_FOR_TEST)
+                  .getDirtyActionValues(
+                      evaluator.getValues(),
+                      /* batchStatter= */ null,
+                      ModifiedFileSet.EVERYTHING_MODIFIED,
+                      CHECK_TTL,
+                      (ignored, ignored2) -> {}))
+          .isEmpty();
+    }
+  }
+
+  private enum TreeDanglingChildScenario {
+    ALL_REMOTE_DANGLING_AND_ABSENT,
+    MIXED_LOCAL_AND_REMOTE_DANGLING,
+    RETARGETED_DANGLING_CHILD,
+    EXPIRED_DANGLING_CHILD,
+    UNTRACKED_DANGLING_SYMLINK,
+    TARGET_MATERIALIZED_WITHOUT_PROXY,
+    DIRECTORY_SYMLINK_CYCLE
+  }
+
+  @Test
+  public void treeArtifact_remoteDanglingSymlinkChildren(
+      @TestParameter TreeDanglingChildScenario scenario) throws Exception {
+    SkyKey actionKey = ActionLookupData.create(ACTION_LOOKUP_KEY, 0);
+    TreeArtifact treeArtifact = createTreeArtifact("oci_layout");
+    Path blobsDir = treeArtifact.getPath().getRelative("blobs/sha256");
+    blobsDir.createDirectoryAndParents();
+    Path casDir = fs.getPath("/remote/cas");
+    casDir.createDirectoryAndParents();
+
+    Path blobTarget = casDir.getRelative("abc");
+    Path blobLink = blobsDir.getRelative("abc");
+    blobLink.createSymbolicLink(PathFragment.create("../../../../remote/cas/abc"));
+
+    FileArtifactValue blobMetadata =
+        FileArtifactValue.createFromExistingWithResolvedPath(
+            createRemoteMetadata(
+                "blob-abc",
+                scenario == TreeDanglingChildScenario.EXPIRED_DANGLING_CHILD
+                    ? Instant.ofEpochMilli(1)
+                    : null),
+            blobTarget.asFragment());
+
+    TreeArtifactValue.Builder builder =
+        TreeArtifactValue.newBuilder(treeArtifact)
+            .putChild(
+                TreeFileArtifact.createTreeOutput(treeArtifact, "blobs/sha256/abc"), blobMetadata)
+            .putChild(
+                TreeFileArtifact.createTreeOutput(treeArtifact, "blobs/sha256/def"),
+                createRemoteMetadata("blob-def"));
+
+    if (scenario == TreeDanglingChildScenario.MIXED_LOCAL_AND_REMOTE_DANGLING) {
+      TreeFileArtifact indexFile = TreeFileArtifact.createTreeOutput(treeArtifact, "index.json");
+      FileSystemUtils.writeContentAsLatin1(indexFile.getPath(), "{}");
+      builder.putChild(indexFile, createMetadataFromFileSystem(indexFile));
+    }
+
+    differencer.inject(
+        ImmutableMap.of(actionKey, actionValueWithTreeArtifact(treeArtifact, builder.build())));
+    assertThat(evaluator.evaluate(ImmutableList.of(actionKey), EVALUATION_OPTIONS).hasError())
+        .isFalse();
+
+    switch (scenario) {
+      case ALL_REMOTE_DANGLING_AND_ABSENT,
+          MIXED_LOCAL_AND_REMOTE_DANGLING,
+          EXPIRED_DANGLING_CHILD -> {}
+      case RETARGETED_DANGLING_CHILD -> {
+        blobLink.delete();
+        blobLink.createSymbolicLink(casDir.getRelative("other").asFragment());
+      }
+      case UNTRACKED_DANGLING_SYMLINK ->
+          blobsDir
+              .getRelative("untracked")
+              .createSymbolicLink(casDir.getRelative("untracked").asFragment());
+      case TARGET_MATERIALIZED_WITHOUT_PROXY ->
+          FileSystemUtils.writeContentAsLatin1(blobTarget, "blob-abc");
+      case DIRECTORY_SYMLINK_CYCLE ->
+          treeArtifact.getPath().getRelative("cycle").createSymbolicLink(treeArtifact.getPath());
+    }
+
+    Collection<SkyKey> dirty =
+        new FilesystemValueChecker(
+                /* tsgm= */ null,
+                SyscallCache.NO_CACHE,
+                XattrProviderOverrider.NO_OVERRIDE,
+                FSVC_THREADS_FOR_TEST)
+            .getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                CHECK_TTL,
+                (ignored, ignored2) -> {});
+    if (scenario == TreeDanglingChildScenario.ALL_REMOTE_DANGLING_AND_ABSENT
+        || scenario == TreeDanglingChildScenario.MIXED_LOCAL_AND_REMOTE_DANGLING) {
+      assertThat(dirty).isEmpty();
+    } else {
+      assertThat(dirty).containsExactly(actionKey);
+    }
   }
 
   @Test

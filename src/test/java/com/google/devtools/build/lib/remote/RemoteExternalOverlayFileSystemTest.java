@@ -76,6 +76,44 @@ public final class RemoteExternalOverlayFileSystemTest {
   }
 
   @Test
+  public void readSymbolicLinkRaw_forwardsToNativeAndOverlay() throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    var externalRoot = PathFragment.create("/output/external");
+    var overlay = new RemoteExternalOverlayFileSystem(externalRoot, nativeFs);
+
+    // Native dangling relative symlink.
+    var nativeLink = overlay.getPath("/output/bin/link");
+    nativeLink.getParentDirectory().createDirectoryAndParents();
+    nativeLink.createSymbolicLink(PathFragment.create("../missing"));
+    assertThat(overlay.readSymbolicLinkRaw(nativeLink.asFragment())).isEqualTo("../missing");
+
+    // Overlay symlink inside an injected repo.
+    var prefetcher = mock(AbstractActionInputPrefetcher.class);
+    when(prefetcher.isAvailable(any(), any())).thenCallRealMethod();
+    overlay.beforeCommand(
+        new InMemoryCombinedCache(digestUtil),
+        prefetcher,
+        new Reporter(),
+        "build-request",
+        "command",
+        () -> mock(MemoizingEvaluator.class),
+        Duration.ofMinutes(1));
+    try {
+      var repo = RepositoryName.create("repo");
+      var root =
+          Directory.newBuilder()
+              .addSymlinks(SymlinkNode.newBuilder().setName("link").setTarget("sub/target"))
+              .build();
+      overlay.injectUploadedRepo(repo, Tree.newBuilder().setRoot(root).build(), "marker");
+      assertThat(overlay.readSymbolicLinkRaw(externalRoot.getRelative("repo/link")))
+          .isEqualTo("sub/target");
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
   public void injectUploadedRepo_keepsNativeFilesWhenInstallingMetadata() throws Exception {
     var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
     var nativeFs =

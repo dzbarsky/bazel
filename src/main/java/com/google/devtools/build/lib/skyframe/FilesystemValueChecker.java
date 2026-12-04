@@ -31,6 +31,7 @@ import com.google.common.flogger.GoogleLogger;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeFileArtifact;
+import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FileStateType;
 import com.google.devtools.build.lib.actions.OutputChecker;
@@ -47,6 +48,7 @@ import com.google.devtools.build.lib.vfs.BatchStat;
 import com.google.devtools.build.lib.vfs.Dirent;
 import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileStatusWithDigest;
+import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.ModifiedFileSet;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
@@ -65,9 +67,11 @@ import com.google.devtools.build.skyframe.Version;
 import com.google.devtools.build.skyframe.WalkableGraph;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
@@ -98,6 +102,44 @@ public class FilesystemValueChecker {
 
   private static final Predicate<SkyKey> ACTION_FILTER =
       SkyFunctionName.functionIs(SkyFunctions.ACTION_EXECUTION);
+
+  /**
+   * Sentinel cached in {@code directoryEntriesCache} when a parent directory cannot be trusted for
+   * negative-existence lookups (e.g. non-empty directory on a case- or normalization-insensitive
+   * filesystem, or an I/O error such as {@code ENOTDIR} or {@code EACCES}).
+   */
+  private static final ImmutableSet<String> FALLBACK_TO_STAT = ImmutableSet.of("\0");
+
+  /**
+   * Sentinel pushed onto the segment deque in {@link #resolvesToMissingCanonicalTarget} to preserve
+   * a trailing slash from a raw symlink target.
+   */
+  private static final String TRAILING_SLASH = "/";
+
+  private record ParentDirectoryKey(ArtifactRoot root, PathFragment rootRelativeParent) {}
+
+  private record TreeScanResult(
+      boolean treeDirty,
+      @Nullable Set<PathFragment> presentLocalChildren,
+      Set<PathFragment> trustedDanglingChildren,
+      boolean allChildrenTrustedAbsent) {}
+
+  private static final TreeScanResult DIRTY_TREE_SCAN =
+      new TreeScanResult(
+          /* treeDirty= */ true,
+          /* presentLocalChildren= */ null,
+          /* trustedDanglingChildren= */ ImmutableSet.of(),
+          /* allChildrenTrustedAbsent= */ false);
+
+  private static final TreeScanResult TRUSTED_DANGLING_TREE_SCAN =
+      new TreeScanResult(
+          /* treeDirty= */ false,
+          /* presentLocalChildren= */ ImmutableSet.of(),
+          /* trustedDanglingChildren= */ ImmutableSet.of(),
+          /* allChildrenTrustedAbsent= */ true);
+
+  private record TreeDirEntry(
+      PathFragment relPath, Path dirPath, @Nullable ImmutableSet<Path> ancestorCanonicalDirs) {}
 
   @Nullable private final TimestampGranularityMonitor tsgm;
   private final SyscallCache syscallCache;
@@ -263,6 +305,9 @@ public class FilesystemValueChecker {
               }
             });
 
+    ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> directoryEntriesCache =
+        new ConcurrentHashMap<>();
+
     boolean interrupted;
     try (SilentCloseable c = Profiler.instance().profile("getDirtyActionValues/statFiles")) {
       for (List<Map.Entry<SkyKey, ActionExecutionValue>> shard : actionKeyShards) {
@@ -274,7 +319,8 @@ public class FilesystemValueChecker {
                     knownModifiedOutputFiles,
                     sortedKnownModifiedOutputFiles,
                     outputChecker,
-                    modifiedOutputsReceiver)
+                    modifiedOutputsReceiver,
+                    directoryEntriesCache)
                 : batchStatJob(
                     dirtyKeys,
                     shard,
@@ -282,7 +328,8 @@ public class FilesystemValueChecker {
                     knownModifiedOutputFiles,
                     sortedKnownModifiedOutputFiles,
                     outputChecker,
-                    modifiedOutputsReceiver);
+                    modifiedOutputsReceiver,
+                    directoryEntriesCache);
         executor.execute(job);
       }
 
@@ -320,7 +367,8 @@ public class FilesystemValueChecker {
       ImmutableSet<PathFragment> knownModifiedOutputFiles,
       Supplier<NavigableSet<PathFragment>> sortedKnownModifiedOutputFiles,
       OutputChecker outputChecker,
-      ModifiedOutputsReceiver modifiedOutputsReceiver) {
+      ModifiedOutputsReceiver modifiedOutputsReceiver,
+      ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> directoryEntriesCache) {
     return () -> {
       Map<Artifact, Map.Entry<SkyKey, ActionExecutionValue>> fileToKeyAndValue = new HashMap<>();
       Map<Artifact, Map.Entry<SkyKey, ActionExecutionValue>> treeArtifactsToKeyAndValue =
@@ -373,7 +421,8 @@ public class FilesystemValueChecker {
                 knownModifiedOutputFiles,
                 sortedKnownModifiedOutputFiles,
                 outputChecker,
-                modifiedOutputsReceiver)
+                modifiedOutputsReceiver,
+                directoryEntriesCache)
             .run();
         return;
       } catch (InterruptedException e) {
@@ -427,7 +476,9 @@ public class FilesystemValueChecker {
         Artifact artifact = entry.getKey();
         try {
           if (treeArtifactIsDirty(
-              entry.getKey(), entry.getValue().getValue().getTreeArtifactValue(artifact))) {
+              entry.getKey(),
+              entry.getValue().getValue().getTreeArtifactValue(artifact),
+              outputChecker)) {
             // Count the changed directory as one "file".
             // TODO(bazel-team): There are no tests for this codepath.
             modifiedOutputsReceiver.reportModifiedOutputFile(
@@ -450,7 +501,8 @@ public class FilesystemValueChecker {
       ImmutableSet<PathFragment> knownModifiedOutputFiles,
       Supplier<NavigableSet<PathFragment>> sortedKnownModifiedOutputFiles,
       OutputChecker outputChecker,
-      ModifiedOutputsReceiver modifiedOutputsReceiver) {
+      ModifiedOutputsReceiver modifiedOutputsReceiver,
+      ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> directoryEntriesCache) {
     return new Runnable() {
       @Override
       public void run() {
@@ -463,7 +515,8 @@ public class FilesystemValueChecker {
                     knownModifiedOutputFiles,
                     sortedKnownModifiedOutputFiles,
                     outputChecker,
-                    modifiedOutputsReceiver)) {
+                    modifiedOutputsReceiver,
+                    directoryEntriesCache)) {
               dirtyKeys.add(keyAndValue.getKey());
             }
           }
@@ -478,31 +531,129 @@ public class FilesystemValueChecker {
     };
   }
 
-  private boolean treeArtifactIsDirty(Artifact artifact, TreeArtifactValue value)
+  private boolean treeArtifactIsDirty(
+      Artifact artifact, TreeArtifactValue value, OutputChecker outputChecker)
+      throws InterruptedException {
+    return scanTreeArtifact(artifact, value, outputChecker).treeDirty();
+  }
+
+  private TreeScanResult scanTreeArtifact(
+      Artifact artifact, TreeArtifactValue value, OutputChecker outputChecker)
       throws InterruptedException {
     Path path = artifact.getPath();
-
-    // This could be improved by short-circuiting as soon as we see a child that is not present in
-    // the TreeArtifactValue, but it doesn't seem to be a major source of overhead.
-    // visitTree() is called from multiple threads in parallel so this need to be a concurrent set
-    Set<PathFragment> currentLocalChildren = Sets.newConcurrentHashSet();
+    Set<PathFragment> currentLocalChildren = new HashSet<>();
+    Set<PathFragment> trustedDanglingChildren = null;
     try {
-      if (path.isSymbolicLink()) {
-        return true; // TreeArtifacts may not be symbolic links.
+      FileStatus rootStat = path.statIfFound(Symlinks.NOFOLLOW);
+      if (rootStat == null) {
+        return DIRTY_TREE_SCAN;
       }
-      TreeArtifactValue.visitTree(
-          path,
-          (child, type, traversedSymlink) -> {
-            if (type != Dirent.Type.DIRECTORY) {
-              currentLocalChildren.add(child);
+      if (rootStat.isSymbolicLink()) {
+        if (value.getResolvedPath().isEmpty()) {
+          return DIRTY_TREE_SCAN;
+        }
+        PathFragment expectedTarget = value.getResolvedPath().get();
+        FileStatus targetStat = path.statIfFound(Symlinks.FOLLOW);
+        if (targetStat != null) {
+          if (!targetStat.isDirectory()
+              || !path.resolveSymbolicLinks().asFragment().equals(expectedTarget)) {
+            return DIRTY_TREE_SCAN;
+          }
+        } else if (canTrustDanglingSymlinkTree(
+            artifact, path, expectedTarget, value, outputChecker)) {
+          return TRUSTED_DANGLING_TREE_SCAN;
+        } else {
+          return DIRTY_TREE_SCAN;
+        }
+      } else if (value.getResolvedPath().isPresent() || !rootStat.isDirectory()) {
+        return DIRTY_TREE_SCAN;
+      }
+
+      // Scan iteratively on the current FileSystem Output File Invalidator thread rather than
+      // dispatching sub-tasks to TreeArtifactValue's shared VISITOR_POOL.
+      ArrayDeque<TreeDirEntry> stack = new ArrayDeque<>();
+      stack.push(
+          new TreeDirEntry(
+              PathFragment.EMPTY_FRAGMENT, path, /* ancestorCanonicalDirs= */ null));
+      while (!stack.isEmpty()) {
+        if (Thread.interrupted()) {
+          throw new InterruptedException();
+        }
+        TreeDirEntry current = stack.pop();
+        Path dirPath = current.dirPath();
+        PathFragment dirRelPath = current.relPath();
+        for (Dirent dirent : dirPath.readdir(Symlinks.NOFOLLOW)) {
+          PathFragment childRelPath = dirRelPath.getChild(dirent.getName());
+          switch (dirent.getType()) {
+            case FILE -> currentLocalChildren.add(childRelPath);
+            case DIRECTORY ->
+                stack.push(
+                    new TreeDirEntry(
+                        childRelPath,
+                        dirPath.getChild(dirent.getName()),
+                        current.ancestorCanonicalDirs()));
+            case SYMLINK -> {
+              Path childPath = dirPath.getChild(dirent.getName());
+              FileStatus statFollow = childPath.statIfFound(Symlinks.FOLLOW);
+              if (statFollow == null) {
+                Map.Entry<TreeFileArtifact, FileArtifactValue> childEntry =
+                    value.findChildEntryByExecPath(artifact.getExecPath().getRelative(childRelPath));
+                if (childEntry != null
+                    && canTrustDanglingSymlink(
+                        childEntry.getKey(), childEntry.getValue(), outputChecker)) {
+                  if (trustedDanglingChildren == null) {
+                    trustedDanglingChildren = new HashSet<>();
+                  }
+                  trustedDanglingChildren.add(childRelPath);
+                } else {
+                  return DIRTY_TREE_SCAN;
+                }
+              } else if (statFollow.isFile() && !statFollow.isSpecialFile()) {
+                currentLocalChildren.add(childRelPath);
+              } else if (statFollow.isDirectory()) {
+                Path dirCanonical = dirPath.resolveSymbolicLinks();
+                Path childCanonical = childPath.resolveSymbolicLinks();
+                if (dirCanonical.startsWith(childCanonical)) {
+                  return DIRTY_TREE_SCAN;
+                }
+                ImmutableSet<Path> ancestors = current.ancestorCanonicalDirs();
+                if (ancestors != null) {
+                  for (Path ancestor : ancestors) {
+                    if (ancestor.startsWith(childCanonical)) {
+                      return DIRTY_TREE_SCAN;
+                    }
+                  }
+                }
+                ImmutableSet.Builder<Path> nextAncestors = ImmutableSet.builder();
+                if (ancestors != null) {
+                  nextAncestors.addAll(ancestors);
+                }
+                nextAncestors.add(dirCanonical);
+                nextAncestors.add(childCanonical);
+                stack.push(new TreeDirEntry(childRelPath, childPath, nextAncestors.build()));
+              } else {
+                return DIRTY_TREE_SCAN;
+              }
             }
-          });
+            case UNKNOWN -> {
+              return DIRTY_TREE_SCAN;
+            }
+          }
+        }
+      }
     } catch (IOException e) {
-      return true;
+      return DIRTY_TREE_SCAN;
     }
 
+    Set<PathFragment> trustedDangling =
+        trustedDanglingChildren != null ? trustedDanglingChildren : ImmutableSet.of();
+
     if (currentLocalChildren.isEmpty() && value.isEntirelyRemote()) {
-      return false;
+      return new TreeScanResult(
+          /* treeDirty= */ false,
+          currentLocalChildren,
+          trustedDangling,
+          /* allChildrenTrustedAbsent= */ false);
     }
 
     var lastKnownLocalChildren =
@@ -517,17 +668,94 @@ public class FilesystemValueChecker {
             .map(entry -> entry.getKey().getParentRelativePath())
             .collect(toImmutableSet());
 
-    return !currentLocalChildren.equals(lastKnownLocalChildren);
+    return new TreeScanResult(
+        !currentLocalChildren.equals(lastKnownLocalChildren),
+        currentLocalChildren,
+        trustedDangling,
+        /* allChildrenTrustedAbsent= */ false);
+  }
+
+  private static boolean canTrustDanglingSymlinkTree(
+      Artifact artifact,
+      Path path,
+      PathFragment expectedTarget,
+      TreeArtifactValue value,
+      OutputChecker outputChecker)
+      throws IOException {
+    // TreeArtifactValue.Builder sets entirelyRemote=true for empty trees with a resolvedPath even
+    // when the tree is local, so require at least one remote child or archived representation.
+    if (!value.isEntirelyRemote()
+        || (value.getChildValues().isEmpty() && value.getArchivedRepresentation().isEmpty())
+        || !outputChecker.shouldTrustMetadata(artifact, value.getMetadata())) {
+      return false;
+    }
+    for (Map.Entry<TreeFileArtifact, FileArtifactValue> childEntry :
+        value.getChildValues().entrySet()) {
+      FileArtifactValue childMetadata = childEntry.getValue();
+      if (childMetadata.wasMaterializedAsToplevelOutput()
+          || !outputChecker.shouldTrustMetadata(childEntry.getKey(), childMetadata)) {
+        return false;
+      }
+    }
+    return resolvesToMissingCanonicalTarget(path, expectedTarget, /* expectDirectory= */ true);
+  }
+
+  private static boolean isKnownAbsentFromParentDirectory(
+      Artifact file, ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> cache) {
+    PathFragment rootRelative = file.getRootRelativePath();
+    PathFragment parentRel = rootRelative.getParentDirectory();
+    String baseName = rootRelative.getBaseName();
+    if (parentRel == null
+        || baseName.isEmpty()
+        || baseName.equals(".")
+        || baseName.equals("..")) {
+      return false;
+    }
+    ParentDirectoryKey key = new ParentDirectoryKey(file.getRoot(), parentRel);
+    ImmutableSet<String> entries =
+        cache.computeIfAbsent(
+            key,
+            k -> {
+              Path parentDir = k.root().getRoot().getRelative(k.rootRelativeParent());
+              try {
+                Collection<String> rawEntries =
+                    parentDir.getFileSystem().getDirectoryEntries(parentDir.asFragment());
+                if (rawEntries.isEmpty()) {
+                  return ImmutableSet.of();
+                }
+                if (parentDir.getFileSystem().mayBeCaseOrNormalizationInsensitive()) {
+                  return FALLBACK_TO_STAT;
+                }
+                return ImmutableSet.copyOf(rawEntries);
+              } catch (FileNotFoundException e) {
+                // Missing parent directory (or dangling directory symlink) means no child can
+                // exist.
+                return ImmutableSet.of();
+              } catch (IOException e) {
+                return FALLBACK_TO_STAT;
+              }
+            });
+    return entries != FALLBACK_TO_STAT && !entries.contains(baseName);
   }
 
   private boolean artifactIsDirtyWithDirectSystemCalls(
       ImmutableSet<PathFragment> knownModifiedOutputFiles,
       OutputChecker outputChecker,
       Map.Entry<? extends Artifact, FileArtifactValue> entry,
-      ModifiedOutputsReceiver modifiedOutputsReceiver) {
+      ModifiedOutputsReceiver modifiedOutputsReceiver,
+      ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> directoryEntriesCache) {
     Artifact file = entry.getKey();
     FileArtifactValue lastKnownData = entry.getValue();
     if (file.isRunfilesTree() || !shouldCheckFile(knownModifiedOutputFiles, file)) {
+      return false;
+    }
+    if (!file.isSymlink()
+        && lastKnownData.isRemote()
+        && lastKnownData.getContentsProxy() == null
+        && !lastKnownData.wasMaterializedAsToplevelOutput()
+        && lastKnownData.getResolvedPath() == null
+        && outputChecker.shouldTrustMetadata(file, lastKnownData)
+        && isKnownAbsentFromParentDirectory(file, directoryEntriesCache)) {
       return false;
     }
     try {
@@ -583,24 +811,131 @@ public class FilesystemValueChecker {
       return false;
     }
     try {
-      Path path = file.getPath();
-      if (!path.getFileSystem().hasExactSymlinkTarget(path.asFragment(), resolvedPath)) {
-        return false;
-      }
-      Path target = path.getFileSystem().getPath(resolvedPath);
-      if (target.statIfFound(Symlinks.NOFOLLOW) != null) {
-        return false;
-      }
-      // The terminal remote target may be absent, but changing an existing parent
-      // into a symlink must not redirect the recorded canonical destination.
-      Path parent = target.getParentDirectory();
-      FileStatus parentStat;
-      while ((parentStat = parent.statIfFound(Symlinks.NOFOLLOW)) == null) {
-        parent = parent.getParentDirectory();
-      }
-      return parentStat.isDirectory() && parent.resolveSymbolicLinks().equals(parent);
+      return resolvesToMissingCanonicalTarget(
+          file.getPath(), resolvedPath, /* expectDirectory= */ false);
     } catch (IOException e) {
       return false;
+    }
+  }
+
+  private static boolean resolvesToMissingCanonicalTarget(
+      Path symlinkPath, PathFragment expectedTarget, boolean expectDirectory) throws IOException {
+    if (!expectedTarget.isAbsolute()) {
+      return false;
+    }
+    FileSystem fs = symlinkPath.getFileSystem();
+    if (fs.hasExactSymlinkTarget(symlinkPath.asFragment(), expectedTarget)) {
+      return isMissingUnderCanonicalAncestors(fs, expectedTarget);
+    }
+    String rawTarget = fs.readSymbolicLinkRaw(symlinkPath.asFragment());
+    if (rawTarget == null || rawTarget.isEmpty()) {
+      return false;
+    }
+    PathFragment current;
+    if (rawTarget.startsWith("/")) {
+      current = PathFragment.create("/");
+    } else {
+      PathFragment parent = symlinkPath.asFragment().getParentDirectory();
+      if (parent == null) {
+        return false;
+      }
+      current = fs.resolveSymbolicLinks(parent).asFragment();
+    }
+    ArrayDeque<String> remaining = new ArrayDeque<>();
+    prependRawTargetSegments(remaining, rawTarget);
+    int remainingSymlinks = FileSystem.MAX_SYMLINKS - 1;
+    boolean inMissingSuffix = false;
+    while (!remaining.isEmpty()) {
+      String segment = remaining.removeFirst();
+      if (segment == TRAILING_SLASH) {
+        if (inMissingSuffix && remaining.isEmpty() && !expectDirectory) {
+          return false;
+        }
+        continue;
+      }
+      if (segment.equals(".")) {
+        if (inMissingSuffix) {
+          return false;
+        }
+        continue;
+      }
+      if (segment.equals("..")) {
+        if (inMissingSuffix) {
+          return false;
+        }
+        PathFragment parentDir = current.getParentDirectory();
+        if (parentDir != null) {
+          current = parentDir;
+        }
+        continue;
+      }
+      PathFragment next = current.getChild(segment);
+      if (inMissingSuffix) {
+        current = next;
+        continue;
+      }
+      FileStatus status = fs.statIfFound(next, /* followSymlinks= */ false);
+      if (status == null) {
+        current = next;
+        inMissingSuffix = true;
+      } else if (status.isSymbolicLink()) {
+        if (remainingSymlinks-- <= 0) {
+          return false;
+        }
+        String linkRaw = fs.readSymbolicLinkRaw(next);
+        if (linkRaw == null || linkRaw.isEmpty()) {
+          return false;
+        }
+        if (linkRaw.startsWith("/")) {
+          current = PathFragment.create("/");
+        }
+        prependRawTargetSegments(remaining, linkRaw);
+      } else if (status.isDirectory()) {
+        current = next;
+      } else {
+        return false;
+      }
+    }
+    return inMissingSuffix && current.equals(expectedTarget);
+  }
+
+  private static boolean isMissingUnderCanonicalAncestors(
+      FileSystem fs, PathFragment expectedTarget) throws IOException {
+    if (fs.statIfFound(expectedTarget, /* followSymlinks= */ false) != null) {
+      return false;
+    }
+    // The terminal remote target may be absent, but changing an existing ancestor
+    // into a symlink must not redirect the recorded canonical destination.
+    PathFragment parent = expectedTarget.getParentDirectory();
+    FileStatus parentStat = null;
+    while (parent != null
+        && (parentStat = fs.statIfFound(parent, /* followSymlinks= */ false)) == null) {
+      parent = parent.getParentDirectory();
+    }
+    return parent != null
+        && parentStat != null
+        && parentStat.isDirectory()
+        && fs.resolveSymbolicLinks(parent).asFragment().equals(parent);
+  }
+
+  private static void prependRawTargetSegments(ArrayDeque<String> remaining, String rawTarget) {
+    if (rawTarget.endsWith("/")) {
+      remaining.addFirst(TRAILING_SLASH);
+    }
+    int end = rawTarget.length();
+    while (end > 0) {
+      while (end > 0 && rawTarget.charAt(end - 1) == '/') {
+        end--;
+      }
+      if (end == 0) {
+        break;
+      }
+      int start = end;
+      while (start > 0 && rawTarget.charAt(start - 1) != '/') {
+        start--;
+      }
+      remaining.addFirst(rawTarget.substring(start, end));
+      end = start;
     }
   }
 
@@ -609,48 +944,120 @@ public class FilesystemValueChecker {
       ImmutableSet<PathFragment> knownModifiedOutputFiles,
       Supplier<NavigableSet<PathFragment>> sortedKnownModifiedOutputFiles,
       OutputChecker outputChecker,
-      ModifiedOutputsReceiver modifiedOutputsReceiver)
+      ModifiedOutputsReceiver modifiedOutputsReceiver,
+      ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> directoryEntriesCache)
       throws InterruptedException {
     boolean isDirty = false;
     for (Map.Entry<Artifact, FileArtifactValue> entry : actionValue.getAllFileValues().entrySet()) {
       if (artifactIsDirtyWithDirectSystemCalls(
-          knownModifiedOutputFiles, outputChecker, entry, modifiedOutputsReceiver)) {
+          knownModifiedOutputFiles,
+          outputChecker,
+          entry,
+          modifiedOutputsReceiver,
+          directoryEntriesCache)) {
         isDirty = true;
       }
     }
 
     for (Map.Entry<Artifact, TreeArtifactValue> entry :
         actionValue.getAllTreeArtifactValues().entrySet()) {
+      Artifact treeArtifact = entry.getKey();
       TreeArtifactValue tree = entry.getValue();
 
-      for (Map.Entry<TreeFileArtifact, FileArtifactValue> childEntry :
-          tree.getChildValues().entrySet()) {
-        if (artifactIsDirtyWithDirectSystemCalls(
-            knownModifiedOutputFiles, outputChecker, childEntry, modifiedOutputsReceiver)) {
+      if (shouldCheckTreeArtifact(sortedKnownModifiedOutputFiles.get(), treeArtifact)) {
+        TreeScanResult scanResult = scanTreeArtifact(treeArtifact, tree, outputChecker);
+        if (!scanResult.allChildrenTrustedAbsent()) {
+          boolean canSkipAbsentChildStat =
+              scanResult.presentLocalChildren() != null
+                  && (scanResult.presentLocalChildren().isEmpty()
+                      || !treeArtifact
+                          .getPath()
+                          .getFileSystem()
+                          .mayBeCaseOrNormalizationInsensitive());
+          for (Map.Entry<TreeFileArtifact, FileArtifactValue> childEntry :
+              tree.getChildValues().entrySet()) {
+            TreeFileArtifact child = childEntry.getKey();
+            if (!shouldCheckFile(knownModifiedOutputFiles, child)) {
+              continue;
+            }
+            PathFragment relPath = child.getParentRelativePath();
+            if (scanResult.trustedDanglingChildren().contains(relPath)) {
+              continue;
+            }
+            if (canSkipAbsentChildStat && !scanResult.presentLocalChildren().contains(relPath)) {
+              FileArtifactValue childMetadata = childEntry.getValue();
+              boolean deletedAfterMaterialization =
+                  childMetadata.isRemote() && childMetadata.wasMaterializedAsToplevelOutput();
+              boolean isTrustedRemote =
+                  !deletedAfterMaterialization
+                      && childMetadata.isRemote()
+                      && outputChecker.shouldTrustMetadata(child, childMetadata);
+              if (!isTrustedRemote
+                  && FileArtifactValue.MISSING_FILE_MARKER.couldBeModifiedSince(childMetadata)) {
+                if (deletedAfterMaterialization) {
+                  childMetadata.setMaterializedAsToplevelOutput(false);
+                }
+                modifiedOutputsReceiver.reportModifiedOutputFile(/* maybeModifiedTime= */ -1, child);
+                isDirty = true;
+              }
+              continue;
+            }
+            if (artifactIsDirtyWithDirectSystemCalls(
+                knownModifiedOutputFiles,
+                outputChecker,
+                childEntry,
+                modifiedOutputsReceiver,
+                directoryEntriesCache)) {
+              isDirty = true;
+            }
+          }
+        }
+        isDirty =
+            isDirty
+                || tree.getArchivedRepresentation()
+                    .map(
+                        archivedRepresentation ->
+                            artifactIsDirtyWithDirectSystemCalls(
+                                knownModifiedOutputFiles,
+                                outputChecker,
+                                Maps.immutableEntry(
+                                    archivedRepresentation.archivedTreeFileArtifact(),
+                                    archivedRepresentation.archivedFileValue()),
+                                modifiedOutputsReceiver,
+                                directoryEntriesCache))
+                    .orElse(false);
+        if (scanResult.treeDirty()) {
+          // Count the changed directory as one "file".
+          modifiedOutputsReceiver.reportModifiedOutputFile(
+              getBestEffortModifiedTime(treeArtifact.getPath()), treeArtifact);
           isDirty = true;
         }
-      }
-      isDirty =
-          isDirty
-              || tree.getArchivedRepresentation()
-                  .map(
-                      archivedRepresentation ->
-                          artifactIsDirtyWithDirectSystemCalls(
-                              knownModifiedOutputFiles,
-                              outputChecker,
-                              Maps.immutableEntry(
-                                  archivedRepresentation.archivedTreeFileArtifact(),
-                                  archivedRepresentation.archivedFileValue()),
-                              modifiedOutputsReceiver))
-                  .orElse(false);
-
-      Artifact treeArtifact = entry.getKey();
-      if (shouldCheckTreeArtifact(sortedKnownModifiedOutputFiles.get(), treeArtifact)
-          && treeArtifactIsDirty(treeArtifact, entry.getValue())) {
-        // Count the changed directory as one "file".
-        modifiedOutputsReceiver.reportModifiedOutputFile(
-            getBestEffortModifiedTime(treeArtifact.getPath()), treeArtifact);
-        isDirty = true;
+      } else {
+        for (Map.Entry<TreeFileArtifact, FileArtifactValue> childEntry :
+            tree.getChildValues().entrySet()) {
+          if (artifactIsDirtyWithDirectSystemCalls(
+              knownModifiedOutputFiles,
+              outputChecker,
+              childEntry,
+              modifiedOutputsReceiver,
+              directoryEntriesCache)) {
+            isDirty = true;
+          }
+        }
+        isDirty =
+            isDirty
+                || tree.getArchivedRepresentation()
+                    .map(
+                        archivedRepresentation ->
+                            artifactIsDirtyWithDirectSystemCalls(
+                                knownModifiedOutputFiles,
+                                outputChecker,
+                                Maps.immutableEntry(
+                                    archivedRepresentation.archivedTreeFileArtifact(),
+                                    archivedRepresentation.archivedFileValue()),
+                                modifiedOutputsReceiver,
+                                directoryEntriesCache))
+                    .orElse(false);
       }
     }
 
