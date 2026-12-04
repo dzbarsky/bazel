@@ -41,6 +41,7 @@ public class CriticalPathComponent {
   private long startNanos;
   private long finishNanos = 0;
   private volatile boolean isRunning = false;
+  private boolean finalized = false;
 
   /** The longest aggregate runtime of this component and its critical path. */
   private long aggregatedElapsedTime = 0;
@@ -104,6 +105,18 @@ public class CriticalPathComponent {
    */
   public synchronized void finishActionExecution(
       long startNanos, long finishNanos, String finalizeReason) {
+    boolean unused = finishActionExecutionInternal(startNanos, finishNanos, finalizeReason);
+  }
+
+  /**
+   * Finishes action execution and returns {@code true} if this component had already been finalized
+   * previously and its timing state was updated (for example due to rewinding or a concurrent
+   * shared action finishing with a longer duration).
+   */
+  synchronized boolean finishActionExecutionInternal(
+      long startNanos, long finishNanos, String finalizeReason) {
+    boolean wasFinalized = this.finalized;
+    boolean updated = false;
     if (isRunning || finishNanos - startNanos > getElapsedTimeNanos()) {
       this.startNanos = startNanos;
       this.finishNanos = finishNanos;
@@ -112,6 +125,7 @@ public class CriticalPathComponent {
       // this component.
       aggregatedElapsedTime = Math.max(aggregatedElapsedTime, this.finishNanos - this.startNanos);
       isRunning = false;
+      updated = true;
       if (longestPhaseSpawnRunner == null && !finalizeReason.isEmpty()) {
         // This is probably not the best way to do it in face of getting called multiple times.
         longestPhaseSpawnRunner = RunnerDetails.of(finalizeReason, "");
@@ -119,12 +133,14 @@ public class CriticalPathComponent {
             (int) Duration.ofNanos(this.finishNanos - this.startNanos).toMillis();
       }
     }
+    this.finalized = true;
 
     // If the phaseMaxMetrics has Duration, then we want to aggregate it to the total.
     if (this.phaseMaxMetrics != null) {
       addSpawnMetrics(this.phaseMaxMetrics);
       this.phaseMaxMetrics = null;
     }
+    return wasFinalized && updated;
   }
 
   @SuppressWarnings("ReferenceEquality")
@@ -148,9 +164,13 @@ public class CriticalPathComponent {
    *   <li>A CriticalPathComponent has been created with discover inputs and beginning to execute.
    *   <li>An action was rewound and starts again.
    * </ol>
+   *
+   * @return {@code true} if this component had already been finalized previously (e.g., rewound and
+   *     re-started).
    */
-  void startRunning() {
+  synchronized boolean startRunning() {
     isRunning = true;
+    return finalized;
   }
 
   public boolean isRunning() {
@@ -323,6 +343,10 @@ public class CriticalPathComponent {
     return startNanos;
   }
 
+  long getFinishTimeNanos() {
+    return finishNanos;
+  }
+
   public long getStartTimeMillisSinceEpoch(NanosToMillisSinceEpochConverter converter) {
     return converter.toEpochMillis(startNanos);
   }
@@ -363,6 +387,10 @@ public class CriticalPathComponent {
    */
   Duration getAggregatedElapsedTime() {
     return Duration.ofNanos(aggregatedElapsedTime);
+  }
+
+  long getAggregatedElapsedTimeNanos() {
+    return aggregatedElapsedTime;
   }
 
   /**

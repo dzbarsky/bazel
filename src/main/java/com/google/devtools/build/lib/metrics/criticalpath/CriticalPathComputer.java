@@ -37,11 +37,13 @@ import com.google.devtools.build.lib.actions.DiscoveredInputsEvent;
 import com.google.devtools.build.lib.actions.SpawnExecutedEvent;
 import com.google.devtools.build.lib.actions.SpawnMetrics;
 import com.google.devtools.build.lib.actions.SpawnResult;
+import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.skyframe.ActionTemplateExpansionValue.ActionTemplateExpansionKey;
 import com.google.devtools.build.lib.skyframe.rewinding.ActionRewoundEvent;
 import com.google.devtools.build.skyframe.WalkableGraph;
 import java.time.Duration;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -68,20 +70,33 @@ public class CriticalPathComputer {
   private static final int LARGEST_INPUT_SIZE_COMPONENTS_SIZE = 20;
   private static final int LARGEST_INPUT_COUNT_COMPONENTS_SIZE = 20;
 
-  /** Selects and returns the longer of two components (the first may be {@code null}). */
+  /** Selects and returns the longer of two components (either may be {@code null}). */
   private static final BinaryOperator<CriticalPathComponent> SELECT_LONGER_COMPONENT =
-      (a, b) -> {
-        if (a == null) {
-          return b;
-        }
-        if (b == null) {
-          return a;
-        }
-        return a.getAggregatedElapsedTime().compareTo(b.getAggregatedElapsedTime()) < 0 ? b : a;
-      };
+      CriticalPathComputer::selectLongerComponent;
+
+  private static CriticalPathComponent selectLongerComponent(
+      @Nullable CriticalPathComponent a, @Nullable CriticalPathComponent b) {
+    if (a == null) {
+      return b;
+    }
+    if (b == null) {
+      return a;
+    }
+    return a.getAggregatedElapsedTimeNanos() < b.getAggregatedElapsedTimeNanos() ? b : a;
+  }
+
+  // Sentinel stored in nestedSetToLongestComponent when a NestedSet subgraph has no completed
+  // dependency components.
+  private static final Object NO_COMPONENT = new Object();
 
   // outputArtifactToComponent is accessed from multiple event handlers.
   private final ConcurrentMap<Artifact, CriticalPathComponent> outputArtifactToComponent =
+      new ConcurrentHashMap<>();
+
+  // Memoizes the longest non-running CriticalPathComponent reachable from each NestedSet.Node
+  // (directly or via an artifact's parent chain), or NO_COMPONENT when none exists. Swapped to a
+  // fresh map whenever an already-finalized component or template parent mapping changes.
+  private volatile ConcurrentHashMap<NestedSet.Node, Object> nestedSetToLongestComponent =
       new ConcurrentHashMap<>();
   private final ActionKeyContext actionKeyContext;
   @Nullable private final WalkableGraph graph;
@@ -236,7 +251,9 @@ public class CriticalPathComputer {
   @AllowConcurrentEvents
   public void actionStarted(ActionStartedEvent event) throws InterruptedException {
     Action action = event.getAction();
-    tryAddComponent(createComponent(action, event.getNanoTimeStart())).startRunning();
+    if (tryAddComponent(createComponent(action, event.getNanoTimeStart())).startRunning()) {
+      invalidateNestedSetCache();
+    }
   }
 
   /**
@@ -319,7 +336,7 @@ public class CriticalPathComputer {
   @Subscribe
   @AllowConcurrentEvents
   public void actionChangePruned(ActionChangePrunedEvent event) throws InterruptedException {
-    if (graph == null) {
+    if (graph == null || outputArtifactToComponent.isEmpty()) {
       return;
     }
 
@@ -347,6 +364,11 @@ public class CriticalPathComputer {
         event.getRelativeActionStartTimeNanos(),
         event.getRelativeActionFinishTimeNanos(),
         "action rewound");
+    invalidateNestedSetCache();
+  }
+
+  private void invalidateNestedSetCache() {
+    nestedSetToLongestComponent = new ConcurrentHashMap<>();
   }
 
   /** Maximum critical path component found during the build. */
@@ -360,18 +382,18 @@ public class CriticalPathComputer {
       Action action,
       CriticalPathComponent component,
       String finalizeReason) {
-    for (Artifact input : action.getInputs().toList()) {
-      addArtifactDependency(component, input, finishTimeNanos);
-    }
+    addInputDependencies(component, action.getInputs(), finishTimeNanos);
     if (Duration.ofNanos(finishTimeNanos - startTimeNanos).compareTo(Duration.ofMillis(-5)) < 0) {
       // See note in {@link Clock#nanoTime} about non increasing subsequent #nanoTime calls.
       logger.atWarning().withStackTrace(StackSize.MEDIUM).log(
           "Negative duration time for [%s] %s with start: %s, finish: %s.",
           action.getMnemonic(), action.getPrimaryOutput(), startTimeNanos, finishTimeNanos);
     }
-    component.finishActionExecution(startTimeNanos, finishTimeNanos, finalizeReason);
+    boolean updatedPreviouslyFinalized =
+        component.finishActionExecutionInternal(startTimeNanos, finishTimeNanos, finalizeReason);
     maxCriticalPath.accumulateAndGet(component, SELECT_LONGER_COMPONENT);
 
+    boolean parentUpdated = false;
     if (isTemplateExpansionAction(action)) {
       for (Artifact output : action.getOutputs()) {
         if ((output instanceof TreeFileArtifact treeFileArtifact
@@ -380,17 +402,137 @@ public class CriticalPathComputer {
           // If this action generates a template expansion TreeFileArtifact or sub-TreeArtifact,
           // the parent TreeArtifact is an output of action template expansion, and is not a direct
           // output of an action. As such, we need to keep track of the longest critical path of
-          // this
-          // parent TreeArtifact by updating the longest component for all whenever a template
-          // action
-          // completes.
+          // this parent TreeArtifact by updating the longest component for all whenever a template
+          // action completes.
           Artifact parent = output.getParent();
           while (parent != null) {
-            outputArtifactToComponent.merge(parent, component, SELECT_LONGER_COMPONENT);
+            CriticalPathComponent previous = outputArtifactToComponent.get(parent);
+            CriticalPathComponent merged =
+                outputArtifactToComponent.merge(parent, component, SELECT_LONGER_COMPONENT);
+            if (merged != previous) {
+              parentUpdated = true;
+            }
             parent = parent.hasParent() ? parent.getParent() : null;
           }
         }
       }
+    }
+    if (updatedPreviouslyFinalized || parentUpdated) {
+      invalidateNestedSetCache();
+    }
+  }
+
+  private void addInputDependencies(
+      CriticalPathComponent component, NestedSet<Artifact> inputs, long finishTimeNanos) {
+    if (inputs.isEmpty()) {
+      return;
+    }
+    if (inputs.isSingleton()) {
+      addArtifactDependency(component, inputs.getSingleton(), finishTimeNanos);
+      return;
+    }
+    ConcurrentHashMap<NestedSet.Node, Object> cache = nestedSetToLongestComponent;
+    CriticalPathComponent longest =
+        findLongestComponent(inputs, cache, /* anyRunningDep= */ new boolean[1]);
+    if (longest == null) {
+      return;
+    }
+    // CriticalPathComponent#addDepInfo subtracts max(0, dep.finishNanos - component.startNanos).
+    // When the dependency with maximum aggregatedElapsedTime has zero overlap penalty, no other
+    // dependency in the subgraph can yield a strictly larger aggregated elapsed time.
+    if (longest.getFinishTimeNanos() <= component.getStartTimeNanos()) {
+      component.addDepInfo(longest, finishTimeNanos);
+      return;
+    }
+    // Rare overlap case: fall back to a DAG walk for this action so every dependency is scored
+    // with its exact overlap adjustment.
+    addInputDependenciesUnmemoized(component, inputs, finishTimeNanos, new HashSet<>());
+  }
+
+  @Nullable
+  private CriticalPathComponent findLongestComponent(
+      NestedSet<Artifact> inputs,
+      ConcurrentHashMap<NestedSet.Node, Object> cache,
+      boolean[] anyRunningDep) {
+    NestedSet.Node node = inputs.toNode();
+    Object cached = cache.get(node);
+    if (cached == NO_COMPONENT) {
+      return null;
+    }
+    if (cached instanceof CriticalPathComponent comp) {
+      if (!comp.isRunning()) {
+        return comp;
+      }
+      anyRunningDep[0] = true;
+    }
+
+    boolean prevRunning = anyRunningDep[0];
+    anyRunningDep[0] = false;
+
+    CriticalPathComponent longest = null;
+    for (Artifact leaf : inputs.getLeaves()) {
+      CriticalPathComponent leafLongest = findLongestArtifactComponent(leaf, anyRunningDep);
+      if (leafLongest != null) {
+        longest = selectLongerComponent(longest, leafLongest);
+      }
+    }
+    for (NestedSet<Artifact> nonLeaf : inputs.getNonLeaves()) {
+      CriticalPathComponent childLongest = findLongestComponent(nonLeaf, cache, anyRunningDep);
+      if (childLongest != null) {
+        longest = selectLongerComponent(longest, childLongest);
+      }
+    }
+
+    boolean subtreeHasRunning = anyRunningDep[0];
+    if (!subtreeHasRunning) {
+      cache.putIfAbsent(node, longest != null ? longest : NO_COMPONENT);
+    }
+    anyRunningDep[0] = prevRunning || subtreeHasRunning;
+    return longest;
+  }
+
+  @Nullable
+  private CriticalPathComponent findLongestArtifactComponent(
+      Artifact input, boolean[] anyRunningDep) {
+    CriticalPathComponent longest = null;
+    CriticalPathComponent depComponent = outputArtifactToComponent.get(input);
+    if (depComponent != null) {
+      if (depComponent.isRunning()) {
+        anyRunningDep[0] = true;
+      } else {
+        longest = depComponent;
+      }
+    }
+    if (input.hasParent()) {
+      Artifact parent = input.getParent();
+      while (parent != null) {
+        CriticalPathComponent parentComponent = outputArtifactToComponent.get(parent);
+        if (parentComponent != null) {
+          if (parentComponent.isRunning()) {
+            anyRunningDep[0] = true;
+          } else {
+            longest = selectLongerComponent(longest, parentComponent);
+          }
+        }
+        parent = parent.hasParent() ? parent.getParent() : null;
+      }
+    }
+    return longest;
+  }
+
+  private void addInputDependenciesUnmemoized(
+      CriticalPathComponent component,
+      NestedSet<Artifact> inputs,
+      long finishTimeNanos,
+      HashSet<NestedSet.Node> visited) {
+    if (!visited.add(inputs.toNode())) {
+      return;
+    }
+    for (Artifact leaf : inputs.getLeaves()) {
+      addArtifactDependency(component, leaf, finishTimeNanos);
+    }
+    for (NestedSet<Artifact> nonLeaf : inputs.getNonLeaves()) {
+      addInputDependenciesUnmemoized(component, nonLeaf, finishTimeNanos, visited);
     }
   }
 
