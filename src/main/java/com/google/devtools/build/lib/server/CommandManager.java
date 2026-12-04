@@ -22,11 +22,13 @@ import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.server.CommandProtos.CancelRequest;
 import com.google.devtools.build.lib.server.CommandProtos.TerminalSizeRequest;
 import com.google.devtools.build.lib.util.ThreadUtils;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
@@ -148,54 +150,75 @@ class CommandManager {
     }
   }
 
+  private enum CommandType {
+    ADMINISTRATIVE,
+    RUN,
+    PREEMPTIBLE_RUN
+  }
+
   RunningCommand createCommand() {
-    RunningCommand command = new RunningCommand(/* preemptible= */ false, /* runCommand= */ false);
-    registerCommand(command);
-    return command;
+    return registerCommand(CommandType.ADMINISTRATIVE, /* forcePreempt= */ false);
   }
 
   RunningCommand createRunCommand(boolean preemptible, boolean forcePreempt) {
-    RunningCommand command = new RunningCommand(preemptible, /* runCommand= */ true);
-    ImmutableSet<String> commandsToInterrupt;
+    return registerCommand(
+        preemptible ? CommandType.PREEMPTIBLE_RUN : CommandType.RUN, forcePreempt);
+  }
+
+  private RunningCommand registerCommand(CommandType type, boolean forcePreempt) {
+    RunningCommand command = new RunningCommand(type);
     synchronized (runningCommandsMap) {
-      ImmutableSet.Builder<String> commandsToInterruptBuilder = new ImmutableSet.Builder<>();
-      for (RunningCommand runningCommand : runningCommandsMap.values()) {
-        if (runningCommand.isRunCommand()
-            && (forcePreempt || runningCommand.isPreemptible())) {
-          runningCommand.thread.interrupt();
-          commandsToInterruptBuilder.add(runningCommand.id);
-        }
+      if (type != CommandType.ADMINISTRATIVE) {
+        interruptRunCommands(forcePreempt);
       }
-      commandsToInterrupt = commandsToInterruptBuilder.build();
-      registerCommandLocked(command);
+      if (runningCommandsMap.isEmpty()) {
+        busy();
+      }
+      runningCommandsMap.put(command.id, command);
+      commandCounter++;
+      changeCounter++;
+      runningCommandsMap.notifyAll();
     }
-    if (!commandsToInterrupt.isEmpty()) {
-      startSlowInterruptWatcher(commandsToInterrupt);
-    }
-    logCommandStarted(command);
+    logger.atInfo().log("Starting command %s on thread %s", command.id, command.thread.getName());
     return command;
   }
 
-  private void registerCommand(RunningCommand command) {
-    synchronized (runningCommandsMap) {
-      registerCommandLocked(command);
-    }
-    logCommandStarted(command);
-  }
-
   @GuardedBy("runningCommandsMap")
-  private void registerCommandLocked(RunningCommand command) {
-    if (runningCommandsMap.isEmpty()) {
-      busy();
+  private ImmutableSet<String> interruptRunCommands(boolean forcePreempt) {
+    ImmutableSet.Builder<String> interrupted = ImmutableSet.builder();
+    for (RunningCommand command : runningCommandsMap.values()) {
+      if (command.type == CommandType.PREEMPTIBLE_RUN
+          || (forcePreempt && command.type == CommandType.RUN)) {
+        command.thread.interrupt();
+        interrupted.add(command.id);
+      }
     }
-    runningCommandsMap.put(command.id, command);
-    commandCounter++;
-    changeCounter++;
-    runningCommandsMap.notify();
+    ImmutableSet<String> ids = interrupted.build();
+    startSlowInterruptWatcher(ids);
+    return ids;
   }
 
-  private static void logCommandStarted(RunningCommand command) {
-    logger.atInfo().log("Starting command %s on thread %s", command.id, command.thread.getName());
+  /** Interrupts the current Run requests and waits up to {@code timeout} for them to close. */
+  boolean preemptRunCommands(Duration timeout) {
+    try (RunningCommand cancelCommand = createCommand()) {
+      synchronized (runningCommandsMap) {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        ImmutableSet<String> ids = interruptRunCommands(/* forcePreempt= */ true);
+        while (!Collections.disjoint(ids, runningCommandsMap.keySet())) {
+          long remaining = deadline - System.nanoTime();
+          if (remaining <= 0) {
+            return false;
+          }
+          try {
+            TimeUnit.NANOSECONDS.timedWait(runningCommandsMap, remaining);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+          }
+        }
+        return true;
+      }
+    }
   }
 
   /**
@@ -273,16 +296,14 @@ class CommandManager {
   final class RunningCommand implements AutoCloseable {
     private final Thread thread;
     private final String id;
-    private final boolean preemptible;
+    private final CommandType type;
     private final TerminalSizeMonitor terminalSizeMonitor = new TerminalSizeMonitor();
-    private final boolean runCommand;
     private Optional<ImmutableList<IdleTask>> idleTasks = Optional.empty();
 
-    private RunningCommand(boolean preemptible, boolean runCommand) {
+    private RunningCommand(CommandType type) {
       thread = Thread.currentThread();
       id = UUID.randomUUID().toString();
-      this.preemptible = preemptible;
-      this.runCommand = runCommand;
+      this.type = type;
     }
 
     @Override
@@ -293,7 +314,7 @@ class CommandManager {
           idle(idleTasks);
         }
         changeCounter++;
-        runningCommandsMap.notify();
+        runningCommandsMap.notifyAll();
       }
 
       logger.atInfo().log("Finished command %s on thread %s", id, thread.getName());
@@ -303,16 +324,8 @@ class CommandManager {
       return id;
     }
 
-    boolean isPreemptible() {
-      return preemptible;
-    }
-
     TerminalSizeMonitor getTerminalSizeMonitor() {
       return terminalSizeMonitor;
-    }
-
-    boolean isRunCommand() {
-      return runCommand;
     }
 
     /**

@@ -51,6 +51,7 @@ import com.google.protobuf.BytesValue;
 import com.google.protobuf.Int32Value;
 import com.google.protobuf.StringValue;
 import io.grpc.Server;
+import io.grpc.StatusRuntimeException;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
@@ -616,6 +617,16 @@ public final class CommandServerTest {
 
   @Test
   public void testCancel() throws Exception {
+    checkCancel(/* preemptAll= */ false);
+  }
+
+  @Test
+  public void testPreemptAll() throws Exception {
+    checkCancel(/* preemptAll= */ true);
+  }
+
+  private void checkCancel(boolean preemptAll) throws Exception {
+    CountDownLatch interrupted = new CountDownLatch(1);
     CommandDispatcher dispatcher =
         new CommandDispatcher() {
           @Override
@@ -633,7 +644,12 @@ public final class CommandServerTest {
               CommandExtensionReporter commandExtensionReporter)
               throws InterruptedException {
             synchronized (this) {
-              this.wait();
+              try {
+                this.wait();
+              } catch (InterruptedException e) {
+                interrupted.countDown();
+                throw e;
+              }
             }
             // Interruption expected before this is reached.
             throw new IllegalStateException();
@@ -672,24 +688,24 @@ public final class CommandServerTest {
     // Wait until we've got the command id.
     gotCommandId.await();
 
-    CountDownLatch cancelRequestComplete = new CountDownLatch(1);
-    CancelRequest cancelRequest =
-        CancelRequest.newBuilder().setCookie(REQUEST_COOKIE).setCommandId(commandId.get()).build();
-    stub.cancel(
-        cancelRequest,
-        new StreamObserver<CancelResponse>() {
-          @Override
-          public void onNext(CancelResponse value) {}
-
-          @Override
-          public void onError(Throwable t) {}
-
-          @Override
-          public void onCompleted() {
-            cancelRequestComplete.countDown();
-          }
-        });
-    cancelRequestComplete.await();
+    var cancelStub =
+        CommandServerGrpc.newBlockingStub(stub.getChannel()).withDeadlineAfter(10, SECONDS);
+    CancelRequest.Builder request = CancelRequest.newBuilder();
+    if (preemptAll) {
+      request.setPreemptAll(true);
+      assertThrows(
+          StatusRuntimeException.class,
+          () -> cancelStub.cancel(request.setCookie("bad-cookie").build()));
+      assertThat(interrupted.getCount()).isEqualTo(1);
+    } else {
+      request.setCommandId(commandId.get());
+    }
+    assertThat(cancelStub.cancel(request.setCookie(REQUEST_COOKIE).build()))
+        .isEqualTo(
+            CancelResponse.newBuilder()
+                .setCookie(RESPONSE_COOKIE)
+                .setAllRunCommandsStopped(preemptAll)
+                .build());
     gotSecondResponse.await();
     server.shutdown();
     server.awaitTermination();

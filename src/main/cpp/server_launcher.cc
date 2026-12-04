@@ -750,6 +750,9 @@ StartupOptions* SetupAndParseOptions(int argc, const char* const* argv,
                     max_import_depth);
   StartupOptions* startup_options = option_processor->GetParsedStartupOptions();
   startup_options->MaybeLogStartupOptionWarnings();
+  if (startup_options->force_preempt) {
+    startup_options->block_for_lock_timeout = absl::InfiniteDuration();
+  }
 
   if (startup_options->client_debug) {
     SetDebugLog(blaze_util::LOGGINGDETAIL_DEBUG);
