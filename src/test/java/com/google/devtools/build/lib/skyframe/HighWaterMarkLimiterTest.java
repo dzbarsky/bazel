@@ -18,6 +18,10 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.truth.Truth;
+import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.runtime.MemoryPressure.MemoryPressureStats;
 import com.google.devtools.build.lib.runtime.MemoryPressureEvent;
 import com.google.devtools.build.lib.runtime.MemoryPressureOptions;
@@ -180,6 +184,43 @@ public final class HighWaterMarkLimiterTest {
     verify(skyframeExecutor, never()).dropUnnecessaryTemporarySkyframeState();
     verify(syscallCache, never()).clear();
     assertStats(underTest, MemoryPressureStats.newBuilder().setMinorGcDrops(0).setFullGcDrops(0));
+  }
+
+  @Test
+  public void testHandle_clearsNestedSetFlattenedListCacheOnDrop() {
+    NestedSet<String> ab = NestedSetBuilder.<String>stableOrder().add("a").add("b").build();
+    NestedSet<String> bc = NestedSetBuilder.<String>stableOrder().add("b").add("c").build();
+    NestedSet<String> nested =
+        NestedSetBuilder.<String>stableOrder().addTransitive(ab).addTransitive(bc).build();
+
+    ImmutableList<String> first = nested.toList();
+    Truth.assertThat(nested.toList()).isSameInstanceAs(first);
+
+    HighWaterMarkLimiter underTest =
+        new HighWaterMarkLimiter(
+            skyframeExecutor,
+            syscallCache,
+            createOptions(
+                /* threshold= */ 90,
+                /* minorGcDropLimit= */ Integer.MAX_VALUE,
+                /* fullGcDropLimit= */ Integer.MAX_VALUE));
+
+    // Below threshold should not clear the flattened list cache.
+    underTest.handle(
+        MemoryPressureEvent.newBuilder()
+            .setWasManualGc(false)
+            .setWasFullGc(false)
+            .setTenuredSpaceMaxBytes(100L)
+            .setTenuredSpaceUsedBytes(80L)
+            .setDuration(Duration.ofMillis(42L))
+            .build());
+    Truth.assertThat(nested.toList()).isSameInstanceAs(first);
+
+    // Above threshold should clear the flattened list cache.
+    underTest.handle(MINOR);
+    ImmutableList<String> second = nested.toList();
+    Truth.assertThat(second).isEqualTo(first);
+    Truth.assertThat(second).isNotSameInstanceAs(first);
   }
 
   private static MemoryPressureOptions createOptions(

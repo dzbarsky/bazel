@@ -145,6 +145,16 @@ public final class RunfilesArtifactValue implements RichArtifactData {
     return Iterables.concat(files, trees, filesets);
   }
 
+  /** Returns the number of file artifacts that this runfiles artifact expands to. */
+  public int getNumFiles() {
+    return files.size();
+  }
+
+  /** Returns the number of tree artifacts that this runfiles artifact expands to. */
+  public int getNumTrees() {
+    return trees.size();
+  }
+
   /** Visits the file artifacts that this runfiles artifact expands to, together with their data. */
   public void forEachFile(RunfilesConsumer<FileArtifactValue> consumer) {
     for (int i = 0; i < files.size(); i++) {

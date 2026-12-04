@@ -453,6 +453,60 @@ public final class ActionInputMapTest {
   }
 
   @Test
+  public void ensureCapacity_growsAndPreservesExistingEntries() {
+    put("/initial/a", 1);
+    put("/initial/b", 2);
+    assertThat(map.sizeForDebugging()).isEqualTo(2);
+
+    map.ensureCapacity(5000);
+
+    // Existing entries remain accessible and duplicates are still ignored.
+    assertThat(map.sizeForDebugging()).isEqualTo(2);
+    assertContains("/initial/a", 1);
+    assertContains("/initial/b", 2);
+    put("/initial/a", 999);
+    assertThat(map.sizeForDebugging()).isEqualTo(2);
+    assertContains("/initial/a", 1);
+
+    for (int i = 0; i < 4998; i++) {
+      put("/discovered/header_" + i + ".h", i + 10);
+    }
+    assertThat(map.sizeForDebugging()).isEqualTo(5000);
+    assertContains("/initial/a", 1);
+    assertContains("/initial/b", 2);
+    for (int i = 0; i < 4998; i++) {
+      assertContains("/discovered/header_" + i + ".h", i + 10);
+    }
+  }
+
+  @Test
+  public void ensureCapacity_smallAndIncrementalCalls_preserveEntries() {
+    map.ensureCapacity(-1);
+    map.ensureCapacity(0);
+    map.ensureCapacity(1);
+
+    for (int i = 0; i < 100; i++) {
+      map.ensureCapacity(i + 1);
+      put("/inc/file_" + i, i);
+    }
+    // Shrinking / no-op requests must not lose entries.
+    map.ensureCapacity(1);
+    map.ensureCapacity(50);
+    map.ensureAdditionalCapacity(-5);
+    map.ensureAdditionalCapacity(0);
+    map.ensureAdditionalCapacity(50);
+
+    for (int i = 100; i < 150; i++) {
+      put("/inc/file_" + i, i);
+    }
+
+    assertThat(map.sizeForDebugging()).isEqualTo(150);
+    for (int i = 0; i < 150; i++) {
+      assertContains("/inc/file_" + i, i);
+    }
+  }
+
+  @Test
   public void stress() {
     ArrayList<TestEntry> data = new ArrayList<>();
     {

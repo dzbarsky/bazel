@@ -92,7 +92,7 @@ public final class ActionInputMap implements InputMetadataProvider {
 
   public ActionInputMap(int sizeHint) {
     sizeHint = Math.max(1, sizeHint);
-    int tableSize = Integer.highestOneBit(sizeHint) << 1;
+    int tableSize = tableSizeFor(sizeHint);
     size = 0;
 
     table = new int[tableSize];
@@ -101,6 +101,13 @@ public final class ActionInputMap implements InputMetadataProvider {
     next = new int[sizeHint];
     keys = new ActionInput[sizeHint];
     values = new Object[sizeHint];
+  }
+
+  private static int tableSizeFor(int capacity) {
+    if (capacity >= (1 << 30)) {
+      return 1 << 30;
+    }
+    return Integer.highestOneBit(Math.max(1, capacity)) << 1;
   }
 
   private int getIndex(ActionInput input) {
@@ -464,16 +471,47 @@ public final class ActionInputMap implements InputMetadataProvider {
     runfilesTrees.clear();
   }
 
+  /**
+   * Ensures that this map can hold at least {@code minCapacity} entries without reallocating its
+   * backing arrays or rehashing the bucket table.
+   */
+  public void ensureCapacity(int minCapacity) {
+    if (minCapacity <= keys.length) {
+      return;
+    }
+    int doubled = keys.length >= (Integer.MAX_VALUE / 2) ? Integer.MAX_VALUE : keys.length * 2;
+    grow(Math.max(minCapacity, doubled));
+  }
+
+  /**
+   * Ensures that this map can hold {@code additionalCapacity} more entries beyond its current size
+   * without reallocating its backing arrays or rehashing the bucket table.
+   */
+  public void ensureAdditionalCapacity(int additionalCapacity) {
+    if (additionalCapacity <= 0) {
+      return;
+    }
+    long required = (long) size + additionalCapacity;
+    ensureCapacity(required >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) required);
+  }
+
   private void resize() {
+    int newCapacity =
+        keys.length >= (Integer.MAX_VALUE / 2) ? Integer.MAX_VALUE : keys.length * 2;
+    grow(newCapacity);
+  }
+
+  private void grow(int newCapacity) {
     // Resize the data containers.
-    keys = Arrays.copyOf(keys, size * 2);
-    values = Arrays.copyOf(values, size * 2);
-    next = Arrays.copyOf(next, size * 2);
+    keys = Arrays.copyOf(keys, newCapacity);
+    values = Arrays.copyOf(values, newCapacity);
+    next = Arrays.copyOf(next, newCapacity);
 
     // Resize and recreate the table and links if necessary. We can take shortcuts here as we know
     // there are no duplicate keys.
-    if (table.length < size * 2) {
-      table = new int[table.length * 2];
+    int newTableSize = tableSizeFor(newCapacity);
+    if (newTableSize > table.length) {
+      table = new int[newTableSize];
       Arrays.fill(table, -1);
       for (int i = 0; i < size; i++) {
         int index = keys[i].getExecPath().hashCode() & (table.length - 1);
