@@ -1045,4 +1045,54 @@ EOF
   done
 }
 
+function test_workspace_status_files_keep_their_exec_paths() {
+  local -r pkg="${FUNCNAME[0]}"
+  mkdir -p "$pkg"
+  cat > "$pkg/defs.bzl" <<'EOF'
+def _read_status_impl(ctx):
+    data = ctx.actions.declare_file(ctx.label.name + ".data")
+    ctx.actions.write(data, "generated input\n")
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    inputs = [ctx.version_file, data]
+    if ctx.attr.include_stable:
+        inputs.append(ctx.info_file)
+    args = ctx.actions.args()
+    args.add(out)
+    args.add_all(inputs)
+    ctx.actions.run_shell(
+        inputs = inputs,
+        outputs = [out],
+        arguments = [args],
+        command = 'out="$1"; shift; printf "%s\\n" "$@" > "$out"; cat "$@" >> "$out"',
+        execution_requirements = {"supports-path-mapping": "1"},
+    )
+    return DefaultInfo(files = depset([out]))
+
+read_status = rule(
+    implementation = _read_status_impl,
+    attrs = {"include_stable": attr.bool()},
+)
+EOF
+  cat > "$pkg/BUILD" <<'EOF'
+load(":defs.bzl", "read_status")
+
+read_status(name = "volatile_only")
+read_status(name = "both_status_files", include_stable = True)
+EOF
+
+  bazel build --spawn_strategy=sandboxed "//$pkg:all" &> "$TEST_log" \
+    || fail "Build failed"
+  local output_path
+  output_path=$(bazel info output_path)
+  local -r output_root="${output_path##*/}"
+  local name
+  for name in volatile_only both_status_files; do
+    local result="$bazel_bin/$pkg/$name.out"
+    assert_contains "^$output_root/volatile-status\\.txt$" "$result"
+    assert_contains "^$output_root/cfg/bin/$pkg/$name\\.data$" "$result"
+    assert_contains "^generated input$" "$result"
+  done
+  assert_contains "^$output_root/stable-status\\.txt$" "$bazel_bin/$pkg/both_status_files.out"
+}
+
 run_suite "Tests stripping config prefixes from output paths for better action caching"
