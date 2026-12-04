@@ -14,8 +14,6 @@
 
 package com.google.devtools.build.lib.analysis.actions;
 
-import static com.google.common.base.Preconditions.checkElementIndex;
-
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
@@ -191,8 +189,9 @@ public final class StrippingPathMapper implements PathMapper {
   @Override
   public int computeExecPathLengthDiff(DerivedArtifact artifact) {
     PathFragment execPath = artifact.getExecPath();
-    int configIndex = getConfigSegmentIndex(execPath);
-    return execPath.getSegment(configIndex).length() - FIXED_CONFIG_SEGMENT.length();
+    int configStart = getConfigSegmentStart(execPath);
+    int configEnd = getConfigSegmentEnd(execPath, configStart);
+    return configEnd < 0 ? 0 : configEnd - configStart - FIXED_CONFIG_SEGMENT.length();
   }
 
   @Override
@@ -373,28 +372,24 @@ public final class StrippingPathMapper implements PathMapper {
   }
 
   /**
-   * Returns whether the given execution path belongs to an archived tree artifact.
-   *
-   * <p>Archived tree artifacts are compressed directory outputs stored in zip format that prepend a
-   * virtual directory prefix segment {@value #ARCHIVED_TREE_ARTIFACTS_SEGMENT} immediately after
-   * the output root (e.g., {@code bazel-out/:archived_tree_artifacts/k8-fastbuild/...}).
+   * Returns the start offset of a potential configuration segment, or -1 if there is no segment
+   * after the output root. Archived tree artifacts have a virtual directory before the segment.
    */
-  private static boolean isArchivedTreeArtifactPath(PathFragment execPath) {
+  private static int getConfigSegmentStart(PathFragment execPath) {
     String path = execPath.getPathString();
-    int firstSeparator = path.indexOf('/', execPath.getDriveStrLength());
-    return firstSeparator >= 0
-        && path.startsWith(ARCHIVED_TREE_ARTIFACTS_SEGMENT + "/", firstSeparator + 1);
+    int rootEnd = path.indexOf('/', execPath.getDriveStrLength());
+    if (rootEnd < 0) {
+      return -1;
+    }
+    int start = rootEnd + 1;
+    return path.startsWith(ARCHIVED_TREE_ARTIFACTS_SEGMENT + "/", start)
+        ? start + ARCHIVED_TREE_ARTIFACTS_SEGMENT.length() + 1
+        : start;
   }
 
-  /**
-   * Returns the segment index inside the execution path where the configuration prefix is located.
-   *
-   * <p>For standard output artifacts, the configuration segment is at index 1 (e.g. {@code
-   * bazel-out/k8-fastbuild/bin/...}). For archived tree artifacts, the configuration segment is
-   * shifted to index 2 due to the injected virtual prefix directory.
-   */
-  private static int getConfigSegmentIndex(PathFragment execPath) {
-    return isArchivedTreeArtifactPath(execPath) ? 2 : 1;
+  private static int getConfigSegmentEnd(PathFragment execPath, int start) {
+    // Workspace status files live directly under the output root without a config segment.
+    return start < 0 ? -1 : execPath.getPathString().indexOf('/', start);
   }
 
   /**
@@ -421,10 +416,13 @@ public final class StrippingPathMapper implements PathMapper {
         continue;
       }
       PathFragment execPath = input.getExecPath();
-      int configIndex = getConfigSegmentIndex(execPath);
-      // Extract root-relative path after the configuration segment.
+      int configEnd = getConfigSegmentEnd(execPath, getConfigSegmentStart(execPath));
+      if (configEnd < 0) {
+        continue;
+      }
       // For "bazel-out/k8-fastbuild/bin/foo/bar", get "bin/foo/bar".
-      PathFragment rootRelativePath = execPath.subFragment(configIndex + 1);
+      PathFragment rootRelativePath =
+          PathFragment.createAlreadyNormalized(execPath.getPathString().substring(configEnd + 1));
       ActionInput previous = rootRelativePaths.computeIfAbsent(rootRelativePath, k -> input);
       if (!previous.equals(input) && !haveSameDigest(previous, input, inputMetadataProvider)) {
         return false;
@@ -458,13 +456,10 @@ public final class StrippingPathMapper implements PathMapper {
 
   private static PathFragment strip(PathFragment execPath) {
     String path = execPath.getPathString();
-    int start = checkElementIndex(path.indexOf('/'), path.length()) + 1;
-    if (isArchivedTreeArtifactPath(execPath)) {
-      start = path.indexOf('/', start) + 1;
-    }
-    int end = path.indexOf('/', start);
+    int start = getConfigSegmentStart(execPath);
+    int end = getConfigSegmentEnd(execPath, start);
     if (end < 0) {
-      end = path.length();
+      return execPath;
     }
     // Execution paths are relative; replacing one segment preserves their normalized form.
     return PathFragment.createAlreadyNormalized(
