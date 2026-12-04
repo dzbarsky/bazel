@@ -299,7 +299,7 @@ genrule(
     getSkyframeExecutor().resetEvaluator();
     assertDownloadSuccess("//queries:report");
     assertThat(
-            getCommandEnvironment().getRemoteAnalysisCachingEventListener().getCacheHits().stream()
+            getSkycacheListener().getCacheHits().stream()
                 .filter(key -> key instanceof ActionLookupKey)
                 .map(key -> ((ActionLookupKey) key).getLabel()))
         .contains(parseCanonicalUnchecked("//scope:inner"));
@@ -359,7 +359,7 @@ genrule(
     getSkyframeExecutor().resetEvaluator();
     assertDownloadSuccess("//queries:forward", "//queries:reverse");
     assertThat(
-            getCommandEnvironment().getRemoteAnalysisCachingEventListener().getCacheHits().stream()
+            getSkycacheListener().getCacheHits().stream()
                 .map(key -> key.functionName()))
         .contains(SkyFunctions.ASPECT);
     assertThat(readContentAsByteArray(getArtifacts("//queries:forward").iterator().next()))
@@ -373,7 +373,7 @@ genrule(
     getSkyframeExecutor().resetEvaluator();
     assertDownloadSuccess("//queries:forward", "//queries:reverse");
     assertThat(
-            getCommandEnvironment().getRemoteAnalysisCachingEventListener().getCacheHits().stream()
+            getSkycacheListener().getCacheHits().stream()
                 .filter(key -> key instanceof ActionLookupKey)
                 .map(key -> ((ActionLookupKey) key).getLabel()))
         .containsAtLeast(
