@@ -245,6 +245,78 @@ public final class DirtinessCheckerUtilsTest {
     assertThat(underTest.getMaxTransitiveSourceVersionForNewValue(key, value)).isNull();
   }
 
+  @Test
+  public void externalChecker_outputBase_doesNotThrowOrRecordDirtyRepo() throws Exception {
+    outputBase.createDirectoryAndParents();
+    RootedPath outputBaseRooted =
+        RootedPath.toRootedPath(Root.fromPath(outputBase), PathFragment.EMPTY_FRAGMENT);
+    var underTest =
+        new DirtinessCheckerUtils.ExternalDirtinessChecker(
+            externalFilesHelper, EnumSet.of(ExternalFilesHelper.FileType.EXTERNAL_REPO));
+
+    assertThat(underTest.applies(outputBaseRooted)).isTrue();
+    assertThat(
+            underTest.check(
+                outputBaseRooted,
+                FileStateValue.NONEXISTENT_FILE_STATE_NODE,
+                /* oldMtsv= */ null,
+                SyscallCache.NO_CACHE,
+                /* tsgm= */ null))
+        .isEqualTo(DirtyResult.dirty());
+    assertThat(underTest.getDirtyExternalRepos()).isEmpty();
+    assertThat(underTest.getDirtyLinkedRepos()).isEmpty();
+  }
+
+  @Test
+  public void externalChecker_repoContentsCacheEntry_usesSyscallCacheAndReturnsNewValue()
+      throws Exception {
+    Path cacheDir = fs.getPath("/cache/repos/v1/contents");
+    ExternalFilesHelper helperWithCache =
+        ExternalFilesHelper.createForTesting(
+            pkgLocator,
+            ExternalFileAction.DEPEND_ON_EXTERNAL_PKG_FOR_EXTERNAL_REPO_PATHS,
+            directories,
+            () -> cacheDir);
+    RootedPath cacheEntry =
+        RootedPath.toRootedPath(
+            Root.absoluteRoot(fs), cacheDir.getRelative("hash/uuid").asFragment());
+    SyscallCache spyCache = spy(SyscallCache.NO_CACHE);
+    var underTest =
+        new DirtinessCheckerUtils.ExternalDirtinessChecker(
+            helperWithCache, EnumSet.of(ExternalFilesHelper.FileType.REPO_CONTENTS_CACHE_ENTRY));
+
+    assertThat(underTest.applies(cacheEntry)).isTrue();
+    assertThat(
+            underTest.check(
+                cacheEntry,
+                FileStateValue.DIRECTORY_FILE_STATE_NODE,
+                /* oldMtsv= */ null,
+                spyCache,
+                /* tsgm= */ null))
+        .isEqualTo(DirtyResult.dirtyWithNewValue(FileStateValue.NONEXISTENT_FILE_STATE_NODE));
+
+    verify(spyCache).getType(cacheEntry.asPath(), Symlinks.NOFOLLOW);
+    verify(spyCache).statIfFound(cacheEntry.asPath(), Symlinks.NOFOLLOW);
+    verifyNoMoreInteractions(spyCache);
+  }
+
+  @Test
+  public void externalChecker_outputFile_skipsSyscallCacheAndDoesNotReturnNewValue()
+      throws Exception {
+    RootedPath outputFile =
+        RootedPath.toRootedPath(Root.fromPath(outputBase), PathFragment.create("linkTarget"));
+    SyscallCache mockCache = mock(SyscallCache.class);
+    var underTest =
+        new DirtinessCheckerUtils.ExternalDirtinessChecker(
+            externalFilesHelper, EnumSet.of(ExternalFilesHelper.FileType.OUTPUT));
+
+    assertThat(underTest.applies(outputFile)).isTrue();
+    assertThat(underTest.check(outputFile, null, /* oldMtsv= */ null, mockCache, /* tsgm= */ null))
+        .isEqualTo(DirtyResult.dirty());
+
+    Mockito.verifyNoInteractions(mockCache);
+  }
+
   private DirtinessCheckerUtils.MissingDiffDirtinessChecker createMissingDiffChecker() {
     return new DirtinessCheckerUtils.MissingDiffDirtinessChecker(ImmutableSet.of(srcRoot));
   }

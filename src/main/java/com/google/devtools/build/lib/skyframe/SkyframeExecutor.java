@@ -4185,7 +4185,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
 
     ExternalFilesKnowledge externalFilesKnowledge = externalFilesHelper.getExternalFilesKnowledge();
     if (!pathEntriesWithoutDiffInformation.isEmpty()
-        || (checkOutputFiles && externalFilesKnowledge.anyOutputFilesSeen)
+        || (checkOutputFiles && externalFilesKnowledge.tooManyOutputFilesSeen)
         || (checkExternalRepositoryFiles && allowExternalRepositories)
         || (checkExternalRepositoryFiles && externalFilesKnowledge.anyFilesInExternalReposSeen)
         || (checkExternalOtherFiles && externalFilesKnowledge.tooManyExternalOtherFilesSeen)) {
@@ -4225,13 +4225,19 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       if (checkExternalRepositoryFiles) {
         fileTypesToCheck = EnumSet.of(FileType.EXTERNAL_REPO);
       }
-      if (checkExternalOtherFiles
-          && (externalFilesKnowledge.tooManyExternalOtherFilesSeen
-              || !externalFilesKnowledge.externalOtherFilesSeen.isEmpty())) {
-        fileTypesToCheck.add(FileType.EXTERNAL_OTHER);
+      if (checkExternalOtherFiles) {
+        if (externalFilesKnowledge.tooManyExternalOtherFilesSeen
+            || !externalFilesKnowledge.externalOtherFilesSeen.isEmpty()) {
+          fileTypesToCheck.add(FileType.EXTERNAL_OTHER);
+        }
+        if (!externalFilesKnowledge.repoContentsCacheEntriesSeen.isEmpty()) {
+          fileTypesToCheck.add(FileType.REPO_CONTENTS_CACHE_ENTRY);
+        }
       }
       // See the comment for FileType.OUTPUT for why we need to consider output files here.
-      if (checkOutputFiles) {
+      if (checkOutputFiles
+          && (externalFilesKnowledge.tooManyOutputFilesSeen
+              || !externalFilesKnowledge.outputFilesSeen.isEmpty())) {
         fileTypesToCheck.add(FileType.OUTPUT);
       }
       ExternalDirtinessChecker externalDirtinessChecker = null;
@@ -4293,44 +4299,70 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
           /* numSourceFilesCheckedIfDiffWasMissing= */ batchDirtyResult.getNumKeysChecked());
       // We use the knowledge gained during the graph scan that just completed. Otherwise, naively,
       // once an external file gets into the Skyframe graph, we'll overly-conservatively always
-      // think the graph needs to be scanned.
-      externalFilesHelper.setExternalFilesKnowledge(
-          tmpExternalFilesHelper.getExternalFilesKnowledge());
-    } else if (checkExternalOtherFiles
-        && !externalFilesKnowledge.externalOtherFilesSeen.isEmpty()) {
-      logger.atInfo().log(
-          "About to scan %d external files", externalFilesKnowledge.externalOtherFilesSeen.size());
-      FilesystemValueChecker fsvc =
-          new FilesystemValueChecker(
-              tsgm,
-              syscallCache,
-              outputService == null
-                  ? XattrProviderOverrider.NO_OVERRIDE
-                  : outputService::getXattrProvider,
-              fsvcThreads);
-      ImmutableBatchDirtyResult batchDirtyResult;
-      try (SilentCloseable c = Profiler.instance().profile("fsvc.getDirtyExternalKeys")) {
-        Map<SkyKey, SkyValue> externalDirtyNodes = new ConcurrentHashMap<>();
-        for (RootedPath path : externalFilesKnowledge.externalOtherFilesSeen) {
-          SkyKey key = FileStateValue.key(path);
-          SkyValue value = memoizingEvaluator.getExistingValue(key);
-          if (value != null) {
-            externalDirtyNodes.put(key, value);
-          }
-          key = DirectoryListingStateValue.key(path);
-          value = memoizingEvaluator.getExistingValue(key);
-          if (value != null) {
-            externalDirtyNodes.put(key, value);
-          }
-        }
-        batchDirtyResult =
-            fsvc.getDirtyKeys(
-                externalDirtyNodes,
-                new ExternalDirtinessChecker(
-                    externalFilesHelper, EnumSet.of(FileType.EXTERNAL_OTHER)));
+      // think the graph needs to be scanned. Only update when externalDirtinessChecker actually
+      // ran over the graph; otherwise tmpExternalFilesHelper was never populated.
+      if (externalDirtinessChecker != null) {
+        externalFilesHelper.setExternalFilesKnowledge(
+            tmpExternalFilesHelper.getExternalFilesKnowledge());
       }
-      handleChangedFiles(
-          ImmutableList.of(), batchDirtyResult, batchDirtyResult.getNumKeysChecked());
+    } else {
+      EnumSet<FileType> fileTypesToCheck = EnumSet.noneOf(FileType.class);
+      List<Set<RootedPath>> trackedSetsToCheck = new ArrayList<>();
+      if (checkExternalOtherFiles) {
+        if (!externalFilesKnowledge.externalOtherFilesSeen.isEmpty()) {
+          fileTypesToCheck.add(FileType.EXTERNAL_OTHER);
+          trackedSetsToCheck.add(externalFilesKnowledge.externalOtherFilesSeen);
+        }
+        if (!externalFilesKnowledge.repoContentsCacheEntriesSeen.isEmpty()) {
+          fileTypesToCheck.add(FileType.REPO_CONTENTS_CACHE_ENTRY);
+          trackedSetsToCheck.add(externalFilesKnowledge.repoContentsCacheEntriesSeen);
+        }
+      }
+      if (checkOutputFiles && !externalFilesKnowledge.outputFilesSeen.isEmpty()) {
+        fileTypesToCheck.add(FileType.OUTPUT);
+        trackedSetsToCheck.add(externalFilesKnowledge.outputFilesSeen);
+      }
+      if (!fileTypesToCheck.isEmpty()) {
+        int numFilesToCheck = 0;
+        for (Set<RootedPath> trackedSet : trackedSetsToCheck) {
+          numFilesToCheck += trackedSet.size();
+        }
+        logger.atInfo().log(
+            "About to scan %d tracked external/output files of types %s",
+            numFilesToCheck, fileTypesToCheck);
+        FilesystemValueChecker fsvc =
+            new FilesystemValueChecker(
+                tsgm,
+                syscallCache,
+                outputService == null
+                    ? XattrProviderOverrider.NO_OVERRIDE
+                    : outputService::getXattrProvider,
+                fsvcThreads);
+        ImmutableBatchDirtyResult batchDirtyResult;
+        try (SilentCloseable c = Profiler.instance().profile("fsvc.getDirtyExternalKeys")) {
+          Map<SkyKey, SkyValue> externalDirtyNodes = new ConcurrentHashMap<>();
+          for (Set<RootedPath> trackedSet : trackedSetsToCheck) {
+            for (RootedPath path : trackedSet) {
+              SkyKey key = FileStateValue.key(path);
+              SkyValue value = memoizingEvaluator.getExistingValue(key);
+              if (value != null) {
+                externalDirtyNodes.put(key, value);
+              }
+              key = DirectoryListingStateValue.key(path);
+              value = memoizingEvaluator.getExistingValue(key);
+              if (value != null) {
+                externalDirtyNodes.put(key, value);
+              }
+            }
+          }
+          batchDirtyResult =
+              fsvc.getDirtyKeys(
+                  externalDirtyNodes,
+                  new ExternalDirtinessChecker(externalFilesHelper, fileTypesToCheck));
+        }
+        handleChangedFiles(
+            ImmutableList.of(), batchDirtyResult, batchDirtyResult.getNumKeysChecked());
+      }
     }
     for (Pair<Root, DiffAwarenessManager.ProcessableModifiedFileSet> pair :
         pathEntriesWithoutDiffInformation) {

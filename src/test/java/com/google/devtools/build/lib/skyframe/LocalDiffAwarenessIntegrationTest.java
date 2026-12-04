@@ -24,6 +24,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.eventbus.Subscribe;
 import com.google.devtools.build.lib.actions.BuildFailedException;
 import com.google.devtools.build.lib.actions.ChangedFilesMessage;
+import com.google.devtools.build.lib.actions.FileStateValue;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.buildtool.util.SkyframeIntegrationTestBase;
 import com.google.devtools.build.lib.cmdline.TargetParsingException;
@@ -36,13 +37,24 @@ import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.Root;
+import com.google.devtools.build.lib.vfs.RootedPath;
+import com.google.devtools.build.lib.vfs.SyscallCache;
+import com.google.devtools.build.skyframe.Differencer.DiffWithDelta.Delta;
+import com.google.devtools.build.skyframe.InMemoryGraph;
+import com.google.devtools.build.skyframe.MemoizingEvaluator;
 import com.google.devtools.build.skyframe.NotifyingHelper;
+import com.google.devtools.build.skyframe.ProcessableGraph;
+import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.common.options.OptionsBase;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -444,5 +456,122 @@ public class LocalDiffAwarenessIntegrationTest extends SkyframeIntegrationTestBa
     // External file changes are tracked.
     assertContents("two", "//hello:target");
     assertThat(calledGetValues.getAndSet(0)).isEqualTo(1);
+  }
+
+  @Test
+  public void outputFileSymlink_doesNotTriggerFullGraphTraversal() throws Exception {
+    addOptions("--symlink_prefix=/");
+    if ("bazel".equals(this.getRuntime().getProductName())) {
+      // Repository options only in Bazel.
+      addOptions("--noexperimental_check_external_repository_files");
+    }
+    AtomicInteger filesystemFullGraphScans = countFilesystemFullGraphScans();
+    Path buildFile =
+        write(
+            "foo/BUILD",
+            "genrule(name = 'foo', outs = ['out'], cmd = 'cp $< $@', srcs = ['link'])");
+    Path outputFile = directories.getOutputBase().getChild("linkTarget");
+    FileSystemUtils.writeContentAsLatin1(outputFile, "one");
+    buildFile.getParentDirectory().getChild("link").createSymbolicLink(outputFile.asFragment());
+
+    // First build establishes diff awareness and brings the output symlink into Skyframe.
+    buildTarget("//foo:foo");
+    assertContents("one", "//foo:foo");
+    filesystemFullGraphScans.set(0);
+
+    // Subsequent incremental builds with a tracked FileType.OUTPUT file must not scan the full
+    // graph.
+    buildTarget("//foo:foo");
+    assertContents("one", "//foo:foo");
+    assertThat(filesystemFullGraphScans.getAndSet(0)).isEqualTo(0);
+
+    // Mutating the output symlink target is detected in O(k) without a full-graph scan.
+    FileSystemUtils.writeContentAsLatin1(outputFile, "two");
+    buildTarget("//foo:foo");
+    assertContents("two", "//foo:foo");
+    assertThat(filesystemFullGraphScans.getAndSet(0)).isEqualTo(0);
+  }
+
+  @Test
+  public void repoContentsCacheEntry_deleted_detectedWithoutFullGraphTraversal() throws Exception {
+    addOptions("--symlink_prefix=/");
+    if ("bazel".equals(this.getRuntime().getProductName())) {
+      addOptions("--noexperimental_check_external_repository_files");
+    }
+    Path cacheDir =
+        directories.getOutputBase().getParentDirectory().getChild("repo_contents_cache");
+    addOptions("--repo_contents_cache=" + cacheDir.getPathString());
+    write("foo/BUILD", "genrule(name = 'foo', outs = ['out'], cmd = 'echo hi > $@')");
+    buildTarget("//foo:foo");
+
+    Path entryDir = cacheDir.getRelative("deadbeef/uuid-1");
+    entryDir.createDirectoryAndParents();
+    RootedPath entryRooted =
+        RootedPath.toRootedPath(Root.absoluteRoot(entryDir.getFileSystem()), entryDir);
+    skyframeExecutor()
+        .injectable()
+        .inject(
+            entryRooted,
+            Delta.justNew(
+                FileStateValue.create(entryRooted, SyscallCache.NO_CACHE, /* tsgm= */ null)));
+    assertThat(skyframeExecutor().externalFilesHelper.getAndNoteFileType(entryRooted))
+        .isEqualTo(ExternalFilesHelper.FileType.REPO_CONTENTS_CACHE_ENTRY);
+
+    AtomicInteger filesystemFullGraphScans = countFilesystemFullGraphScans();
+
+    // Unchanged cache entry does not trigger a full-graph scan.
+    buildTarget("//foo:foo");
+    assertThat(filesystemFullGraphScans.getAndSet(0)).isEqualTo(0);
+    assertThat(skyframeExecutor().getEvaluator().getExistingValue(entryRooted))
+        .isEqualTo(FileStateValue.DIRECTORY_FILE_STATE_NODE);
+
+    // Deleting the cache entry (simulating cache GC) updates the FileStateValue without scanning
+    // the full Skyframe graph.
+    entryDir.delete();
+    buildTarget("//foo:foo");
+    assertThat(filesystemFullGraphScans.getAndSet(0)).isEqualTo(0);
+    assertThat(skyframeExecutor().getEvaluator().getExistingValue(entryRooted))
+        .isEqualTo(FileStateValue.NONEXISTENT_FILE_STATE_NODE);
+  }
+
+  @SuppressWarnings("unchecked")
+  private AtomicInteger countFilesystemFullGraphScans() {
+    AtomicInteger count = new AtomicInteger();
+    SkyKey sampleFileStateKey =
+        FileStateValue.key(
+            RootedPath.toRootedPath(
+                Root.fromPath(directories.getOutputBase()), PathFragment.EMPTY_FRAGMENT));
+    skyframeExecutor()
+        .getEvaluator()
+        .injectGraphTransformerForTesting(
+            new MemoizingEvaluator.GraphTransformerForTesting() {
+              @Override
+              public InMemoryGraph transform(InMemoryGraph graph) {
+                return (InMemoryGraph)
+                    Proxy.newProxyInstance(
+                        InMemoryGraph.class.getClassLoader(),
+                        new Class<?>[] {InMemoryGraph.class},
+                        (proxy, method, args) -> {
+                          if (method.getName().equals("collectDoneValues")
+                              && args != null
+                              && args.length >= 1
+                              && args[0] instanceof Predicate<?> predicate
+                              && ((Predicate<SkyKey>) predicate).test(sampleFileStateKey)) {
+                            count.incrementAndGet();
+                          }
+                          try {
+                            return method.invoke(graph, args);
+                          } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                          }
+                        });
+              }
+
+              @Override
+              public ProcessableGraph transform(ProcessableGraph graph) {
+                return graph;
+              }
+            });
+    return count;
   }
 }
