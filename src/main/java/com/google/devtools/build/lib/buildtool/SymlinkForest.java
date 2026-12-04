@@ -30,6 +30,7 @@ import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -337,11 +338,26 @@ public class SymlinkForest {
   }
 
   /**
-   * Eagerly plant the symlinks from execroot to the source root provided by the single package path
-   * of the current build. Only works with a single package path. Before planting the new symlinks,
-   * remove all existing symlinks in execroot which don't match certain criteria.
+   * Returns whether {@code link} is a symbolic link pointing directly to {@code target}.
    *
-   * <p>It's possible to have a conflict here. For example when we plant symlinks form a
+   * <p>Returns {@code false} if {@code link} does not exist, is not a symbolic link, points
+   * elsewhere, or cannot be read (e.g. a dangling symlink on a filesystem without native symlink
+   * support).
+   */
+  public static boolean symlinkPointsTo(Path link, Path target) {
+    try {
+      return link.isSymbolicLink() && link.readSymbolicLink().equals(target.asFragment());
+    } catch (UnsupportedOperationException | IOException e) {
+      return false;
+    }
+  }
+
+  /**
+   * Eagerly plant the symlinks from execroot to the source root provided by the single package path
+   * of the current build. Only works with a single package path. Incrementally reconciles existing
+   * entries in execroot rather than deleting and recreating unchanged symlinks.
+   *
+   * <p>It's possible to have a conflict here. For example when we plant symlinks from a
    * case-insensitive FS to a case-sensitive one.
    *
    * @return a set of potentially conflicting baseNames, all in lowercase.
@@ -349,8 +365,24 @@ public class SymlinkForest {
   public static ImmutableSet<String> eagerlyPlantSymlinkForestSinglePackagePath(
       Path execroot, Path sourceRoot, String prefix, IgnoredSubdirectories ignoredPaths)
       throws IOException {
-    deleteTreesBelowNotPrefixed(execroot, prefix);
+    return eagerlyPlantSymlinkForestSinglePackagePath(
+        execroot, sourceRoot, prefix, ignoredPaths, /* preserveExternalDir= */ false);
+  }
 
+  /**
+   * Incrementally reconciles the top-level symlinks in {@code execroot} against {@code
+   * sourceRoot}, preserving existing symlinks that already point to the desired target and
+   * optionally preserving an existing {@code external/} directory.
+   *
+   * @return a set of potentially conflicting baseNames, all in lowercase.
+   */
+  public static ImmutableSet<String> eagerlyPlantSymlinkForestSinglePackagePath(
+      Path execroot,
+      Path sourceRoot,
+      String prefix,
+      IgnoredSubdirectories ignoredPaths,
+      boolean preserveExternalDir)
+      throws IOException {
     Map<String, List<Path>> symlinkBaseNameToTargets = new HashMap<>();
     Set<String> potentiallyConflictingBaseNamesLowercase = new HashSet<>();
     for (Path target : sourceRoot.getDirectoryEntries()) {
@@ -360,6 +392,7 @@ public class SymlinkForest {
           .add(target);
     }
 
+    Map<String, Path> desiredTopLevelSymlinks = new HashMap<>();
     for (Entry<String, List<Path>> entry : symlinkBaseNameToTargets.entrySet()) {
       var baseNameLowercase = entry.getKey();
       var targets = entry.getValue();
@@ -367,13 +400,38 @@ public class SymlinkForest {
       if (targets.size() == 1) {
         Path target = Iterables.getOnlyElement(targets);
         String originalBaseName = target.getBaseName();
-        Path link = execroot.getRelative(originalBaseName);
         if (symlinkShouldBePlanted(prefix, ignoredPaths, originalBaseName, target)) {
-          link.createSymbolicLink(target);
+          desiredTopLevelSymlinks.put(originalBaseName, target);
         }
       } else {
         potentiallyConflictingBaseNamesLowercase.add(baseNameLowercase);
       }
+    }
+
+    String externalBaseName = LabelConstants.EXTERNAL_PATH_PREFIX.getBaseName();
+    for (Path existingPath : execroot.getDirectoryEntries()) {
+      String baseName = existingPath.getBaseName();
+      if (baseName.startsWith(prefix)) {
+        continue;
+      }
+      if (preserveExternalDir && baseName.equals(externalBaseName)) {
+        if (!existingPath.isDirectory(Symlinks.NOFOLLOW)) {
+          existingPath.deleteTree();
+        }
+        continue;
+      }
+      Path desiredTarget = desiredTopLevelSymlinks.get(baseName);
+      if (desiredTarget == null) {
+        existingPath.deleteTree();
+      } else if (symlinkPointsTo(existingPath, desiredTarget)) {
+        desiredTopLevelSymlinks.remove(baseName);
+      } else {
+        existingPath.deleteTree();
+      }
+    }
+
+    for (Entry<String, Path> entry : desiredTopLevelSymlinks.entrySet()) {
+      execroot.getRelative(entry.getKey()).createSymbolicLink(entry.getValue());
     }
     return ImmutableSet.copyOf(potentiallyConflictingBaseNamesLowercase);
   }

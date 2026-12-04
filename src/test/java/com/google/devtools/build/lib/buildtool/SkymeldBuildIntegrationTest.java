@@ -29,10 +29,12 @@ import com.google.devtools.build.lib.analysis.AnalysisPhaseCompleteEvent;
 import com.google.devtools.build.lib.analysis.ViewCreationFailedException;
 import com.google.devtools.build.lib.buildtool.util.BuildIntegrationTestCase;
 import com.google.devtools.build.lib.skyframe.SkymeldModule;
+import com.google.devtools.build.lib.skyframe.TopLevelStatusEvents.SomeExecutionStartedEvent;
 import com.google.devtools.build.lib.skyframe.TopLevelStatusEvents.TopLevelEntityAnalysisConcludedEvent;
 import com.google.devtools.build.lib.util.io.RecordingOutErr;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.skyframe.ErrorTransienceValue;
 import com.google.devtools.build.skyframe.NodeEntry.LifecycleState;
 import com.google.devtools.build.skyframe.SkyKey;
@@ -1116,6 +1118,67 @@ public class SkymeldBuildIntegrationTest extends BuildIntegrationTestCase {
     events.assertContainsError("is a prefix of the other");
   }
 
+  @Test
+  public void someExecutionStartedEvent_postedOncePerBuildAndResetsAcrossBuilds() throws Exception {
+    writeMyRuleBzl();
+    write(
+        "foo/BUILD",
+        """
+        load("//foo:my_rule.bzl", "my_rule")
+
+        my_rule(name = "a", srcs = ["a.in"])
+        my_rule(name = "b", srcs = ["b.in"])
+        my_rule(name = "c", srcs = ["c.in"])
+        """);
+    write("foo/a.in", "a");
+    write("foo/b.in", "b");
+    write("foo/c.in", "c");
+
+    buildTarget("//foo:a", "//foo:b", "//foo:c");
+    assertThat(eventsSubscriber.getCountedSomeExecutionStartedEvents()).hasSize(1);
+    assertSingleAnalysisPhaseCompleteEventWithLabels("//foo:a", "//foo:b", "//foo:c");
+
+    // A second build must reset the once-per-build guard and post exactly one event again.
+    eventsSubscriber.clear();
+    write("foo/a.in", "a2");
+    buildTarget("//foo:a", "//foo:b", "//foo:c");
+    assertThat(eventsSubscriber.getCountedSomeExecutionStartedEvents()).hasSize(1);
+  }
+
+  @Test
+  public void incrementalBuild_repairsTamperedExecrootSymlinkAndPreservesValidSymlink()
+      throws Exception {
+    Path execroot = directories.getExecRoot();
+    writeMyRuleBzl();
+    Path fooDir =
+        write(
+                "foo/BUILD",
+                """
+                load("//foo:my_rule.bzl", "my_rule")
+
+                my_rule(name = "foo", srcs = ["foo.in"])
+                """)
+            .getParentDirectory();
+    write("foo/foo.in", "v1");
+    Path barDir = write("bar/dummy").getParentDirectory();
+
+    buildTarget("//foo:foo");
+    assertThat(execroot.getRelative("foo").resolveSymbolicLinks()).isEqualTo(fooDir);
+    assertThat(execroot.getRelative("bar").resolveSymbolicLinks()).isEqualTo(barDir);
+
+    // Tamper with bar's symlink so it points to the wrong location.
+    Path barLink = execroot.getRelative("bar");
+    barLink.delete();
+    barLink.createSymbolicLink(fooDir);
+
+    // Incremental rebuild must repair bar while keeping foo valid.
+    buildTarget("//foo:foo");
+    assertThat(execroot.getRelative("foo").isSymbolicLink()).isTrue();
+    assertThat(execroot.getRelative("foo").resolveSymbolicLinks()).isEqualTo(fooDir);
+    assertThat(execroot.getRelative("bar").exists(Symlinks.NOFOLLOW)).isTrue();
+    assertThat(execroot.getRelative("bar").resolveSymbolicLinks()).isEqualTo(barDir);
+  }
+
   private void assertSingleAnalysisPhaseCompleteEventWithLabels(String... labels) {
     assertThat(eventsSubscriber.getAnalysisPhaseCompleteEvents()).hasSize(1);
     AnalysisPhaseCompleteEvent analysisPhaseCompleteEvent =
@@ -1148,7 +1211,16 @@ public class SkymeldBuildIntegrationTest extends BuildIntegrationTestCase {
     private final List<AnalysisPhaseCompleteEvent> analysisPhaseCompleteEvents =
         Collections.synchronizedList(new ArrayList<>());
 
+    private final List<SomeExecutionStartedEvent> someExecutionStartedEvents =
+        Collections.synchronizedList(new ArrayList<>());
+
     EventsSubscriber() {}
+
+    void clear() {
+      topLevelEntityAnalysisConcludedEvents.clear();
+      analysisPhaseCompleteEvents.clear();
+      someExecutionStartedEvents.clear();
+    }
 
     @Subscribe
     void recordTopLevelEntityAnalysisConcludedEvent(TopLevelEntityAnalysisConcludedEvent event) {
@@ -1164,8 +1236,21 @@ public class SkymeldBuildIntegrationTest extends BuildIntegrationTestCase {
       return topLevelEntityAnalysisConcludedEvents;
     }
 
+    @Subscribe
+    void recordSomeExecutionStartedEvent(SomeExecutionStartedEvent event) {
+      someExecutionStartedEvents.add(event);
+    }
+
     public List<AnalysisPhaseCompleteEvent> getAnalysisPhaseCompleteEvents() {
       return analysisPhaseCompleteEvents;
+    }
+
+    public ImmutableList<SomeExecutionStartedEvent> getCountedSomeExecutionStartedEvents() {
+      synchronized (someExecutionStartedEvents) {
+        return someExecutionStartedEvents.stream()
+            .filter(SomeExecutionStartedEvent::countedInExecutionTime)
+            .collect(ImmutableList.toImmutableList());
+      }
     }
   }
 }

@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.buildtool;
 
 import com.google.common.collect.ImmutableSet;
+import com.google.common.eventbus.AllowConcurrentEvents;
 import com.google.common.eventbus.Subscribe;
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.actions.BuildFailedException;
@@ -300,6 +301,7 @@ public final class AnalysisAndExecutionPhaseRunner {
     }
 
     @Subscribe
+    @AllowConcurrentEvents
     public void handleTopLevelTargetAnalysisConcluded(TopLevelTargetAnalyzedEvent e)
         throws ViewCreationFailedException, InterruptedException {
       for (BlazeModule blazeModule : blazeModules) {
@@ -309,6 +311,7 @@ public final class AnalysisAndExecutionPhaseRunner {
     }
 
     @Subscribe
+    @AllowConcurrentEvents
     public void handleAspectAnalyzed(AspectAnalyzedEvent e) {
       for (BlazeModule blazeModule : blazeModules) {
         blazeModule.afterSingleAspectAnalysis(buildRequest, e.configuredAspect());
@@ -316,6 +319,7 @@ public final class AnalysisAndExecutionPhaseRunner {
     }
 
     @Subscribe
+    @AllowConcurrentEvents
     public void handleTestAnalyzed(TestAnalyzedEvent e) {
       for (BlazeModule blazeModule : blazeModules) {
         blazeModule.afterSingleTestAnalysis(buildRequest, e.configuredTarget());
@@ -323,6 +327,7 @@ public final class AnalysisAndExecutionPhaseRunner {
     }
 
     @Subscribe
+    @AllowConcurrentEvents
     public void handleKnownCoverageArtifacts(CoverageArtifactsKnownEvent e) {
       for (BlazeModule blazeModule : blazeModules) {
         blazeModule.coverageArtifactsKnown(e.coverageArtifacts());

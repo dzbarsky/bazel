@@ -20,6 +20,7 @@ import static com.google.common.truth.Truth.assertWithMessage;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.devtools.build.lib.cmdline.IgnoredSubdirectories;
 import com.google.devtools.build.lib.cmdline.LabelConstants;
 import com.google.devtools.build.lib.cmdline.LabelSyntaxException;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
@@ -32,9 +33,11 @@ import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
+import com.google.devtools.build.lib.vfs.SymlinkTargetType;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import java.io.IOException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -524,5 +527,185 @@ public class SymlinkForestTest {
             linkRoot.getRelative("pkgA"),
             linkRoot.getRelative("pkgB"),
             linkRoot.getRelative("file"));
+  }
+
+  @Test
+  public void testEagerlyPlantSinglePackagePath_preservesUnchangedSymlinks() throws Exception {
+    AtomicInteger symlinksCreated = new AtomicInteger();
+    AtomicInteger deletions = new AtomicInteger();
+    FileSystem countingFs =
+        new InMemoryFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public void createSymbolicLink(
+              PathFragment path, PathFragment targetFragment, SymlinkTargetType type)
+              throws IOException {
+            symlinksCreated.incrementAndGet();
+            super.createSymbolicLink(path, targetFragment, type);
+          }
+
+          @Override
+          public boolean delete(PathFragment path) throws IOException {
+            deletions.incrementAndGet();
+            return super.delete(path);
+          }
+        };
+
+    Path execroot = countingFs.getPath("/execroot");
+    Path sourceRoot = countingFs.getPath("/src");
+    execroot.createDirectoryAndParents();
+    sourceRoot.createDirectoryAndParents();
+    sourceRoot.getRelative("dir1").createDirectoryAndParents();
+    sourceRoot.getRelative("dir2").createDirectoryAndParents();
+    FileSystemUtils.createEmptyFile(sourceRoot.getRelative("topfile"));
+
+    String prefix = TestConstants.PRODUCT_NAME + "-";
+    ImmutableSet<String> conflicts1 =
+        SymlinkForest.eagerlyPlantSymlinkForestSinglePackagePath(
+            execroot, sourceRoot, prefix, IgnoredSubdirectories.EMPTY);
+    assertThat(conflicts1).isEmpty();
+    assertThat(symlinksCreated.get()).isEqualTo(3);
+    assertThat(deletions.get()).isEqualTo(0);
+
+    symlinksCreated.set(0);
+    deletions.set(0);
+
+    // Second pass with unchanged source root must not recreate or delete any symlinks.
+    ImmutableSet<String> conflicts2 =
+        SymlinkForest.eagerlyPlantSymlinkForestSinglePackagePath(
+            execroot, sourceRoot, prefix, IgnoredSubdirectories.EMPTY);
+    assertThat(conflicts2).isEmpty();
+    assertThat(symlinksCreated.get()).isEqualTo(0);
+    assertThat(deletions.get()).isEqualTo(0);
+    assertThat(SymlinkForest.symlinkPointsTo(execroot.getRelative("dir1"), sourceRoot.getRelative("dir1")))
+        .isTrue();
+    assertThat(SymlinkForest.symlinkPointsTo(execroot.getRelative("dir2"), sourceRoot.getRelative("dir2")))
+        .isTrue();
+    assertThat(
+            SymlinkForest.symlinkPointsTo(
+                execroot.getRelative("topfile"), sourceRoot.getRelative("topfile")))
+        .isTrue();
+  }
+
+  @Test
+  public void testEagerlyPlantSinglePackagePath_reconcilesChangesAndPreservesPrefixedEntries()
+      throws Exception {
+    Path execroot = fileSystem.getPath("/reconcile_execroot");
+    Path sourceRoot = fileSystem.getPath("/reconcile_src");
+    execroot.createDirectoryAndParents();
+    sourceRoot.createDirectoryAndParents();
+    sourceRoot.getRelative("keep").createDirectoryAndParents();
+    sourceRoot.getRelative("removed").createDirectoryAndParents();
+    sourceRoot.getRelative("ignored").createDirectoryAndParents();
+    sourceRoot.getRelative("wrong_target").createDirectoryAndParents();
+    sourceRoot.getRelative("regular_dir").createDirectoryAndParents();
+
+    String prefix = TestConstants.PRODUCT_NAME + "-";
+    Path prefixedOut = execroot.getRelative(prefix + "out");
+    prefixedOut.createDirectoryAndParents();
+    FileSystemUtils.createEmptyFile(prefixedOut.getRelative("artifact"));
+
+    SymlinkForest.eagerlyPlantSymlinkForestSinglePackagePath(
+        execroot, sourceRoot, prefix, IgnoredSubdirectories.EMPTY);
+
+    // Mutate source root and execroot before the second reconciliation.
+    sourceRoot.getRelative("removed").deleteTree();
+    sourceRoot.getRelative("added").createDirectoryAndParents();
+    execroot.getRelative("wrong_target").delete();
+    execroot.getRelative("wrong_target").createSymbolicLink(fileSystem.getPath("/elsewhere"));
+    execroot.getRelative("regular_dir").delete();
+    execroot.getRelative("regular_dir").createDirectoryAndParents();
+    FileSystemUtils.createEmptyFile(execroot.getRelative("stale_file"));
+
+    IgnoredSubdirectories ignored =
+        IgnoredSubdirectories.of(ImmutableSet.of(PathFragment.create("ignored"))).withPrefix(sourceRoot.asFragment().toRelative());
+    ImmutableSet<String> conflicts =
+        SymlinkForest.eagerlyPlantSymlinkForestSinglePackagePath(
+            execroot, sourceRoot, prefix, ignored);
+
+    assertThat(conflicts).isEmpty();
+    assertLinksTo(execroot, Root.fromPath(sourceRoot), "keep");
+    assertLinksTo(execroot, Root.fromPath(sourceRoot), "added");
+    assertLinksTo(execroot, Root.fromPath(sourceRoot), "wrong_target");
+    assertLinksTo(execroot, Root.fromPath(sourceRoot), "regular_dir");
+    assertThat(execroot.getRelative("removed").exists(Symlinks.NOFOLLOW)).isFalse();
+    assertThat(execroot.getRelative("ignored").exists(Symlinks.NOFOLLOW)).isFalse();
+    assertThat(execroot.getRelative("stale_file").exists(Symlinks.NOFOLLOW)).isFalse();
+    assertThat(prefixedOut.getRelative("artifact").exists()).isTrue();
+  }
+
+  @Test
+  public void testEagerlyPlantSinglePackagePath_preserveExternalDir() throws Exception {
+    Path execroot = fileSystem.getPath("/ext_execroot");
+    Path sourceRoot = fileSystem.getPath("/ext_src");
+    execroot.createDirectoryAndParents();
+    sourceRoot.createDirectoryAndParents();
+    sourceRoot.getRelative("pkg").createDirectoryAndParents();
+
+    Path externalDir = execroot.getRelative(LabelConstants.EXTERNAL_PATH_PREFIX);
+    externalDir.createDirectoryAndParents();
+    Path repoTarget = fileSystem.getPath("/output_base/external/repo_a");
+    repoTarget.createDirectoryAndParents();
+    Path repoLink = externalDir.getRelative("repo_a");
+    repoLink.createSymbolicLink(repoTarget);
+
+    String prefix = TestConstants.PRODUCT_NAME + "-";
+
+    // With preserveExternalDir=true, external/ directory and its contents remain intact.
+    SymlinkForest.eagerlyPlantSymlinkForestSinglePackagePath(
+        execroot,
+        sourceRoot,
+        prefix,
+        IgnoredSubdirectories.EMPTY,
+        /* preserveExternalDir= */ true);
+    assertThat(externalDir.isDirectory(Symlinks.NOFOLLOW)).isTrue();
+    assertThat(SymlinkForest.symlinkPointsTo(repoLink, repoTarget)).isTrue();
+
+    // With preserveExternalDir=false, external/ directory is deleted.
+    SymlinkForest.eagerlyPlantSymlinkForestSinglePackagePath(
+        execroot,
+        sourceRoot,
+        prefix,
+        IgnoredSubdirectories.EMPTY,
+        /* preserveExternalDir= */ false);
+    assertThat(externalDir.exists(Symlinks.NOFOLLOW)).isFalse();
+
+    // Even with preserveExternalDir=true, a non-directory entry named "external" is deleted.
+    externalDir.createSymbolicLink(fileSystem.getPath("/somewhere_else"));
+    SymlinkForest.eagerlyPlantSymlinkForestSinglePackagePath(
+        execroot,
+        sourceRoot,
+        prefix,
+        IgnoredSubdirectories.EMPTY,
+        /* preserveExternalDir= */ true);
+    assertThat(externalDir.exists(Symlinks.NOFOLLOW)).isFalse();
+  }
+
+  @Test
+  public void testEagerlyPlantSinglePackagePath_caseInsensitiveConflictDeletesStaleLinks()
+      throws Exception {
+    Path execroot = fileSystem.getPath("/conflict_execroot");
+    Path sourceRoot = fileSystem.getPath("/conflict_src");
+    execroot.createDirectoryAndParents();
+    sourceRoot.createDirectoryAndParents();
+    sourceRoot.getRelative("foo").createDirectoryAndParents();
+    sourceRoot.getRelative("ok").createDirectoryAndParents();
+
+    String prefix = TestConstants.PRODUCT_NAME + "-";
+    assertThat(
+            SymlinkForest.eagerlyPlantSymlinkForestSinglePackagePath(
+                execroot, sourceRoot, prefix, IgnoredSubdirectories.EMPTY))
+        .isEmpty();
+    assertLinksTo(execroot, Root.fromPath(sourceRoot), "foo");
+
+    // Introduce a case-insensitive conflict "Foo" alongside "foo".
+    sourceRoot.getRelative("Foo").createDirectoryAndParents();
+    ImmutableSet<String> conflicts =
+        SymlinkForest.eagerlyPlantSymlinkForestSinglePackagePath(
+            execroot, sourceRoot, prefix, IgnoredSubdirectories.EMPTY);
+
+    assertThat(conflicts).containsExactly("foo");
+    assertLinksTo(execroot, Root.fromPath(sourceRoot), "ok");
+    assertThat(execroot.getRelative("foo").exists(Symlinks.NOFOLLOW)).isFalse();
+    assertThat(execroot.getRelative("Foo").exists(Symlinks.NOFOLLOW)).isFalse();
   }
 }
