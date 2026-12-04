@@ -232,4 +232,121 @@ public class WorkStealingThreadPoolExecutorTest {
     assertThat(executor.isTerminated()).isTrue();
     assertThat(numExecuted.get()).isEqualTo(0);
   }
+
+  @Test
+  public void execute_parallelismMultipleOf31_reachesFullParallelism() throws Exception {
+    for (int parallelism : new int[] {31, 62}) {
+      try (var executor =
+          new WorkStealingThreadPoolExecutor(parallelism, Thread.ofVirtual().factory())) {
+        CountDownLatch allStarted = new CountDownLatch(parallelism);
+        CountDownLatch release = new CountDownLatch(1);
+        // Submit all child tasks from a single worker thread so they land in one worker's local
+        // queue and MUST be stolen by every other worker (verifying scanStep is coprime to
+        // parallelism even when parallelism is a multiple of 31).
+        executor.execute(
+            () -> {
+              for (int i = 0; i < parallelism - 1; i++) {
+                executor.execute(
+                    () -> {
+                      allStarted.countDown();
+                      try {
+                        release.await();
+                      } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                      }
+                    });
+              }
+              allStarted.countDown();
+              try {
+                release.await();
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+            });
+        assertThat(allStarted.await(10, TimeUnit.SECONDS)).isTrue();
+        release.countDown();
+      }
+    }
+  }
+
+  @Test
+  public void idleWorkersPark_whenFewTasksAreRunning() throws Exception {
+    int parallelism = 200;
+    try (var executor =
+        new WorkStealingThreadPoolExecutor(parallelism, Thread.ofVirtual().factory())) {
+      CountDownLatch started = new CountDownLatch(1);
+      CountDownLatch release = new CountDownLatch(1);
+      executor.execute(
+          () -> {
+            started.countDown();
+            try {
+              release.await();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          });
+      assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+
+      long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+      while (executor.getWaitingWorkerCount() < parallelism - 1
+          && System.nanoTime() < deadlineNanos) {
+        Thread.sleep(5);
+      }
+      assertThat(executor.getWaitingWorkerCount()).isEqualTo(parallelism - 1);
+
+      release.countDown();
+      deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+      while (executor.getWaitingWorkerCount() < parallelism
+          && System.nanoTime() < deadlineNanos) {
+        Thread.sleep(5);
+      }
+      assertThat(executor.getWaitingWorkerCount()).isEqualTo(parallelism);
+    }
+  }
+
+  @Test
+  public void execute_virtualThreadsRecursiveFanOutAndDrain() throws Exception {
+    int parallelism = 256;
+    int parents = 200;
+    int childrenPerParent = 20;
+    int totalTasks = parents + parents * childrenPerParent;
+    AtomicInteger completed = new AtomicInteger(0);
+    CountDownLatch allDone = new CountDownLatch(totalTasks);
+    try (var executor =
+        new WorkStealingThreadPoolExecutor(parallelism, Thread.ofVirtual().factory())) {
+      for (int i = 0; i < parents; i++) {
+        executor.execute(
+            () -> {
+              for (int j = 0; j < childrenPerParent; j++) {
+                executor.execute(
+                    () -> {
+                      completed.incrementAndGet();
+                      allDone.countDown();
+                    });
+              }
+              completed.incrementAndGet();
+              allDone.countDown();
+            });
+      }
+      assertThat(allDone.await(30, TimeUnit.SECONDS)).isTrue();
+    }
+    assertThat(completed.get()).isEqualTo(totalTasks);
+  }
+
+  @Test
+  public void execute_singleWorkerParallelism() throws Exception {
+    AtomicInteger sum = new AtomicInteger(0);
+    CountDownLatch done = new CountDownLatch(10);
+    try (var executor = new WorkStealingThreadPoolExecutor(1, Thread.ofVirtual().factory())) {
+      for (int i = 0; i < 10; i++) {
+        executor.execute(
+            () -> {
+              sum.incrementAndGet();
+              done.countDown();
+            });
+      }
+      assertThat(done.await(10, TimeUnit.SECONDS)).isTrue();
+    }
+    assertThat(sum.get()).isEqualTo(10);
+  }
 }
