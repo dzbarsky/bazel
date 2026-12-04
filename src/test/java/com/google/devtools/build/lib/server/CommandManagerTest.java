@@ -15,6 +15,8 @@
 package com.google.devtools.build.lib.server;
 
 import static com.google.common.truth.Truth.assertThat;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.server.CommandManager.RunningCommand;
@@ -120,6 +122,63 @@ public class CommandManagerTest {
     }
     administrativeCommandThread.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
     assertThat(administrativeCommandInterrupted.get()).isFalse();
+  }
+
+  @Test
+  public void preemptRunCommandsWaitsOnlyForRunsPresentWhenCalled() throws Exception {
+    CommandManager manager = new CommandManager(/* doIdleServerTasks= */ false, null);
+    CountDownLatch registered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    TestThread worker =
+        new TestThread(
+            () -> {
+              RunningCommand later;
+              try (RunningCommand first = manager.createRunCommand(false, false)) {
+                registered.countDown();
+                assertThrows(InterruptedException.class, release::await);
+                later = manager.createRunCommand(false, false);
+              }
+              try (later) {
+                release.await();
+              }
+            });
+    worker.start();
+    try (RunningCommand administrative = manager.createCommand()) {
+      assertThat(registered.await(TestUtils.WAIT_TIMEOUT_MILLISECONDS, MILLISECONDS)).isTrue();
+      assertThat(manager.preemptRunCommands(Duration.ofSeconds(10))).isTrue();
+      assertThat(Thread.interrupted()).isFalse();
+    } finally {
+      release.countDown();
+      worker.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+    }
+  }
+
+  @Test
+  public void preemptRunCommandsTimesOutWhenInterruptedRunStaysOpen() throws Exception {
+    CommandManager manager = new CommandManager(/* doIdleServerTasks= */ false, null);
+    CountDownLatch registered = new CountDownLatch(1);
+    CountDownLatch interrupted = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    TestThread worker =
+        new TestThread(
+            () -> {
+              try (RunningCommand command = manager.createRunCommand(false, false)) {
+                registered.countDown();
+                assertThrows(InterruptedException.class, release::await);
+                interrupted.countDown();
+                release.await();
+              }
+            });
+    worker.start();
+    try {
+      assertThat(registered.await(TestUtils.WAIT_TIMEOUT_MILLISECONDS, MILLISECONDS)).isTrue();
+      assertThat(manager.preemptRunCommands(Duration.ofMillis(1))).isFalse();
+      assertThat(interrupted.await(TestUtils.WAIT_TIMEOUT_MILLISECONDS, MILLISECONDS)).isTrue();
+    } finally {
+      release.countDown();
+      worker.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+    }
+    assertThat(manager.preemptRunCommands(Duration.ZERO)).isTrue();
   }
 
   @Test
