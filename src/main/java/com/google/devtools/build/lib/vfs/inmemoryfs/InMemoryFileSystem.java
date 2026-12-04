@@ -43,6 +43,8 @@ import java.util.Collection;
 import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import javax.annotation.Nullable;
 
 /**
@@ -66,6 +68,10 @@ public class InMemoryFileSystem extends FileSystem {
 
   // The root inode (a directory).
   private final InMemoryDirectoryInfo rootInode;
+
+  // Read-write lock protecting directory tree structure. Read operations (stat, readdir, etc.)
+  // acquire the read lock concurrently; mutations acquire the write lock.
+  private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
   // Maximum number of traversals before ELOOP is thrown.
   private static final int MAX_SYMLINKS_FOLLOWED = 256;
@@ -209,6 +215,14 @@ public class InMemoryFileSystem extends FileSystem {
     return new InMemoryFileInfo(clock);
   }
 
+  /**
+   * Returns the write lock guarding directory tree mutations, allowing subclasses to atomically
+   * create and initialize inodes before making them visible to concurrent readers.
+   */
+  protected final Lock writeLock() {
+    return lock.writeLock();
+  }
+
   /** How to handle {@link Errno#ENOENT} during {@link #pathWalkErrno}. */
   private enum OnEnoent {
     /** Halt the walk with {@link Errno#ENOENT}. */
@@ -231,7 +245,17 @@ public class InMemoryFileSystem extends FileSystem {
    *
    * <p>May fail with ENOTDIR, ENOENT, EACCES, ELOOP.
    */
-  private synchronized InodeOrErrno pathWalkErrno(PathFragment path, OnEnoent behavior) {
+  private InodeOrErrno pathWalkErrno(PathFragment path, OnEnoent behavior) {
+    Lock l = behavior == OnEnoent.HALT ? lock.readLock() : lock.writeLock();
+    l.lock();
+    try {
+      return pathWalkErrnoLocked(path, behavior);
+    } finally {
+      l.unlock();
+    }
+  }
+
+  private InodeOrErrno pathWalkErrnoLocked(PathFragment path, OnEnoent behavior) {
     Iterator<String> it = path.segments().iterator();
 
     // Prepend the Windows drive if there is one.
@@ -354,8 +378,9 @@ public class InMemoryFileSystem extends FileSystem {
    *
    * <p>May fail with ENOTDIR, or any exception from pathWalk.
    */
-  private InodeOrErrno getDirectoryErrno(PathFragment path) {
-    return switch (pathWalkErrno(path, OnEnoent.HALT)) {
+  /** Caller must hold at least the read lock. */
+  private InodeOrErrno getDirectoryErrnoLocked(PathFragment path) {
+    return switch (pathWalkErrnoLocked(path, OnEnoent.HALT)) {
       case Errno error -> error;
       case InMemoryContentInfo dirInfo -> dirInfo.isDirectory() ? dirInfo : Errno.ENOTDIR;
     };
@@ -363,16 +388,26 @@ public class InMemoryFileSystem extends FileSystem {
 
   /**
    * Given 'path', returns the existing directory inode it designates, following symbolic links.
+   * Caller must hold at least the read lock.
    *
    * <p>May fail with ENOTDIR, or any exception from pathWalk.
    */
-  private InMemoryDirectoryInfo getDirectory(PathFragment path) throws IOException {
-    return getDirectoryErrno(path).inodeOrThrow(path).asDirectory();
+  private InMemoryDirectoryInfo getDirectoryLocked(PathFragment path) throws IOException {
+    return getDirectoryErrnoLocked(path).inodeOrThrow(path).asDirectory();
   }
 
   /** Helper method for stat and inodeStat: return the path's (no symlink-followed) stat. */
-  private synchronized InodeOrErrno noFollowStatErrno(PathFragment path) {
-    return switch (getDirectoryErrno(path.getParentDirectory())) {
+  private InodeOrErrno noFollowStatErrno(PathFragment path) {
+    lock.readLock().lock();
+    try {
+      return noFollowStatErrnoLocked(path);
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
+  private InodeOrErrno noFollowStatErrnoLocked(PathFragment path) {
+    return switch (getDirectoryErrnoLocked(path.getParentDirectory())) {
       case Errno error -> error;
       case InMemoryContentInfo dirInfo ->
           directoryLookupErrno(dirInfo, baseNameOrWindowsDrive(path));
@@ -408,9 +443,21 @@ public class InMemoryFileSystem extends FileSystem {
     return isRootDirectory(path) ? rootInode : noFollowStatErrno(path);
   }
 
+  private InodeOrErrno inodeStatErrnoLocked(PathFragment path, boolean followSymlinks) {
+    if (followSymlinks) {
+      return pathWalkErrnoLocked(path, OnEnoent.HALT);
+    }
+    return isRootDirectory(path) ? rootInode : noFollowStatErrnoLocked(path);
+  }
+
   private InMemoryContentInfo inodeStat(PathFragment path, boolean followSymlinks)
       throws IOException {
     return inodeStatErrno(path, followSymlinks).inodeOrThrow(path);
+  }
+
+  private InMemoryContentInfo inodeStatLocked(PathFragment path, boolean followSymlinks)
+      throws IOException {
+    return inodeStatErrnoLocked(path, followSymlinks).inodeOrThrow(path);
   }
 
   /*
@@ -452,9 +499,14 @@ public class InMemoryFileSystem extends FileSystem {
   }
 
   @Override
-  public synchronized void setReadable(PathFragment path, boolean readable) throws IOException {
-    InMemoryContentInfo status = inodeStat(path, true);
-    status.setReadable(readable);
+  public void setReadable(PathFragment path, boolean readable) throws IOException {
+    lock.writeLock().lock();
+    try {
+      InMemoryContentInfo status = inodeStatLocked(path, true);
+      status.setReadable(readable);
+    } finally {
+      lock.writeLock().unlock();
+    }
   }
 
   @Override
@@ -464,9 +516,14 @@ public class InMemoryFileSystem extends FileSystem {
   }
 
   @Override
-  public synchronized void setWritable(PathFragment path, boolean writable) throws IOException {
-    InMemoryContentInfo status = inodeStat(path, true);
-    status.setWritable(writable);
+  public void setWritable(PathFragment path, boolean writable) throws IOException {
+    lock.writeLock().lock();
+    try {
+      InMemoryContentInfo status = inodeStatLocked(path, true);
+      status.setWritable(writable);
+    } finally {
+      lock.writeLock().unlock();
+    }
   }
 
   @Override
@@ -476,9 +533,14 @@ public class InMemoryFileSystem extends FileSystem {
   }
 
   @Override
-  public synchronized void setExecutable(PathFragment path, boolean executable) throws IOException {
-    InMemoryContentInfo status = inodeStat(path, true);
-    status.setExecutable(executable);
+  public void setExecutable(PathFragment path, boolean executable) throws IOException {
+    lock.writeLock().lock();
+    try {
+      InMemoryContentInfo status = inodeStatLocked(path, true);
+      status.setExecutable(executable);
+    } finally {
+      lock.writeLock().unlock();
+    }
   }
 
   @Override
@@ -518,8 +580,9 @@ public class InMemoryFileSystem extends FileSystem {
     PathFragment parentDir = path.getParentDirectory();
     String name = baseNameOrWindowsDrive(path);
     Errno error;
-    synchronized (this) {
-      InMemoryDirectoryInfo parent = getDirectory(parentDir);
+    lock.writeLock().lock();
+    try {
+      InMemoryDirectoryInfo parent = getDirectoryLocked(parentDir);
       InMemoryContentInfo child = parent.getChild(name);
       if (child != null) { // already exists
         if (!child.isDirectory()) {
@@ -528,6 +591,8 @@ public class InMemoryFileSystem extends FileSystem {
         return false;
       }
       error = insert(parent, name, new InMemoryDirectoryInfo(clock, expectedChildCount));
+    } finally {
+      lock.writeLock().unlock();
     }
     if (error != null) {
       throw error.exception(path);
@@ -551,13 +616,16 @@ public class InMemoryFileSystem extends FileSystem {
       throw Errno.EACCES.exception(path);
     }
 
-    synchronized (this) {
-      InMemoryDirectoryInfo parent = getDirectory(path.getParentDirectory());
+    lock.writeLock().lock();
+    try {
+      InMemoryDirectoryInfo parent = getDirectoryLocked(path.getParentDirectory());
       if (parent.getChild(baseNameOrWindowsDrive(path)) != null) {
         throw Errno.EEXIST.exception(path);
       }
       insert(
           parent, baseNameOrWindowsDrive(path), new InMemoryLinkInfo(clock, targetFragment), path);
+    } finally {
+      lock.writeLock().unlock();
     }
   }
 
@@ -583,13 +651,18 @@ public class InMemoryFileSystem extends FileSystem {
   }
 
   @Override
-  public synchronized Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
-    InMemoryDirectoryInfo dirInfo = getDirectory(path);
-    if (!dirInfo.isReadable()) {
-      throw Errno.EACCES.exception(path);
-    }
+  public Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
+    lock.readLock().lock();
+    try {
+      InMemoryDirectoryInfo dirInfo = getDirectoryLocked(path);
+      if (!dirInfo.isReadable()) {
+        throw Errno.EACCES.exception(path);
+      }
 
-    return new ArrayList<>(dirInfo.getAllChildren());
+      return new ArrayList<>(dirInfo.getAllChildren());
+    } finally {
+      lock.readLock().unlock();
+    }
   }
 
   @Override
@@ -597,8 +670,9 @@ public class InMemoryFileSystem extends FileSystem {
     if (followSymlinks) {
       return super.readdir(path, true);
     }
-    synchronized (this) {
-      InMemoryDirectoryInfo dirInfo = getDirectory(path);
+    lock.readLock().lock();
+    try {
+      InMemoryDirectoryInfo dirInfo = getDirectoryLocked(path);
       if (!dirInfo.isReadable()) {
         throw Errno.EACCES.exception(path);
       }
@@ -615,6 +689,8 @@ public class InMemoryFileSystem extends FileSystem {
         result.add(new Dirent(child, direntFromStat(dirInfo.getChild(child))));
       }
       return result;
+    } finally {
+      lock.readLock().unlock();
     }
   }
 
@@ -624,8 +700,9 @@ public class InMemoryFileSystem extends FileSystem {
       throw Errno.EBUSY.exception(path);
     }
 
-    synchronized (this) {
-      switch (getDirectoryErrno(path.getParentDirectory())) {
+    lock.writeLock().lock();
+    try {
+      switch (getDirectoryErrnoLocked(path.getParentDirectory())) {
         case InMemoryDirectoryInfo parent -> {
           InMemoryContentInfo child = parent.getChild(baseNameOrWindowsDrive(path));
           if (child == null) {
@@ -647,6 +724,8 @@ public class InMemoryFileSystem extends FileSystem {
           throw error.exception(path);
         }
       }
+    } finally {
+      lock.writeLock().unlock();
     }
   }
 
@@ -657,38 +736,57 @@ public class InMemoryFileSystem extends FileSystem {
   }
 
   @Override
-  public synchronized boolean setLastModifiedTimeNanosIfExists(PathFragment path, long newTime)
+  public boolean setLastModifiedTimeNanosIfExists(PathFragment path, long newTime)
       throws IOException {
-    InodeOrErrno status = inodeStatErrno(path, /* followSymlinks= */ true);
-    if (status == Errno.ENOENT) {
-      return false;
+    lock.writeLock().lock();
+    try {
+      InodeOrErrno status = inodeStatErrnoLocked(path, /* followSymlinks= */ true);
+      if (status == Errno.ENOENT) {
+        return false;
+      }
+      status
+          .inodeOrThrow(path)
+          .setLastModifiedTimeNanos(
+              newTime == Path.NOW_SENTINEL_TIME ? clock.currentTimeMillis() * 1_000_000 : newTime);
+      return true;
+    } finally {
+      lock.writeLock().unlock();
     }
-    status
-        .inodeOrThrow(path)
-        .setLastModifiedTimeNanos(
-            newTime == Path.NOW_SENTINEL_TIME ? clock.currentTimeMillis() * 1_000_000 : newTime);
-    return true;
   }
 
   @Override
-  public synchronized InputStream getInputStream(PathFragment path) throws IOException {
-    return statFile(path).getInputStream();
+  public InputStream getInputStream(PathFragment path) throws IOException {
+    lock.readLock().lock();
+    try {
+      return statFileLocked(path).getInputStream();
+    } finally {
+      lock.readLock().unlock();
+    }
   }
 
   @Override
-  public synchronized SeekableByteChannel createReadWriteByteChannel(PathFragment path)
-      throws IOException {
-    InMemoryContentInfo status = getOrCreateWritableInode(path);
-    return ((FileInfo) status).createReadWriteByteChannel();
+  public SeekableByteChannel createReadWriteByteChannel(PathFragment path) throws IOException {
+    lock.writeLock().lock();
+    try {
+      InMemoryContentInfo status = getOrCreateWritableInode(path);
+      return ((FileInfo) status).createReadWriteByteChannel();
+    } finally {
+      lock.writeLock().unlock();
+    }
   }
 
   @Override
-  public synchronized byte[] getFastDigest(PathFragment path) throws IOException {
-    return statFile(path).getFastDigest();
+  public byte[] getFastDigest(PathFragment path) throws IOException {
+    lock.readLock().lock();
+    try {
+      return statFileLocked(path).getFastDigest();
+    } finally {
+      lock.readLock().unlock();
+    }
   }
 
-  private FileInfo statFile(PathFragment path) throws IOException {
-    InMemoryContentInfo status = inodeStat(path, /*followSymlinks=*/ true);
+  private FileInfo statFileLocked(PathFragment path) throws IOException {
+    InMemoryContentInfo status = inodeStatLocked(path, /* followSymlinks= */ true);
     if (status.isDirectory()) {
       throw Errno.EISDIR.exception(path);
     }
@@ -701,20 +799,25 @@ public class InMemoryFileSystem extends FileSystem {
 
   @Override
   @Nullable
-  public synchronized byte[] getxattr(PathFragment path, String name, boolean followSymlinks)
+  public byte[] getxattr(PathFragment path, String name, boolean followSymlinks)
       throws IOException {
-    InMemoryContentInfo status = inodeStat(path, followSymlinks);
-    if (status.isDirectory()) {
-      throw Errno.EISDIR.exception(path);
+    lock.readLock().lock();
+    try {
+      InMemoryContentInfo status = inodeStatLocked(path, followSymlinks);
+      if (status.isDirectory()) {
+        throw Errno.EISDIR.exception(path);
+      }
+      if (!isReadable(path)) {
+        throw Errno.EACCES.exception(path);
+      }
+      if (!followSymlinks && status.isSymbolicLink()) {
+        return null; // xattr on symlinks not supported.
+      }
+      Preconditions.checkState(status instanceof FileInfo, status);
+      return ((FileInfo) status).getxattr(name);
+    } finally {
+      lock.readLock().unlock();
     }
-    if (!isReadable(path)) {
-      throw Errno.EACCES.exception(path);
-    }
-    if (!followSymlinks && status.isSymbolicLink()) {
-      return null; // xattr on symlinks not supported.
-    }
-    Preconditions.checkState(status instanceof FileInfo, status);
-    return ((FileInfo) status).getxattr(name);
   }
 
   /** Creates a new file at the given path and returns its inode. */
@@ -735,10 +838,15 @@ public class InMemoryFileSystem extends FileSystem {
   }
 
   @Override
-  public synchronized OutputStream getOutputStream(
-      PathFragment path, boolean append, boolean internal) throws IOException {
-    InMemoryContentInfo status = getOrCreateWritableInode(path);
-    return ((FileInfo) status).getOutputStream(append);
+  public OutputStream getOutputStream(PathFragment path, boolean append, boolean internal)
+      throws IOException {
+    lock.writeLock().lock();
+    try {
+      InMemoryContentInfo status = getOrCreateWritableInode(path);
+      return ((FileInfo) status).getOutputStream(append);
+    } finally {
+      lock.writeLock().unlock();
+    }
   }
 
   @Override
@@ -749,9 +857,10 @@ public class InMemoryFileSystem extends FileSystem {
     if (isRootDirectory(targetPath)) {
       throw Errno.EACCES.exception(targetPath);
     }
-    synchronized (this) {
-      InMemoryDirectoryInfo sourceParent = getDirectory(sourcePath.getParentDirectory());
-      InMemoryDirectoryInfo targetParent = getDirectory(targetPath.getParentDirectory());
+    lock.writeLock().lock();
+    try {
+      InMemoryDirectoryInfo sourceParent = getDirectoryLocked(sourcePath.getParentDirectory());
+      InMemoryDirectoryInfo targetParent = getDirectoryLocked(targetPath.getParentDirectory());
 
       InMemoryContentInfo sourceInode = sourceParent.getChild(baseNameOrWindowsDrive(sourcePath));
       if (sourceInode == null) {
@@ -786,6 +895,8 @@ public class InMemoryFileSystem extends FileSystem {
             sourcePath); // restore source
         throw e;
       }
+    } finally {
+      lock.writeLock().unlock();
     }
   }
 
@@ -798,8 +909,9 @@ public class InMemoryFileSystem extends FileSystem {
       throw Errno.EACCES.exception(originalPath);
     }
 
-    synchronized (this) {
-      InMemoryDirectoryInfo linkParent = getDirectory(linkPath.getParentDirectory());
+    lock.writeLock().lock();
+    try {
+      InMemoryDirectoryInfo linkParent = getDirectoryLocked(linkPath.getParentDirectory());
       // Same check used when creating a symbolic link
       if (linkParent.getChild(baseNameOrWindowsDrive(linkPath)) != null) {
         throw Errno.EEXIST.exception(linkPath);
@@ -807,9 +919,11 @@ public class InMemoryFileSystem extends FileSystem {
       insert(
           linkParent,
           baseNameOrWindowsDrive(linkPath),
-          getDirectory(originalPath.getParentDirectory())
+          getDirectoryLocked(originalPath.getParentDirectory())
               .getChild(baseNameOrWindowsDrive(originalPath)),
           linkPath);
+    } finally {
+      lock.writeLock().unlock();
     }
   }
 
