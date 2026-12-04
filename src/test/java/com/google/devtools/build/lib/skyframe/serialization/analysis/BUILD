@@ -121,6 +121,7 @@ java_test(
     name = "BazelSkycacheIntegrationTest",
     srcs = ["BazelSkycacheIntegrationTest.java"],
     deps = [
+        ":recording_event_listener",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_data",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_key",
         "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
