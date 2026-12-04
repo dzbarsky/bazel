@@ -590,8 +590,14 @@ public class CommandServer implements GrpcCommandServer.Callback {
     logger.atInfo().log("Got CancelRequest for command id %s", request.getCommandId());
     try {
       if (isValidRequestCookie(request.getCookie())) {
-        commandManager.doCancel(request);
-        responder.onNext(CancelResponse.newBuilder().setCookie(responseCookie).build());
+        CancelResponse.Builder response = CancelResponse.newBuilder().setCookie(responseCookie);
+        if (request.getPreemptAll()) {
+          response.setAllRunCommandsStopped(
+              commandManager.preemptRunCommands(Duration.ofSeconds(10)));
+        } else {
+          commandManager.doCancel(request);
+        }
+        responder.onNext(response.build());
       }
       responder.onCompleted();
     } catch (IOException e) {

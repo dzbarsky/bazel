@@ -202,11 +202,17 @@ message CancelRequest {
 
   // The id of the command to cancel.
   string command_id = 2;
+
+  // Interrupt all active Run requests, ignoring command_id and RunRequest.preemptible.
+  bool preempt_all = 3;
 }
 
 message CancelResponse {
   // The server response cookie (see RunResponse.cookie).
   string cookie = 1;
+
+  // True if every Run request selected by preempt_all finished before the timeout.
+  bool all_run_commands_stopped = 2;
 }
 
 // Passed to CommandServer.update_terminal_size to update terminal dimensions

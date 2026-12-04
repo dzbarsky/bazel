@@ -225,6 +225,7 @@ class BlazeServer final {
   // call this when this object is in disconnected state. If it returns true,
   // this object will be in connected state.
   bool Connect();
+  bool PreemptRunCommands();
 
   // Send the command line to the server and forward whatever it says to stdout
   // and stderr. Returns the desired exit code. Only call this when the server
@@ -979,10 +980,23 @@ static void RunLauncher(const string& self_path,
   blaze_server->Connect();
 
   const bool is_shutdown = ("shutdown" == option_processor.GetCommand());
+  if (startup_options.force_preempt && blaze_server->Connected() &&
+      !blaze_server->PreemptRunCommands()) {
+    BAZEL_LOG(USER) << "Stopping the Bazel server because it could not preempt "
+                       "all running commands.";
+    blaze_server->KillRunningServer(is_shutdown ? KillReason::kShutdown
+                                                : KillReason::kRestart);
+    if (is_shutdown) {
+      return;
+    }
+    logging_info->SetRestartReasonIfNotSet(SERVER_UNRESPONSIVE);
+  } else if (startup_options.force_preempt && !blaze_server->Connected() &&
+             (startup_options.batch || is_shutdown)) {
+    // StartServerAndConnect handles this for ordinary client/server commands.
+    EnsurePreviousServerProcessTerminated(server_dir, startup_options,
+                                          logging_info);
+  }
   if (!startup_options.batch && is_shutdown && !blaze_server->Connected()) {
-    // TODO(b/134525510): Connected() can return false when the server process
-    // is alive but unresponsive, so bailing early here might not always be the
-    // right thing to do.
     return;
   }
 
@@ -1097,10 +1111,7 @@ BlazeServer::BlazeServer(const StartupOptions& startup_options,
       process_info_(startup_options.output_base,
                     startup_options.server_jvm_out),
       connect_timeout_secs_(startup_options.connect_timeout_secs),
-      block_for_lock_timeout_(
-          startup_options.force_preempt
-              ? absl::InfiniteDuration()
-              : startup_options.block_for_lock_timeout),
+      block_for_lock_timeout_(startup_options.block_for_lock_timeout),
       quiet_(startup_options.quiet),
       preemptible_(startup_options.preemptible),
       force_preempt_(startup_options.force_preempt),
@@ -1173,7 +1184,7 @@ bool BlazeServer::Connect() {
   response_cookie_ = server_info.response_cookie();
 
   const pid_t server_pid = server_info.pid();
-  if (server_pid < 0) {
+  if (server_pid <= 0) {
     return false;
   }
 
@@ -1298,6 +1309,26 @@ void BlazeServer::CancelThread() {
   }
 }
 
+// Finish preemption before submitting the user's command. Once submitted, the
+// command may have side effects and cannot safely be retried on a new server.
+bool BlazeServer::PreemptRunCommands() {
+  command_server::CancelRequest request;
+  request.set_cookie(request_cookie_);
+  request.set_preempt_all(true);
+  grpc::ClientContext context;
+  context.set_deadline(DeadlineFromNow(15));
+  command_server::CancelResponse response;
+  if (!client_->Cancel(&context, request, &response).ok()) {
+    return false;
+  }
+  if (response.cookie() != response_cookie_) {
+    BAZEL_DIE(blaze_exit_code::LOCAL_ENVIRONMENTAL_ERROR)
+        << "Invalid server response cookie during preemption";
+  }
+  // Older servers ignore preempt_all and return the default value (false).
+  return response.all_run_commands_stopped();
+}
+
 void BlazeServer::SendCancelMessage() {
   std::unique_lock<std::mutex> lock(cancel_thread_mutex_);
 
@@ -1334,20 +1365,24 @@ void BlazeServer::SendTerminalSizeMessage(int columns) {
   }
 }
 
-// This will wait indefinitely until the server shuts down
 void BlazeServer::KillRunningServer(KillReason reason) {
   assert(Connected());
 
   std::unique_ptr<grpc::ClientContext> context(new grpc::ClientContext);
+  if (force_preempt_) {
+    context->set_deadline(DeadlineFromNow(10));
+  }
   command_server::RunRequest request;
   command_server::RunResponse response;
   request.set_cookie(request_cookie_);
-  request.set_block_for_lock(block_for_lock_timeout_ > absl::ZeroDuration());
-  if (block_for_lock_timeout_ != absl::InfiniteDuration()) {
-    request.set_block_for_lock_timeout_ms(
-        absl::ToInt64Milliseconds(block_for_lock_timeout_));
+  // PreemptRunCommands already gave the running commands time to stop. An
+  // older server can still honor a nonblocking shutdown.
+  const auto timeout =
+      force_preempt_ ? absl::ZeroDuration() : block_for_lock_timeout_;
+  request.set_block_for_lock(timeout > absl::ZeroDuration());
+  if (timeout != absl::InfiniteDuration()) {
+    request.set_block_for_lock_timeout_ms(absl::ToInt64Milliseconds(timeout));
   }
-  request.set_force_preempt(force_preempt_);
   request.set_client_description("pid=" + blaze::GetProcessIdAsString() +
                                  " (for shutdown)");
   request.add_arg("shutdown");
@@ -1375,33 +1410,27 @@ void BlazeServer::KillRunningServer(KillReason reason) {
   // output it in the case of a failed shutdown, or we could add a
   // special-cased field in RunResponse for this purpose.
   while (reader->Read(&response)) {
+    if (response.cookie() != response_cookie_) {
+      BAZEL_DIE(blaze_exit_code::LOCAL_ENVIRONMENTAL_ERROR)
+          << "Invalid server response cookie during shutdown";
+    }
   }
 
   grpc::Status status = reader->Finish();
   reader.reset();
   context.reset();  // necessary for destroying client_ below to be effective
-  if (status.ok()) {
-    // Check the final message from the server to see if it exited because
-    // another command holds the client lock.
-    if (response.finished()) {
-      if (response.exit_code() == blaze_exit_code::LOCK_HELD_NOBLOCK_FOR_LOCK) {
-        assert(block_for_lock_timeout_ != absl::InfiniteDuration());
-        if (block_for_lock_timeout_ <= absl::ZeroDuration()) {
-          BAZEL_DIE(blaze_exit_code::LOCK_HELD_NOBLOCK_FOR_LOCK)
-              << "Exiting because the lock is held and --noblock_for_lock was "
-                 "given.";
-        } else {
-          BAZEL_DIE(blaze_exit_code::LOCK_HELD_NOBLOCK_FOR_LOCK)
-              << "Exiting because the lock is held and --block_for_lock="
-              << absl::ToInt64Milliseconds(block_for_lock_timeout_)
-              << "ms timeout expired.";
-        }
+  if (status.ok() && !force_preempt_) {
+    if (response.finished() &&
+        response.exit_code() == blaze_exit_code::LOCK_HELD_NOBLOCK_FOR_LOCK) {
+      if (timeout <= absl::ZeroDuration()) {
+        BAZEL_DIE(blaze_exit_code::LOCK_HELD_NOBLOCK_FOR_LOCK)
+            << "Exiting because the lock is held and --noblock_for_lock was "
+               "given.";
       }
+      BAZEL_DIE(blaze_exit_code::LOCK_HELD_NOBLOCK_FOR_LOCK)
+          << "Exiting because the lock is held and --block_for_lock="
+          << absl::ToInt64Milliseconds(timeout) << "ms timeout expired.";
     }
-
-    // If for any reason the shutdown request failed to initiate a termination,
-    // this is a bug. Yes, this means the server won't be forced to shut down,
-    // which might be the preferred behavior, but it will help identify the bug.
     assert(response.termination_expected());
   }
 
@@ -1412,9 +1441,13 @@ void BlazeServer::KillRunningServer(KillReason reason) {
 
   // Wait for the server process to terminate (if we know the server PID).
   // If it does not terminate itself gracefully within 1m, terminate it.
+  const unsigned int wait_seconds =
+      force_preempt_ && !(status.ok() && response.termination_expected())
+          ? 0
+          : kPostShutdownGracePeriodSeconds;
   if (process_info_.server_pid_ > 0 &&
       !AwaitServerProcessTermination(process_info_.server_pid_, output_base_,
-                                     kPostShutdownGracePeriodSeconds,
+                                     wait_seconds,
                                      TerminationReason::kShutdownRequest)) {
     if (!status.ok()) {
       BAZEL_LOG(WARNING)
@@ -1423,7 +1456,11 @@ void BlazeServer::KillRunningServer(KillReason reason) {
           << status.error_message() << "', log file: '"
           << process_info_.jvm_log_file_.AsPrintablePath() << "')";
     }
-    KillServerProcess(process_info_.server_pid_, output_base_);
+    if (GetServerPid(output_base_.GetRelative("server")) ==
+            process_info_.server_pid_ &&
+        VerifyServerProcess(process_info_.server_pid_, output_base_)) {
+      KillServerProcess(process_info_.server_pid_, output_base_);
+    }
   }
 }
 
