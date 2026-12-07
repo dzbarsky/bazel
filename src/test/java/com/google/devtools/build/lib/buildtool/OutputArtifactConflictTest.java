@@ -816,6 +816,14 @@ public class OutputArtifactConflictTest extends BuildIntegrationTestCase {
                 ctx.files.srcs,
                 transitive = [dep[DefaultInfo].files for dep in ctx.attr.deps],
             )
+            # Share the dependency subtree and add a same-owner edge on the second action.
+            marker = ctx.actions.declare_file(ctx.attr.name + ".marker")
+            ctx.actions.run_shell(
+                inputs = inputs,
+                outputs = [marker],
+                command = "touch %s" % marker.path,
+            )
+            inputs = depset([marker], transitive = [inputs])
             output = ctx.actions.declare_file(ctx.attr.name + ".out")
             command = "echo $@ > %s" % (output.path)
             args = ctx.actions.args()
@@ -851,6 +859,7 @@ public class OutputArtifactConflictTest extends BuildIntegrationTestCase {
 
         dummy(
             name = "top_level_a",
+            srcs = ["dummy.bzl"],
             deps = [":conflict_second"],
         )
 
