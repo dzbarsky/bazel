@@ -523,6 +523,10 @@ public final class SkyframeBuildView {
 
     // Intra-target conflict would mean an error in evaluationResult.
     if (!evaluationResult.hasError() && interTargetConflicts.isEmpty()) {
+      // A request that skipped conflict checking (e.g. cquery) cannot clear a previous conflict.
+      if (checkForActionConflicts) {
+        foundActionConflictInLatestCheck = false;
+      }
       return new SkyframeAnalysisResult(
           /* hasLoadingError= */ false,
           /* hasAnalysisError= */ false,
