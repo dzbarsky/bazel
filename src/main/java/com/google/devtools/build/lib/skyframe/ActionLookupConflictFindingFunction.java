@@ -25,12 +25,16 @@ import com.google.devtools.build.lib.bugreport.BugReport;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.collect.compacthashset.CompactHashSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+import com.google.devtools.build.lib.collect.nestedset.NestedSetVisitor;
+import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.SkycacheReaderDepsProvider;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyFunctionException;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.SkyframeLookupResult;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -66,16 +70,46 @@ public class ActionLookupConflictFindingFunction implements SkyFunction {
       return null;
     }
 
-    Set<ActionLookupConflictFindingValue.Key> depKeys = CompactHashSet.create();
+    if (alValue.getActions().isEmpty()) {
+      return ActionLookupConflictFindingValue.INSTANCE;
+    }
+    Set<ActionLookupKey> owners = CompactHashSet.create();
+    NestedSetVisitor.Receiver<Artifact> collect =
+        input -> {
+          if (input instanceof Artifact.DerivedArtifact derived) {
+            owners.add(derived.getGeneratingActionKey().getActionLookupKey());
+          }
+        };
+    NestedSetVisitor<Artifact> visitor = null;
     for (ActionAnalysisMetadata action : alValue.getActions()) {
       if (actionConflicts.containsKey(action)) {
         throw new ActionConflictFunctionException(actionConflicts.get(action));
       }
-      convertArtifacts(action.getInputs()).forEach(depKeys::add);
+      NestedSet<Artifact> inputs = action.getInputs();
+      // Flat inputs are cheap to iterate. LINK_ORDER needs the reversal performed by toList().
+      if (inputs.getApproxDepth() <= 2 || inputs.getOrder() == Order.LINK_ORDER) {
+        for (Artifact input : inputs.toList()) {
+          collect.accept(input);
+        }
+      } else {
+        // Visit shared subtrees once across all actions of this owner.
+        if (visitor == null) {
+          visitor =
+              new NestedSetVisitor<>(collect, NestedSetVisitor.VisitedState.create(a -> true));
+        }
+        visitor.visit(inputs);
+      }
     }
-    // Avoid silly cycles.
-    depKeys.remove(skyKey);
 
+    // Avoid self-edges and intern only one conflict key per generating owner.
+    owners.remove(lookupKey);
+    if (owners.isEmpty()) {
+      return ActionLookupConflictFindingValue.INSTANCE;
+    }
+    List<ActionLookupConflictFindingValue.Key> depKeys = new ArrayList<>(owners.size());
+    for (ActionLookupKey owner : owners) {
+      depKeys.add(ActionLookupConflictFindingValue.key(owner));
+    }
     SkyframeLookupResult result = env.getValuesAndExceptions(depKeys);
     if (env.valuesMissing()) {
       return null;
