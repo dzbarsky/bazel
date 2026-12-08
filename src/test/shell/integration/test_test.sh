@@ -46,6 +46,52 @@ function set_up() {
 
 #### TESTS #############################################################
 
+function test_exact_timeout() {
+  add_rules_shell "MODULE.bazel"
+  local -r pkg=$FUNCNAME
+  mkdir -p "$pkg" || fail "mkdir failed"
+  cat >"$pkg/defs.bzl" <<'EOF'
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+def _impl(name, visibility, **kwargs):
+    sh_test(name = name, visibility = visibility, **kwargs)
+
+wrapped_test = macro(implementation = _impl, inherit_attrs = sh_test)
+EOF
+  cat >"$pkg/BUILD" <<'BUILD'
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load(":defs.bzl", "wrapped_test")
+
+sh_test(name = "exact", srcs = ["show.sh"], timeout = 10)
+sh_test(name = "named", srcs = ["show.sh"], timeout = "short")
+wrapped_test(name = "wrapped", srcs = ["show.sh"], timeout = 90)
+BUILD
+  cat >"$pkg/show.sh" <<'SH'
+#!/bin/sh
+echo "deadline=$TEST_TIMEOUT"
+SH
+  chmod +x "$pkg/show.sh"
+
+  bazel test --test_output=all --test_timeout=300,-1,-1,-1 \
+      --build_event_json_file="$TEST_TMPDIR/events" "//$pkg:all" &>"$TEST_log" \
+      || fail "test with exact timeout failed"
+  expect_log "deadline=10$"
+  expect_log "deadline=90$"
+  expect_log "deadline=300$"
+  grep -q '"testTimeout":"10s"' "$TEST_TMPDIR/events" || fail "wrong timeout in BEP"
+
+  bazel test --test_output=all --test_timeout=45 "//$pkg:exact" &>"$TEST_log" \
+      || fail "test with timeout override failed"
+  expect_log "deadline=45$"
+
+  bazel test --nobuild --test_timeout=90,-1,-1,-1 "//$pkg:wrapped" &>"$TEST_log" \
+      || fail "timeout equal to the configured short limit should be valid"
+  bazel test --nobuild --test_timeout=60,-1,-1,-1 "//$pkg:wrapped" &>"$TEST_log" \
+      && fail "timeout above the configured short limit should fail analysis"
+  expect_log "90s exceeds the configured short timeout of 60s"
+  expect_log "Lower the value or use a named timeout"
+}
+
 function test_passing_test_is_reported_correctly() {
   add_rules_shell "MODULE.bazel"
   local -r pkg=$FUNCNAME
