@@ -908,7 +908,7 @@ public class TestRunnerAction extends AbstractAction
 
   /** Returns the timeout for this test action, respecting the value of {@code --test_timeout}. */
   public Duration getTimeout() {
-    return testConfiguration.getTestTimeout().get(testProperties.getTimeout());
+    return testProperties.getTimeoutDuration();
   }
 
   public Artifact getTestLog() {
