@@ -27,6 +27,7 @@ import com.google.devtools.build.lib.packages.TestSize;
 import com.google.devtools.build.lib.packages.TestTimeout;
 import com.google.devtools.build.lib.packages.Type;
 import com.google.devtools.build.lib.packages.Types;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -59,6 +60,7 @@ public class TestTargetProperties {
 
   private final TestSize size;
   private final TestTimeout timeout;
+  private final Duration timeoutDuration;
   private final List<String> tags;
   private final boolean isRemotable;
   private final boolean isFlaky;
@@ -94,6 +96,7 @@ public class TestTargetProperties {
     boolean incompatibleExclusiveTestSandboxed = false;
 
     testConfiguration = ruleContext.getFragment(TestConfiguration.class);
+    timeoutDuration = resolveTimeout(ruleContext);
     if (testConfiguration != null) {
       incompatibleExclusiveTestSandboxed = testConfiguration.incompatibleExclusiveTestSandboxed();
     }
@@ -141,6 +144,33 @@ public class TestTargetProperties {
 
   public TestTimeout getTimeout() {
     return timeout;
+  }
+
+  private Duration resolveTimeout(RuleContext ruleContext) {
+    if (testConfiguration == null) {
+      return timeout.getTimeout();
+    }
+    Map<TestTimeout, Duration> timeouts = testConfiguration.getTestTimeout();
+    Duration configured = timeouts.get(timeout);
+    Duration requested =
+        TestTimeout.getExplicitTimeout(ruleContext.attributes().get("timeout", Type.STRING));
+    if (requested == null) {
+      return configured;
+    }
+    if (requested.compareTo(configured) > 0) {
+      ruleContext.attributeError(
+          "timeout",
+          String.format(
+              "%ds exceeds the configured short timeout of %ds. Lower the value or use a named"
+                  + " timeout",
+              requested.toSeconds(), configured.toSeconds()));
+    }
+    // A uniform --test_timeout override applies to every test, including when debugging.
+    return timeouts.values().stream().allMatch(configured::equals) ? configured : requested;
+  }
+
+  public Duration getTimeoutDuration() {
+    return timeoutDuration;
   }
 
   public List<String> getTags() {
