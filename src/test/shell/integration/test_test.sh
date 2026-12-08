@@ -84,11 +84,12 @@ SH
       || fail "test with timeout override failed"
   expect_log "deadline=45$"
 
-  bazel test --nobuild --test_timeout=90,-1,-1,-1 "//$pkg:wrapped" &>"$TEST_log" \
-      || fail "timeout equal to the configured short limit should be valid"
-  bazel test --nobuild --test_timeout=60,-1,-1,-1 "//$pkg:wrapped" &>"$TEST_log" \
-      && fail "timeout above the configured short limit should fail analysis"
-  expect_log "90s exceeds the configured short timeout of 60s"
+  bazel test --nobuild --test_timeout=180,-1,-1,-1 "//$pkg:wrapped" &>"$TEST_log" \
+      || fail "timeout equal to half of short should be valid"
+  bazel test --nobuild --test_timeout=179,-1,-1,-1 "//$pkg:wrapped" &>"$TEST_log" \
+      && fail "timeout above half of short should fail analysis"
+  expect_log "90s exceeds the 89s limit for numeric timeouts"
+  expect_log "half of the configured short timeout of 179s"
   expect_log "Lower the value or use a named timeout"
 }
 
