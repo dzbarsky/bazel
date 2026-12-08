@@ -157,13 +157,14 @@ public class TestTargetProperties {
     if (requested == null) {
       return configured;
     }
-    if (requested.compareTo(configured) > 0) {
+    long maxSeconds = configured.toSeconds() / 2;
+    if (requested.toSeconds() > maxSeconds) {
       ruleContext.attributeError(
           "timeout",
           String.format(
-              "%ds exceeds the configured short timeout of %ds. Lower the value or use a named"
-                  + " timeout",
-              requested.toSeconds(), configured.toSeconds()));
+              "%ds exceeds the %ds limit for numeric timeouts (half of the configured short"
+                  + " timeout of %ds). Lower the value or use a named timeout",
+              requested.toSeconds(), maxSeconds, configured.toSeconds()));
     }
     // A uniform --test_timeout override applies to every test, including when debugging.
     return timeouts.values().stream().allMatch(configured::equals) ? configured : requested;
