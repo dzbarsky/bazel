@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableRangeMap;
 import com.google.common.collect.Range;
 import com.google.common.collect.RangeMap;
+import com.google.common.primitives.Ints;
 import com.google.devtools.common.options.Converter;
 import com.google.devtools.common.options.OptionsParsingException;
 import java.time.Duration;
@@ -111,12 +112,22 @@ public enum TestTimeout {
     this.timeout = timeout;
   }
 
-  /**
-   * Returns the enum associated with a test's timeout or null if the tag is not lower case or an
-   * unknown size.
-   */
+  /** Returns a positive, explicit test timeout, or null for a named or invalid timeout. */
+  @Nullable
+  public static Duration getExplicitTimeout(String attr) {
+    if (!attr.endsWith("s") || attr.charAt(0) == '0') {
+      return null;
+    }
+    Integer seconds = Ints.tryParse(attr.substring(0, attr.length() - 1));
+    return seconds != null && seconds > 0 ? Duration.ofSeconds(seconds) : null;
+  }
+
+  /** Numeric timeouts are short tests. Analysis checks the configured limit. */
   @Nullable
   public static TestTimeout getTestTimeout(String attr) {
+    if (attr.endsWith("s")) {
+      return getExplicitTimeout(attr) != null ? SHORT : null;
+    }
     if (!attr.equals(attr.toLowerCase())) {
       return null;
     }
@@ -142,14 +153,7 @@ public enum TestTimeout {
       // TODO(b/297857068): refactor ConfiguredTargetAndData and remove this branch.
       return null;
     }
-    if (!attr.equals(attr.toLowerCase())) {
-      return null; // attribute values must be lowercase
-    }
-    try {
-      return TestTimeout.valueOf(attr.toUpperCase(Locale.ENGLISH));
-    } catch (IllegalArgumentException e) {
-      return null;
-    }
+    return getTestTimeout(attr);
   }
 
   @Override
