@@ -35,6 +35,7 @@ import java.util.Map;
 import javax.annotation.Nullable;
 import net.starlark.java.eval.EvalException;
 import net.starlark.java.eval.Starlark;
+import net.starlark.java.eval.StarlarkInt;
 import net.starlark.java.spelling.SpellChecker;
 
 /** Provides access to the attributes of a rule or macro class. */
@@ -260,6 +261,13 @@ public class AttributeProvider {
       // Convert the build-lang value to a native value, if necessary.
       Object nativeAttributeValue;
       if (attributeValues.valuesAreBuildLanguageTyped()) {
+        // The built-in test timeout stays a string in ctx.attr and query. Macros can inherit it.
+        if (attributeValue instanceof StarlarkInt seconds
+            && attributeName.equals("timeout")
+            && attr.getType() == Type.STRING
+            && !attr.starlarkDefined()) {
+          attributeValue = seconds + "s";
+        }
         try {
           nativeAttributeValue =
               BuildType.convertFromBuildLangType(
