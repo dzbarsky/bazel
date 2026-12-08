@@ -21,6 +21,7 @@ import static com.google.devtools.build.lib.packages.TestTimeout.MODERATE;
 import static com.google.devtools.build.lib.packages.TestTimeout.SHORT;
 import static com.google.devtools.build.lib.packages.TestTimeout.getSuggestedTestTimeout;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -33,6 +34,17 @@ import org.junit.runners.JUnit4;
  */
 @RunWith(JUnit4.class)
 public class TestTimeoutTest {
+
+  @Test
+  public void numericTimeoutUsesShortCategory() {
+    assertThat(TestTimeout.getTestTimeout("1s")).isEqualTo(SHORT);
+    assertThat(TestTimeout.getTestTimeout("90s")).isEqualTo(SHORT);
+    assertThat(TestTimeout.getExplicitTimeout("90s")).isEqualTo(Duration.ofSeconds(90));
+    assertThat(TestTimeout.getExplicitTimeout("short")).isNull();
+    for (String invalid : List.of("s", "0s", "-1s", "01s", "1.5s", "15", "99999999999s")) {
+      assertWithMessage(invalid).that(TestTimeout.getTestTimeout(invalid)).isNull();
+    }
+  }
 
   @Test
   public void testBasicConversion() throws Exception {

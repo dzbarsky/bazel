@@ -68,6 +68,7 @@ public final class TestProvider implements TransitiveInfoProvider {
     private final int shards;
     private final boolean runsDetectsFlakes;
     private final TestTimeout timeout;
+    private final long timeoutSeconds;
     private final String testRuleClass;
     private final ImmutableList<Artifact.DerivedArtifact> testStatusArtifacts;
     private final ImmutableList<ActionInput> outputs;
@@ -82,6 +83,7 @@ public final class TestProvider implements TransitiveInfoProvider {
         int shards,
         boolean runsDetectsFlakes,
         TestTimeout timeout,
+        long timeoutSeconds,
         String testRuleClass,
         ImmutableList<Artifact.DerivedArtifact> testStatusArtifacts,
         ImmutableList<ActionInput> outputs,
@@ -90,6 +92,7 @@ public final class TestProvider implements TransitiveInfoProvider {
       this.shards = shards;
       this.runsDetectsFlakes = runsDetectsFlakes;
       this.timeout = timeout;
+      this.timeoutSeconds = timeoutSeconds;
       this.testRuleClass = testRuleClass;
       this.testStatusArtifacts = testStatusArtifacts;
       this.outputs = outputs;
@@ -114,6 +117,10 @@ public final class TestProvider implements TransitiveInfoProvider {
     /** Returns the timeout of this test. */
     public TestTimeout getTimeout() {
       return timeout;
+    }
+
+    public long getTimeoutSeconds() {
+      return timeoutSeconds;
     }
 
     /** Returns the test rule class. */
