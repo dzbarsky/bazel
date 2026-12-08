@@ -592,14 +592,16 @@ class RemoteRepoContentsCacheTest(
             'repo(name = "my_repo")',
         ],
     )
-    self.ScratchFile('BUILD.bazel', ['exports_files(["input.txt"])'])
-    self.ScratchFile('input.txt', ['input'])
+    self.ScratchFile('BUILD.bazel')
+    # A batch larger than 4 KiB is stored in the CAS and can be evicted.
+    env_name = 'X' * 5000
     self.ScratchFile(
         'repo.bzl',
         [
             'def _repo_impl(rctx):',
             '  rctx.file("BUILD", "exports_files([\'data.txt\'])")',
-            '  rctx.file("data.txt", rctx.read(Label("//:input.txt")))',
+            f'  rctx.getenv("{env_name}")',
+            '  rctx.file("data.txt", "data")',
             '  print("JUST FETCHED")',
             '  return rctx.repo_metadata(reproducible=True)',
             'repo = repository_rule(_repo_impl)',
@@ -610,7 +612,7 @@ class RemoteRepoContentsCacheTest(
     self.assertIn('JUST FETCHED', '\n'.join(stderr))
 
     # The repo is refetched after its batch of recorded inputs is lost.
-    self.DeleteCasEntry(b'FILE:@@//input.txt\n')
+    self.DeleteCasEntry(f'ENV:{env_name}\n'.encode())
     self.RunBazel(['clean', '--expunge'])
     _, _, stderr = self.RunBazel(['build', '@my_repo//:data.txt'])
     self.assertIn('JUST FETCHED', '\n'.join(stderr))

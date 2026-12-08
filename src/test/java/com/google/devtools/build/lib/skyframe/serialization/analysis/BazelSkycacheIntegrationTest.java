@@ -669,7 +669,7 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     assertUploadSuccess("//scope:root");
     var key = ConfiguredTargetKey.fromConfiguredTarget(getConfiguredTarget("//scope:root"));
     var value = getSkyframeExecutor().getEvaluator().getExistingValue(key);
-    var deps = getSkyframeExecutor().getSkycacheReaderDepsProvider();
+    var deps = getLastSkycacheReaderDeps();
     var codecs = deps.getObjectCodecs();
     var service = deps.getFingerprintValueService();
     var malformed =
@@ -696,11 +696,7 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     addOptions(DOWNLOAD_MODE_OPTION);
     buildTarget("//scope:root");
     // Fallback has cold prerequisites and restarts; the rejected payload must not be retried.
-    assertThat(
-            getCommandEnvironment()
-                .getRemoteAnalysisCachingEventListener()
-                .getSerializationExceptionCounts())
-        .isEqualTo(1);
+    assertThat(getSkycacheListener().getSerializationExceptionCounts()).isEqualTo(1);
     assertThat(getSkycacheListener().getCacheHits()).isEmpty();
   }
 
