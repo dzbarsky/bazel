@@ -32,7 +32,6 @@ import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FilesetOutputSymlink;
 import com.google.devtools.build.lib.analysis.TopLevelArtifactHelper.ArtifactsInOutputGroup;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
-import com.google.devtools.build.lib.analysis.test.TestConfiguration;
 import com.google.devtools.build.lib.analysis.test.TestProvider;
 import com.google.devtools.build.lib.bugreport.BugReport;
 import com.google.devtools.build.lib.buildeventstream.ArtifactGroupNamer;
@@ -55,7 +54,6 @@ import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
-import com.google.devtools.build.lib.packages.TestTimeout;
 import com.google.devtools.build.lib.server.FailureDetails;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetAndData;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
@@ -121,7 +119,6 @@ public final class TargetCompleteEvent
   private final Label originalLabel;
   private final boolean isTest;
   private final boolean announceTargetSummary;
-  @Nullable private final Long testTimeoutSeconds;
   @Nullable private final TestProvider.TestParams testParams;
   private final BuildEvent configurationEvent;
   private final BuildEventId configEventId;
@@ -154,7 +151,6 @@ public final class TargetCompleteEvent
     this.outputs = outputs;
     this.isTest = isTest;
     this.announceTargetSummary = announceTargetSummary;
-    this.testTimeoutSeconds = isTest ? getTestTimeoutSeconds(targetAndData) : null;
     BuildConfigurationValue configuration = targetAndData.getConfiguration();
     this.configEventId = configurationId(configuration);
     this.configurationEvent = configuration != null ? configuration.toBuildEvent() : null;
@@ -438,6 +434,7 @@ public final class TargetCompleteEvent
     builder.addAllTag(tags).addAllOutputGroup(getOutputFilesByGroup(converters));
 
     if (isTest) {
+      long testTimeoutSeconds = testParams.getTimeoutSeconds();
       builder.setTestTimeout(Durations.fromSeconds(testTimeoutSeconds));
       builder.setTestTimeoutSeconds(testTimeoutSeconds);
     }
@@ -563,21 +560,5 @@ public final class TargetCompleteEvent
           completionContext, builder::addInlineFiles, converters, artifactListSupplier.get());
     }
     return builder.build();
-  }
-
-  /**
-   * Returns timeout value in seconds that should be used for all test actions under this configured
-   * target. We always use the "categorical timeouts" which are based on the --test_timeout flag. A
-   * rule picks its timeout but ends up with the same effective value as all other rules in that
-   * category and configuration.
-   */
-  private static Long getTestTimeoutSeconds(ConfiguredTargetAndData targetAndData) {
-    BuildConfigurationValue configuration = targetAndData.getConfiguration();
-    TestTimeout categoricalTimeout = targetAndData.getTestTimeout();
-    return configuration
-        .getFragment(TestConfiguration.class)
-        .getTestTimeout()
-        .get(categoricalTimeout)
-        .toSeconds();
   }
 }
