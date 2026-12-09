@@ -4689,7 +4689,7 @@ class BazelLockfileTest(test_base.TestBase):
 
     self.RunBazel(['build', '@hello//:all', '--lockfile_mode=error'])
 
-  def testNarrowBuildAfterHiddenLockfileUpdateKeepsUnrelatedPackages(self):
+  def testNarrowBuildAfterWorkspaceLockfileUpdateKeepsUnrelatedPackages(self):
     """Regression test for https://github.com/bazelbuild/bazel/issues/33075."""
     self.ScratchFile(
         'MODULE.bazel',
@@ -4711,7 +4711,7 @@ class BazelLockfileTest(test_base.TestBase):
             'def _ext_a_impl(mctx):',
             '  _repo(name = "a")',
             '  mctx.read(mctx.path(Label("//:input_a.txt")))',
-            '  return mctx.extension_metadata(reproducible = True)',
+            '  return mctx.extension_metadata(reproducible = False)',
             'def _ext_b_impl(mctx):',
             '  _repo(name = "b")',
             '  return mctx.extension_metadata(reproducible = True)',
@@ -4733,8 +4733,8 @@ class BazelLockfileTest(test_base.TestBase):
     self.RunBazel(['build', '--nobuild'] + all_targets)
 
     def assert_reloaded_packages(input_a, flags, expected):
-      # Rerunning ext_a rewrites the hidden lockfile, so the next command sees
-      # every node that depends on the lockfile as dirty.
+      # Rerunning ext_a rewrites MODULE.bazel.lock, which both extensions read.
+      # The next command sees packages that load from either repository as dirty.
       self.ScratchFile('input_a.txt', [input_a])
       self.RunBazel(['build', '--nobuild'] + flags + all_targets)
       # The narrow build only verifies the dirty nodes of p0, which change
