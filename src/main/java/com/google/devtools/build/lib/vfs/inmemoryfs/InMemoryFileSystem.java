@@ -374,7 +374,7 @@ public class InMemoryFileSystem extends FileSystem {
   // is unlinked (including renames) or an ancestor's search permission changes. Never cache misses.
   private record DirectoryLookup(PathFragment path, InMemoryDirectoryInfo inode) {}
 
-  @Nullable private DirectoryLookup directory;
+  @Nullable private transient DirectoryLookup directory;
 
   /**
    * Given 'path', returns the existing directory inode it designates, following symbolic links.
