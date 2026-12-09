@@ -111,6 +111,9 @@ public interface AnalysisEnvironment extends ActionRegistry {
    */
   ImmutableList<ActionAnalysisMetadata> getRegisteredActions();
 
+  /** Whether the evaluator retains the dependency edges needed by post-analysis queries. */
+  boolean tracksStateForIncrementality();
+
   /**
    * Returns the Skyframe SkyFunction.Environment if available. Otherwise, null.
    *

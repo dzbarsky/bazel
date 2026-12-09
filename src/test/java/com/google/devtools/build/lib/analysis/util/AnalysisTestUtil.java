@@ -174,6 +174,11 @@ public final class AnalysisTestUtil {
     }
 
     @Override
+    public boolean tracksStateForIncrementality() {
+      return true;
+    }
+
+    @Override
     public SkyFunction.Environment getSkyframeEnv() {
       return null;
     }

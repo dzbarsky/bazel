@@ -1448,6 +1448,7 @@ public final class SkyframeBuildView {
         owner,
         extendedSanityChecks,
         allowAnalysisFailures,
+        skyframeExecutor.tracksStateForIncrementality(),
         eventHandler,
         env,
         starlarkBuiltinsValue);
