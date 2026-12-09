@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import javax.annotation.Nullable;
 import net.starlark.java.eval.Compactable;
 import net.starlark.java.eval.EvalException;
@@ -45,6 +46,53 @@ public class StarlarkInfoNoSchema extends StarlarkInfo {
   static final class FieldNames {
     private static final Interner<FieldNames> interner = BlazeInterners.newWeakInterner();
     private final ImmutableList<String> names;
+
+    // Shared by all structs with this ordered set of fields. A small table bounds the work
+    // on common lookups. On crowded hashes use the original sorted-list search.
+    private transient volatile short[] slots;
+
+    private static int hashSlot(String name, int mask) {
+      int hash = name.hashCode() * 0x9e3779b9;
+      return (hash ^ (hash >>> 16)) & mask;
+    }
+
+    private short[] newSlots() {
+      short[] table = new short[Integer.highestOneBit(names.size() - 1) << 2];
+      int mask = table.length - 1;
+      for (int i = 0; i < names.size(); i++) {
+        int slot = hashSlot(names.get(i), mask);
+        for (int k = 0; k < 5; k++) {
+          if (table[slot] == 0) {
+            table[slot] = (short) (i + 1);
+            break;
+          }
+          slot = (slot + 1) & mask;
+        }
+      }
+      return table;
+    }
+
+    int index(String name) {
+      if (names.size() <= BINARY_SEARCH_THRESHOLD) {
+        return names.indexOf(name);
+      }
+      if (names.size() >= 12 && names.size() <= 2048) {
+        short[] table = slots;
+        if (table == null) {
+          slots = table = newSlots();
+        }
+        int mask = table.length - 1;
+        int slot = hashSlot(name, mask);
+        for (int k = 0; k < 5; k++) {
+          int i = table[slot] - 1;
+          if (i < 0 || names.get(i).equals(name)) {
+            return i;
+          }
+          slot = (slot + 1) & mask;
+        }
+      }
+      return Collections.binarySearch(names, name);
+    }
 
     private FieldNames(ImmutableList<String> names) {
       this.names = names;
@@ -71,21 +119,80 @@ public class StarlarkInfoNoSchema extends StarlarkInfo {
   // Values in the same order as the sorted field names.
   private final Object[] table;
 
-  private StarlarkInfoNoSchema(
-      Provider provider, ImmutableList<String> fieldNames, Object[] table) {
+  static FieldNames internNames(ImmutableList<String> names) {
+    return FieldNames.intern(new FieldNames(names));
+  }
+
+  StarlarkInfoNoSchema(Provider provider, FieldNames names, Object[] table) {
     this.provider = provider;
-    this.fieldNames = FieldNames.intern(new FieldNames(fieldNames));
+    this.fieldNames = names;
     this.table = table;
   }
 
+  private StarlarkInfoNoSchema(
+      Provider provider, ImmutableList<String> fieldNames, Object[] table) {
+    this(provider, internNames(fieldNames), table);
+  }
+
+  // ctx.attr, ctx.files and related structs have a small set of recurring schemas.
+  // Each slot is only a hint. FieldNames is immutable, so concurrent replacement or
+  // a stale read can affect the hit rate but cannot change which fields are used.
+  private static final AtomicReferenceArray<FieldNames> recentNames =
+      new AtomicReferenceArray<>(512);
+  private static final FieldNames EMPTY_NAMES = FieldNames.intern(new FieldNames(ImmutableList.of()));
+  private static final Object[] EMPTY_VALUES = new Object[0];
+
   StarlarkInfoNoSchema(Provider provider, Map<String, Object> values) {
     this.provider = provider;
+    int size = values.size();
+    if (size == 0) {
+      this.fieldNames = EMPTY_NAMES;
+      this.table = EMPTY_VALUES;
+      return;
+    }
+
+    this.table = new Object[size];
+    int slot = -1;
+    // Only ordinary HashMaps have the required String equality and side-effect-free
+    // get. In particular, a TreeMap comparator could consider distinct keys equal.
+    if (values.getClass() == HashMap.class
+        && size <= 128
+        && this instanceof StarlarkInfoWithMessage) {
+      String first = values.keySet().iterator().next();
+      if (first != null) {
+        slot = (size * 31 + first.hashCode()) & (recentNames.length() - 1);
+        FieldNames cached = recentNames.get(slot);
+        if (cached != null && cached.names.size() == size && populate(cached.names, values)) {
+          this.fieldNames = cached;
+          return;
+        }
+      }
+    }
+
     ImmutableList<String> keys = ImmutableList.sortedCopyOf(values.keySet());
     this.fieldNames = FieldNames.intern(new FieldNames(keys));
-    this.table = new Object[keys.size()];
-    for (int i = 0; i < table.length; i++) {
+    for (int i = 0; i < size; i++) {
       table[i] = Starlark.checkValid(values.get(keys.get(i)));
     }
+    if (slot >= 0) {
+      recentNames.set(slot, fieldNames);
+    }
+  }
+
+  private boolean populate(ImmutableList<String> names, Map<String, Object> values) {
+    // Equal cardinality plus a non-null value for every distinct key proves equality.
+    // Defer validation until the entire shape is known to preserve the error order.
+    for (int i = 0; i < table.length; i++) {
+      Object value = values.get(names.get(i));
+      if (value == null) {
+        return false;
+      }
+      table[i] = value;
+    }
+    for (Object value : table) {
+      Starlark.checkValid(value);
+    }
+    return true;
   }
 
   @Override
@@ -216,12 +323,7 @@ public class StarlarkInfoNoSchema extends StarlarkInfo {
   @Nullable
   @Override
   public Object getValue(String name) {
-    int i;
-    if (table.length <= BINARY_SEARCH_THRESHOLD) {
-      i = fieldNames.names.indexOf(name);
-    } else {
-      i = Collections.binarySearch(fieldNames.names, name);
-    }
+    int i = fieldNames.index(name);
     return i < 0 ? null : table[i];
   }
 
