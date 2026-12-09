@@ -33,6 +33,7 @@ import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.packages.Aspect;
 import com.google.devtools.build.lib.packages.NoSuchThingException;
+import com.google.devtools.build.lib.packages.Target;
 import com.google.devtools.build.lib.skyframe.AspectCreationException;
 import com.google.devtools.build.lib.skyframe.BaseTargetPrerequisitesSupplier;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetAndData;
@@ -42,6 +43,7 @@ import com.google.devtools.build.lib.skyframe.LoadAspectsValue;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.state.StateMachine;
+import com.google.devtools.build.skyframe.state.StateMachine.Tasks;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Map;
@@ -62,8 +64,7 @@ import net.starlark.java.eval.EvalException;
  * resulting values.
  */
 final class PrerequisitesProducer
-    implements StateMachine,
-        ConfiguredTargetAndDataProducer.ResultSink,
+    implements ConfiguredTargetAndDataProducer.ResultSink,
         ConfiguredAspectProducer.ResultSink {
   interface ResultSink {
     void acceptPrerequisitesValue(ConfiguredTargetAndData[] prerequisites);
@@ -127,55 +128,44 @@ final class PrerequisitesProducer
     this.requestedKeys = new ConfiguredTargetKey[size];
   }
 
-  @Override
-  public StateMachine step(Tasks tasks) {
+  StateMachine start(@Nullable Target localTarget) {
+    if (configuration.kind() == AttributeConfiguration.Kind.SPLIT) {
+      return this::computeSplitPrerequisites;
+    }
+    // A single prerequisite needs no child task. Continue directly to aspect processing.
+    ConfiguredTargetKey key = getPrerequisiteKey(
+        configuration.kind() == AttributeConfiguration.Kind.UNARY ? configuration.unary() : null);
+    if (configuration.kind() == AttributeConfiguration.Kind.UNARY) {
+      requestedKeys[0] = key;
+    }
+    return new ConfiguredTargetAndDataProducer(
+        key,
+        configuration.kind() == AttributeConfiguration.Kind.NULL_TRANSITION_KEYS
+            ? configuration.nullTransitionKeys()
+            : ImmutableList.of(),
+        parameters.transitiveState(),
+        this,
+        /* outputIndex= */ 0,
+        useBaseTargetPrerequisitesSupplier ? parameters.baseTargetPrerequisitesSupplier() : null,
+        localTarget,
+        this::computeConfiguredAspects);
+  }
+
+  private StateMachine computeSplitPrerequisites(Tasks tasks) {
     BaseTargetPrerequisitesSupplier baseTargetPrerequisitesSupplier =
         useBaseTargetPrerequisitesSupplier ? parameters.baseTargetPrerequisitesSupplier() : null;
-    switch (configuration.kind()) {
-      case VISIBILITY ->
-          tasks.enqueue(
-              new ConfiguredTargetAndDataProducer(
-                  getPrerequisiteKey(/* configurationKey= */ null),
-                  /* transitionKeys= */ ImmutableList.of(),
-                  parameters.transitiveState(),
-                  (ConfiguredTargetAndDataProducer.ResultSink) this,
-                  /* outputIndex= */ 0,
-                  baseTargetPrerequisitesSupplier));
-      case NULL_TRANSITION_KEYS ->
-          tasks.enqueue(
-              new ConfiguredTargetAndDataProducer(
-                  getPrerequisiteKey(/* configurationKey= */ null),
-                  configuration.nullTransitionKeys(),
-                  parameters.transitiveState(),
-                  (ConfiguredTargetAndDataProducer.ResultSink) this,
-                  /* outputIndex= */ 0,
-                  baseTargetPrerequisitesSupplier));
-      case UNARY -> {
-        requestedKeys[0] = getPrerequisiteKey(configuration.unary());
-        tasks.enqueue(
-            new ConfiguredTargetAndDataProducer(
-                requestedKeys[0],
-                /* transitionKeys= */ ImmutableList.of(),
-                parameters.transitiveState(),
-                (ConfiguredTargetAndDataProducer.ResultSink) this,
-                /* outputIndex= */ 0,
-                baseTargetPrerequisitesSupplier));
-      }
-      case SPLIT -> {
-        int index = 0;
-        for (Map.Entry<String, BuildConfigurationKey> entry : configuration.split().entrySet()) {
-          requestedKeys[index] = getPrerequisiteKey(entry.getValue());
-          tasks.enqueue(
-              new ConfiguredTargetAndDataProducer(
-                  requestedKeys[index],
-                  ImmutableList.of(entry.getKey()),
-                  parameters.transitiveState(),
-                  (ConfiguredTargetAndDataProducer.ResultSink) this,
-                  index,
-                  baseTargetPrerequisitesSupplier));
-          ++index;
-        }
-      }
+    int index = 0;
+    for (Map.Entry<String, BuildConfigurationKey> entry : configuration.split().entrySet()) {
+      requestedKeys[index] = getPrerequisiteKey(entry.getValue());
+      tasks.enqueue(
+          new ConfiguredTargetAndDataProducer(
+              requestedKeys[index],
+              ImmutableList.of(entry.getKey()),
+              parameters.transitiveState(),
+              this,
+              index,
+              baseTargetPrerequisitesSupplier));
+      ++index;
     }
     return this::computeConfiguredAspects;
   }
@@ -214,7 +204,7 @@ final class PrerequisitesProducer
 
   private StateMachine computeConfiguredAspects(Tasks tasks) throws InterruptedException {
     if (hasError) {
-      return DONE;
+      return StateMachine.DONE;
     }
 
     if (configuration.kind() == VISIBILITY) {
@@ -222,7 +212,7 @@ final class PrerequisitesProducer
       // the `VISIBILITY` configuration is always unary.
       if (!(configuredTargets[0].getConfiguredTarget() instanceof PackageGroupConfiguredTarget)) {
         sink.acceptPrerequisitesError(new InvalidVisibilityDependencyException(label));
-        return DONE;
+        return StateMachine.DONE;
       }
     }
 
@@ -230,8 +220,14 @@ final class PrerequisitesProducer
 
     if (parameters.loadExecAspectsKey() != null) {
       tasks.lookUp(parameters.loadExecAspectsKey(), (Consumer<SkyValue>) this::acceptExecAspects);
+      return this::maybeFilterAspects;
     }
-    return this::maybeFilterAspects;
+    // No possible aspects. Preserve validation and split cleanup above.
+    if (propagatingAspects.isEmpty()) {
+      sink.acceptPrerequisitesValue(configuredTargets);
+      return next;
+    }
+    return maybeFilterAspects(tasks);
   }
 
   private StateMachine maybeFilterAspects(Tasks tasks) throws InterruptedException {
@@ -265,12 +261,12 @@ final class PrerequisitesProducer
       }
     } catch (InconsistentAspectOrderException e) {
       sink.acceptPrerequisitesAspectError(new DependencyEvaluationException(e));
-      return DONE;
+      return StateMachine.DONE;
     } catch (EvalException e) {
       parameters.eventHandler().handle(Event.error(parameters.location(), e.getMessageWithStack()));
       sink.acceptPrerequisitesAspectError(
           new DependencyEvaluationException(e, parameters.location()));
-      return DONE;
+      return StateMachine.DONE;
     }
 
     if (aspects.isEmpty()) { // Short circuits if there are no aspects.
@@ -359,7 +355,7 @@ final class PrerequisitesProducer
       sink.acceptPrerequisitesValue(configuredTargets);
       return next;
     } else {
-      return DONE;
+      return StateMachine.DONE;
     }
   }
 
