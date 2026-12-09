@@ -1131,9 +1131,18 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
           });
       var digest = DigestUtil.buildDigest(info.getMetadata().getDigest(), info.getSize());
       try {
+        var context = makeRemoteContext(relativePath);
+        // Package loading needs the contents now. A disk hit can stream straight into the
+        // parser without dispatching a virtual thread and copying through a byte array.
+        if (digest.getSizeBytes() != 0) {
+          InputStream local = cache.openLocalBlob(context, digest);
+          if (local != null) {
+            return local;
+          }
+        }
         var contentFuture =
             cache.downloadBlob(
-                makeRemoteContext(relativePath),
+                context,
                 path.getPathString(),
                 /* execPath= */ null,
                 digest);
