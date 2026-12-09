@@ -56,6 +56,8 @@ public class ArtifactFactory implements ArtifactResolver {
   // Share immutable paths across reanalysis, but keep each artifact's mutable owner separate.
   private final Interner<PathFragment> derivedArtifactPaths = BlazeInterners.newWeakInterner();
 
+  private volatile boolean internDerivedPaths = true;
+
   private volatile UnaryOperator<PathFragment> execPathCanonicalizer = UnaryOperator.identity();
 
   /**
@@ -272,7 +274,10 @@ public class ArtifactFactory implements ArtifactResolver {
     this.packageRoots = packageRoots;
   }
 
-  public synchronized void noteAnalysisStarting() {
+  public synchronized void noteAnalysisStarting(boolean trackIncrementalState) {
+    // A one-shot graph won't retain old artifacts for reanalysis. Avoid inserting each output
+    // into the weak interner, while still canonicalizing paths through the action cache.
+    internDerivedPaths = trackIncrementalState;
     sourceArtifactCache.newBuild();
   }
 
@@ -285,9 +290,9 @@ public class ArtifactFactory implements ArtifactResolver {
   }
 
   private PathFragment execPath(ArtifactRoot root, PathFragment rootRelativePath) {
-    PathFragment execPath =
-        derivedArtifactPaths.intern(root.getExecPath().getRelative(rootRelativePath));
-    return execPathCanonicalizer.apply(execPath);
+    PathFragment execPath = root.getExecPath().getRelative(rootRelativePath);
+    return execPathCanonicalizer.apply(
+        internDerivedPaths ? derivedArtifactPaths.intern(execPath) : execPath);
   }
 
   @Override
