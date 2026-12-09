@@ -21,6 +21,7 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.base.Equivalence;
 import com.google.devtools.build.lib.runtime.MemoryOptimizations;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import javax.annotation.Nullable;
 import net.starlark.java.eval.StarlarkValue;
 
@@ -96,36 +97,64 @@ public final class NestedSetInterner {
   // original Artifact instance in the interned array actually getting used. There are various ways
   // to work around this, but for the sake of simplicity and low cost, we went with identity-based
   // interning for StarlarkValue types, which uses a separate interner.
-  private static final NestedSetInterner identityInterner =
-      new NestedSetInterner(
-          /* size= */ 25000,
-          new Equivalence<>() {
-            @Override
-            @SuppressWarnings("ReferenceEquality") // Cares about identity of children elements.
-            protected boolean doEquivalent(Object[] arrayA, Object[] arrayB) {
-              if (arrayA == arrayB) {
-                return true;
-              }
-              if (arrayA.length != arrayB.length) {
-                return false;
-              }
-              for (int i = 0; i < arrayA.length; i++) {
-                if (arrayA[i] != arrayB[i]) {
-                  return false;
-                }
-              }
-              return true;
+  private static final int IDENTITY_CAPACITY = 25000;
+  private static volatile AtomicReferenceArray<Object[]> identityChildren =
+      new AtomicReferenceArray<>(IDENTITY_CAPACITY);
+  private static final Equivalence<Object[]> identityEquivalence =
+      new Equivalence<>() {
+        @Override
+        @SuppressWarnings("ReferenceEquality") // Cares about identity of children elements.
+        protected boolean doEquivalent(Object[] arrayA, Object[] arrayB) {
+          if (arrayA == arrayB) {
+            return true;
+          }
+          if (arrayA.length != arrayB.length) {
+            return false;
+          }
+          for (int i = 0; i < arrayA.length; i++) {
+            if (arrayA[i] != arrayB[i]) {
+              return false;
             }
+          }
+          return true;
+        }
 
-            @Override
-            protected int doHash(Object[] array) {
-              int result = 0;
-              for (Object element : array) {
-                result = 31 * result + System.identityHashCode(element);
-              }
-              return result;
-            }
-          });
+        @Override
+        protected int doHash(Object[] array) {
+          int result = 0;
+          for (Object element : array) {
+            result = 31 * result + System.identityHashCode(element);
+          }
+          return result;
+        }
+      };
+  // Only identical elements can share storage. A collision can evict a prior
+  // candidate, just like any eviction in the bounded interner.
+  private static Object[] internByIdentity(Object[] children) {
+    var table = identityChildren;
+    int hash = identityEquivalence.hash(children);
+    int slot = Integer.remainderUnsigned(hash, IDENTITY_CAPACITY);
+    // Resolve short runs of collisions without a second table or a lock.
+    int index = slot;
+    for (int attempt = 0; attempt < 4; attempt++) {
+      Object[] found = table.getAcquire(index);
+      if (found == null) {
+        found = table.compareAndExchange(index, null, children);
+        if (found == null) {
+          return children;
+        }
+      }
+      if (identityEquivalence.equivalent(found, children)) {
+        return found;
+      }
+      if (++index == IDENTITY_CAPACITY) {
+        index = 0;
+      }
+    }
+    table.setRelease(slot, children);
+    return children;
+  }
+
   private static final NestedSetInterner equalityInterner =
       new NestedSetInterner(
           /* size= */ 10000,
@@ -154,11 +183,15 @@ public final class NestedSetInterner {
     if (!enabled()) {
       return children;
     }
-    NestedSetInterner interner = getInterner(getElementClass(children));
-    if (interner == null) {
+    Class<?> type = getElementClass(children);
+    if (type == null) {
       return children;
     }
-    return interner.internImpl(children);
+    if (String.class.isAssignableFrom(type)
+        || NestedSetsShouldBeInternedByEquality.class.isAssignableFrom(type)) {
+      return equalityInterner.internImpl(children);
+    }
+    return StarlarkValue.class.isAssignableFrom(type) ? internByIdentity(children) : children;
   }
 
   /** Interns a new unowned {@link NestedSet} if Starlark can't observe its identity. */
@@ -176,7 +209,7 @@ public final class NestedSetInterner {
   }
 
   public static void clear() {
-    identityInterner.clearImpl();
+    identityChildren = new AtomicReferenceArray<>(IDENTITY_CAPACITY);
     equalityInterner.clearImpl();
   }
 
@@ -190,20 +223,5 @@ public final class NestedSetInterner {
       children = array[0];
     }
     return children.getClass();
-  }
-
-  @Nullable
-  private static NestedSetInterner getInterner(@Nullable Class<?> elementClass) {
-    if (elementClass == null) {
-      return null;
-    }
-    if (String.class.isAssignableFrom(elementClass)
-        || NestedSetsShouldBeInternedByEquality.class.isAssignableFrom(elementClass)) {
-      return equalityInterner;
-    }
-    if (StarlarkValue.class.isAssignableFrom(elementClass)) {
-      return identityInterner;
-    }
-    return null;
   }
 }
