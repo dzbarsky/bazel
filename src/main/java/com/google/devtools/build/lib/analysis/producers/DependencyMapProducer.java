@@ -357,6 +357,7 @@ public final class DependencyMapProducer implements StateMachine, DependencyProd
                   this.computedAttributeAspects,
                   this.computedToolchainsAspects,
                   parameters.associatedRule(),
+                  parameters.attributeMap(),
                   parameters.baseTargetToolchainContexts());
       for (var label : entry.getValue()) {
         int currentIndex = index++;

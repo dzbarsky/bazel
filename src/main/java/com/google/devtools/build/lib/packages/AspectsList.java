@@ -38,8 +38,15 @@ import net.starlark.java.eval.Starlark;
 public final class AspectsList {
   private final ImmutableList<AspectDetails<?>> aspects;
 
-  private AspectsList(ImmutableList<AspectDetails<?>> aspects) {
+  @Nullable private final String enabledBy;
+
+  private AspectsList(ImmutableList<AspectDetails<?>> aspects, @Nullable String enabledBy) {
+    this.enabledBy = enabledBy;
     this.aspects = aspects;
+  }
+
+  public boolean isEnabled(@Nullable AttributeMap mapper) {
+    return enabledBy == null || mapper == null || !Boolean.FALSE.equals(mapper.get(enabledBy, Type.BOOLEAN));
   }
 
   public boolean hasAspects() {
@@ -85,6 +92,16 @@ public final class AspectsList {
   }
 
   public void validateRulePropagatedAspectsParameters(RuleClass ruleClass) throws EvalException {
+    if (enabledBy != null) {
+      if (aspects.isEmpty()) {
+        throw Starlark.errorf("aspects_enabled_by requires at least one aspect");
+      }
+      if (!ruleClass.getAttributeProvider().hasAttr(enabledBy, Type.BOOLEAN)) {
+        throw Starlark.errorf(
+            "aspects_enabled_by requires a boolean attribute '%s' on rule %s",
+            enabledBy, ruleClass.getName());
+      }
+    }
     for (AspectDetails<?> aspect : aspects) {
       ImmutableSet<String> requiredAspectParameters = aspect.getRequiredParameters();
       for (Attribute aspectAttribute : aspect.getAspectAttributes()) {
@@ -168,12 +185,13 @@ public final class AspectsList {
       return false;
     }
     AspectsList aspectsList = (AspectsList) o;
-    return Objects.equals(aspects, aspectsList.aspects);
+    return Objects.equals(aspects, aspectsList.aspects)
+        && Objects.equals(enabledBy, aspectsList.enabledBy);
   }
 
   @Override
   public int hashCode() {
-    return aspects.hashCode();
+    return 31 * aspects.hashCode() + Objects.hashCode(enabledBy);
   }
 
   /** Wraps the information necessary to construct an Aspect. */
@@ -307,16 +325,23 @@ public final class AspectsList {
   public static class Builder {
     private final HashMap<String, AspectDetails<?>> aspects = new LinkedHashMap<>();
 
+    @Nullable private String enabledBy;
+
     public Builder() {}
 
+    public void setEnabledBy(String attributeName) {
+      enabledBy = attributeName;
+    }
+
     public Builder(AspectsList aspectsList) {
+      enabledBy = aspectsList.enabledBy;
       for (AspectDetails<?> aspect : aspectsList.aspects) {
         aspects.put(aspect.getName(), aspect);
       }
     }
 
     public AspectsList build() {
-      return new AspectsList(ImmutableList.copyOf(aspects.values()));
+      return new AspectsList(ImmutableList.copyOf(aspects.values()), enabledBy);
     }
 
     /**
@@ -390,6 +415,13 @@ public final class AspectsList {
      * and may include aspects required by other aspects.
      */
     public void addAspects(AspectsList aspectsList) throws EvalException {
+      if (!aspectsList.hasAspects() && aspectsList.enabledBy == null) {
+        return;
+      }
+      if (!aspects.isEmpty() && !Objects.equals(enabledBy, aspectsList.enabledBy)) {
+        throw Starlark.errorf("inherited and added aspects must use the same aspects_enabled_by");
+      }
+      enabledBy = aspectsList.enabledBy;
       for (AspectDetails<?> aspect : aspectsList.aspects) {
         boolean needsToAdd = needsToBeAdded(aspect.getName(), aspect.requiredByAspect);
         if (needsToAdd) {

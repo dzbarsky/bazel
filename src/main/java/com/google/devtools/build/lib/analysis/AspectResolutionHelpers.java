@@ -66,6 +66,7 @@ public final class AspectResolutionHelpers {
       ImmutableMultimap<Aspect, String> computedAttributeAspects,
       ImmutableMultimap<Aspect, Label> computedToolchainsAspects,
       Rule rule,
+      @Nullable ConfiguredAttributeMapper attributeMap,
       @Nullable ToolchainCollection<UnloadedToolchainContext> baseTargetToolchainContext) {
     if (DependencyKind.isBaseTargetToolchain(kind)) {
       return computePropagatingAspectsToToolchainDep(
@@ -79,7 +80,16 @@ public final class AspectResolutionHelpers {
     if (attribute == null) {
       return ImmutableList.of();
     }
-    var aspectsBuilder = new ImmutableList.Builder<Aspect>().addAll(attribute.getAspects(rule));
+    ImmutableList<Aspect> local =
+        attribute.hasAspects()
+                && (kind.getOwningAspect() != null
+                    || attribute.getAspectsList().isEnabled(attributeMap))
+            ? attribute.getAspects(rule)
+            : ImmutableList.of();
+    if (aspectsPath.isEmpty()) {
+      return local;
+    }
+    var aspectsBuilder = new ImmutableList.Builder<Aspect>().addAll(local);
     collectPropagatingAspects(
         aspectsPath,
         computedAttributeAspects,

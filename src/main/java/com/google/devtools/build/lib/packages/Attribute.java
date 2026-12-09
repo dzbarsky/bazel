@@ -990,6 +990,10 @@ public final class Attribute implements Comparable<Attribute> {
       return this;
     }
 
+    public void aspectsEnabledBy(String attributeName) {
+      aspectsListBuilder.setEnabledBy(attributeName);
+    }
+
     void addAspects(AspectsList aspectsList) throws EvalException {
       aspectsListBuilder.addAspects(aspectsList);
     }

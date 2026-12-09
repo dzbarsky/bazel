@@ -713,6 +713,14 @@ public interface StarlarkAttrModuleApi extends StarlarkValue {
             named = true,
             positional = false,
             doc = ASPECTS_ARG_DOC),
+        @Param(
+            name = "aspects_enabled_by",
+            allowedTypes = {@ParamType(type = String.class), @ParamType(type = NoneType.class)},
+            defaultValue = "None",
+            named = true,
+            positional = false,
+            doc = "Optional name of a boolean rule attribute that enables this list's local "
+                + "aspects. Aspects propagating from other rules are unaffected."),
       },
       useStarlarkThread = true)
   Descriptor labelListAttribute(
@@ -730,6 +738,7 @@ public interface StarlarkAttrModuleApi extends StarlarkValue {
       Boolean skipValidations,
       Object cfg,
       Sequence<?> aspects,
+      Object aspectsEnabledBy,
       StarlarkThread thread)
       throws EvalException;
 
