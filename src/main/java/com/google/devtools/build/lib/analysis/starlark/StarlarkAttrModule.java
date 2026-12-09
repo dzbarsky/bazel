@@ -499,6 +499,10 @@ public final class StarlarkAttrModule implements StarlarkAttrModuleApi {
       builder.cfg(transitionFactory);
     }
 
+    if (containsNonNoneKey(arguments, "aspects_enabled_by")) {
+      String gate = (String) arguments.get("aspects_enabled_by");
+      builder.aspectsEnabledBy(AttributeValueSource.DIRECT.convertToNativeName(gate));
+    }
     if (containsNonNoneKey(arguments, ASPECTS_ARG)) {
       Object obj = arguments.get(ASPECTS_ARG);
       for (StarlarkAspect aspect : Sequence.cast(obj, StarlarkAspect.class, "aspects")) {
@@ -839,6 +843,7 @@ public final class StarlarkAttrModule implements StarlarkAttrModuleApi {
       Boolean skipValidations,
       Object cfg,
       Sequence<?> aspects,
+      Object aspectsEnabledBy,
       StarlarkThread thread)
       throws EvalException {
     checkContext(thread, "attr.label_list()");
@@ -868,6 +873,8 @@ public final class StarlarkAttrModule implements StarlarkAttrModuleApi {
             cfg,
             ASPECTS_ARG,
             aspects,
+            "aspects_enabled_by",
+            aspectsEnabledBy,
             SKIP_VALIDATIONS_ARG,
             skipValidations);
     ImmutableAttributeFactory attribute =

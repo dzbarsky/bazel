@@ -1407,6 +1407,11 @@ public class StarlarkRuleClassFunctions implements StarlarkRuleFunctionsApi {
       Attribute attribute = nameDescriptorPair.second.build(nameDescriptorPair.first);
 
       // "configurable" may only be user-set for symbolic macros, not aspects.
+      if (attribute.getAspectsList().hasEnablementCondition()) {
+        throw Starlark.errorf(
+            "aspects_enabled_by is only supported on rule attributes (aspect attribute '%s')",
+            attribute.getPublicName());
+      }
       if (attribute.configurableAttrWasUserSet()) {
         throw Starlark.errorf(
             "attribute '%s' has the 'configurable' argument set, which is not allowed in aspect"

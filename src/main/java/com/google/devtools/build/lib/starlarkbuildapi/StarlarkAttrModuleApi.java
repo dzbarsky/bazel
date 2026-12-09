@@ -713,6 +713,16 @@ public interface StarlarkAttrModuleApi extends StarlarkValue {
             named = true,
             positional = false,
             doc = ASPECTS_ARG_DOC),
+        @Param(
+            name = "aspects_enabled_by",
+            allowedTypes = {@ParamType(type = String.class), @ParamType(type = NoneType.class)},
+            defaultValue = "None",
+            named = true,
+            positional = false,
+            doc =
+                "On a rule attribute, the name of a boolean attribute of the same rule. When its"
+                    + " configured value is False, Bazel skips the aspects listed here. Aspects"
+                    + " propagating from other rules are unaffected."),
       },
       useStarlarkThread = true)
   Descriptor labelListAttribute(
@@ -730,6 +740,7 @@ public interface StarlarkAttrModuleApi extends StarlarkValue {
       Boolean skipValidations,
       Object cfg,
       Sequence<?> aspects,
+      Object aspectsEnabledBy,
       StarlarkThread thread)
       throws EvalException;
 

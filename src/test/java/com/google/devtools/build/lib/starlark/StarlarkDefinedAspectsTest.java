@@ -1816,6 +1816,74 @@ my_rule = rule(
   }
 
   @Test
+  public void configuredAspectGateOnlyAffectsLocalAspects() throws Exception {
+    scratch.file(
+        "test/aspect.bzl",
+        """
+        Local = provider()
+        Walked = provider()
+        def _mark(target, ctx):
+            return [Local()]
+        mark = aspect(implementation = _mark)
+        def _walk(target, ctx):
+            for dep in ctx.rule.attr.deps:
+                if Walked not in dep:
+                    fail("walk did not reach", dep)
+            return [Walked()]
+        walk = aspect(implementation = _walk, attr_aspects = ["deps"])
+        def _check(ctx):
+            for dep in ctx.attr.deps:
+                if (Local in dep) != ctx.attr.enabled:
+                    fail("unexpected local aspects on", dep)
+            for dep in ctx.attr.private_deps:
+                if Local in dep:
+                    fail("private gate did not disable local aspects on", dep)
+        node = rule(implementation = _check, attrs = {
+            "deps": attr.label_list(aspects = [mark], aspects_enabled_by = "enabled"),
+            "enabled": attr.bool(),
+            "private_deps": attr.label_list(aspects = [mark], aspects_enabled_by = "_gate"),
+            "_gate": attr.bool(default = False),
+        })
+        """);
+    scratch.file(
+        "test/BUILD",
+        """
+        load(":aspect.bzl", "node")
+        config_setting(name = "on", define_values = {"gate": "on"})
+        node(name = "leaf")
+        node(name = "parent", deps = [":leaf"], private_deps = [":leaf"], enabled = select({
+            ":on": True,
+            "//conditions:default": False,
+        }))
+        """);
+
+    for (String value : ImmutableList.of("on", "off")) {
+      useConfiguration("--define=gate=" + value);
+      AnalysisResult result = update(ImmutableList.of("//test:aspect.bzl%walk"), "//test:parent");
+      assertThat(result.hasError()).isFalse();
+    }
+  }
+
+  @Test
+  public void aspectGateOnAspectOwnedAttributeIsRejected() throws Exception {
+    scratch.file(
+        "test/aspect.bzl",
+        """
+        def _impl(target, ctx):
+            return []
+        inner = aspect(implementation = _impl)
+        outer = aspect(implementation = _impl, attrs = {
+            "_tools": attr.label_list(default = [], aspects = [inner], aspects_enabled_by = "gate"),
+        })
+        """);
+    scratch.file("test/BUILD", "load(':aspect.bzl', 'outer')");
+
+    reporter.removeHandler(failFastHandler);
+    assertThrows(TargetParsingException.class, () -> update("//test:BUILD"));
+    assertContainsEvent("aspects_enabled_by is only supported on rule attributes");
+  }
+
+  @Test
   public void aspectParametersUncovered() throws Exception {
     scratch.file(
         "test/aspect.bzl",
