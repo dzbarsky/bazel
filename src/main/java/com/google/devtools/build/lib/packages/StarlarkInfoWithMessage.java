@@ -36,6 +36,12 @@ public final class StarlarkInfoWithMessage extends StarlarkInfoNoSchema {
   // defined by a subclass?
   private final String unknownFieldError;
 
+  StarlarkInfoWithMessage(
+      Provider provider, FieldNames names, Object[] values, String unknownFieldError) {
+    super(provider, names, values);
+    this.unknownFieldError = unknownFieldError;
+  }
+
   private StarlarkInfoWithMessage(
       Provider provider, Map<String, Object> values, String unknownFieldError) {
     super(provider, values);
