@@ -77,6 +77,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 
 /**
@@ -317,18 +318,23 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       } else {
         markerFileContentFuture = immediateFuture(markerFile.getContents().toByteArray());
       }
+      // A local action-cache lookup already read and parsed the tree to refresh its blobs.
       var repoDirectory = finalEntry.repoDirectory();
-      repoDirectoryContentFuture =
-          transformAsync(
-              cache.downloadBlobAsByteString(
-                  context,
-                  REPO_DIRECTORY_PATH,
-                  /* execPath= */ null,
-                  repoDirectory.getTreeDigest()),
-              (treeBytes) ->
-                  immediateFuture(
-                      Tree.parseFrom(treeBytes, ExtensionRegistryLite.getEmptyRegistry())),
-              directExecutor());
+      if (finalEntry.diskTree() != null) {
+        repoDirectoryContentFuture = immediateFuture(finalEntry.diskTree());
+      } else {
+        repoDirectoryContentFuture =
+            transformAsync(
+                cache.downloadBlobAsByteString(
+                    context,
+                    REPO_DIRECTORY_PATH,
+                    /* execPath= */ null,
+                    repoDirectory.getTreeDigest()),
+                (treeBytes) ->
+                    immediateFuture(
+                        Tree.parseFrom(treeBytes, ExtensionRegistryLite.getEmptyRegistry())),
+                directExecutor());
+      }
       WorkerSkyKeyComputeState.yieldForFuture(
           env,
           whenAllComplete(markerFileContentFuture, repoDirectoryContentFuture)
@@ -544,8 +550,10 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
      *
      * @param repoDirectory the contents of the repository directory
      * @param markerFile the contents of the repository's marker file
+     * @param diskTree the tree parsed by the disk cache, if available
      */
-    record Final(OutputDirectory repoDirectory, OutputFile markerFile) implements CacheEntry {}
+    record Final(OutputDirectory repoDirectory, OutputFile markerFile, @Nullable Tree diskTree)
+        implements CacheEntry {}
 
     /**
      * An intermediate cache entry that points to the keys of any number of further AC entries,
@@ -612,11 +620,16 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     // The marker file is read right after and thus requested to be inlined. If the action result
     // is an intermediate node, the full result will be contained in the stdout, which should thus
     // also be inlined.
+    var diskTree = new AtomicReference<Tree>();
     CombinedCache.CachedActionResult cachedActionResult;
     try (var span = profile(repoName, "Read cache action result")) {
       var cachedActionResultFuture =
           cache.downloadActionResultAsync(
-              context, actionKey, /* inlineOutErr= */ true, ImmutableSet.of(MARKER_FILE_PATH));
+              context,
+              actionKey,
+              /* inlineOutErr= */ true,
+              ImmutableSet.of(MARKER_FILE_PATH),
+              diskTree::set);
       WorkerSkyKeyComputeState.yieldForFuture(env, cachedActionResultFuture);
       cachedActionResult = getFromFuture(cachedActionResultFuture);
     }
@@ -634,7 +647,9 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         && actionResult.getOutputDirectoriesCount() == 1
         && actionResult.getOutputSymlinksCount() == 0) {
       return new CacheEntry.Final(
-          actionResult.getOutputDirectories(0), actionResult.getOutputFiles(0));
+          actionResult.getOutputDirectories(0),
+          actionResult.getOutputFiles(0),
+          cachedActionResult.cacheName().equals("disk") ? diskTree.get() : null);
     }
     if (!(actionResult.getOutputFilesCount() == 0
         && actionResult.getOutputDirectoriesCount() == 0
