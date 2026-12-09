@@ -51,6 +51,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.UUID;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+import javax.annotation.Nullable;
 
 /**
  * An on-disk store for the remote action cache.
@@ -156,6 +158,21 @@ public class DiskCacheClient {
     FileSystemUtils.renameToleratingConcurrentCreation(src, target);
   }
 
+  /** Opens a cached blob for a synchronous reader, or returns null on a cache miss. */
+  @Nullable
+  public InputStream openBlobIfPresent(Digest digest) throws IOException {
+    Path path = toPath(digest, Store.CAS);
+    if (!refresh(path)) {
+      return null;
+    }
+    try {
+      return path.getInputStream();
+    } catch (FileNotFoundException e) {
+      // Concurrent garbage collection can remove the file between refresh and open.
+      return null;
+    }
+  }
+
   private ListenableFuture<Void> download(Digest digest, OutputStream out, Store store) {
     return executorService.submit(
         () -> {
@@ -248,7 +265,8 @@ public class DiskCacheClient {
    * @return whether all of the referenced blobs exist.
    * @throws IOException if an I/O error other than a missing file occurs.
    */
-  private boolean refreshActionResult(ActionResult actionResult, boolean stopAtFirstMissing)
+  private boolean refreshActionResult(
+      ActionResult actionResult, boolean stopAtFirstMissing, @Nullable Consumer<Tree> singleTree)
       throws IOException {
     boolean allPresent = true;
 
@@ -282,6 +300,9 @@ public class DiskCacheClient {
         allPresent = false;
         continue;
       }
+      if (singleTree != null && actionResult.getOutputDirectoriesCount() == 1) {
+        singleTree.accept(tree);
+      }
       allPresent &= refreshOutputDirectory(tree.getRoot(), stopAtFirstMissing);
       if (!allPresent && stopAtFirstMissing) {
         return false;
@@ -310,6 +331,12 @@ public class DiskCacheClient {
 
   public ListenableFuture<ActionResult> downloadActionResult(
       ActionKey actionKey, boolean canRewind) {
+    return downloadActionResult(actionKey, canRewind, /* singleTree= */ null);
+  }
+
+  /** Supplies the parsed Tree for a single output directory if the disk cache lookup succeeds. */
+  public ListenableFuture<ActionResult> downloadActionResult(
+      ActionKey actionKey, boolean canRewind, @Nullable Consumer<Tree> singleTree) {
     boolean requireAllBlobs = checkActionResultIntegrity || !canRewind;
     return Futures.transformAsync(
         // Update the mtime on the action result itself before any of the blobs it references.
@@ -322,7 +349,7 @@ public class DiskCacheClient {
           }
 
           boolean allBlobsPresent =
-              refreshActionResult(actionResult, /* stopAtFirstMissing= */ requireAllBlobs);
+              refreshActionResult(actionResult, /* stopAtFirstMissing= */ requireAllBlobs, singleTree);
 
           if (requireAllBlobs && !allBlobsPresent) {
             // If at least one of the referenced blobs is missing, consider the action result to be

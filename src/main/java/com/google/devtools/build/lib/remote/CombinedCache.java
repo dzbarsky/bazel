@@ -28,6 +28,7 @@ import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.CacheCapabilities;
 import build.bazel.remote.execution.v2.ChunkingFunction;
 import build.bazel.remote.execution.v2.Digest;
+import build.bazel.remote.execution.v2.Tree;
 import build.bazel.remote.execution.v2.ServerCapabilities;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
@@ -65,6 +66,7 @@ import com.google.protobuf.ByteString;
 import io.netty.util.AbstractReferenceCounted;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
@@ -73,6 +75,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
@@ -277,6 +280,16 @@ public class CombinedCache extends AbstractReferenceCounted {
       ActionKey actionKey,
       boolean inlineOutErr,
       Set<String> inlineOutputFiles) {
+    return downloadActionResultAsync(
+        context, actionKey, inlineOutErr, inlineOutputFiles, /* singleDiskTree= */ null);
+  }
+
+  ListenableFuture<CachedActionResult> downloadActionResultAsync(
+      RemoteActionExecutionContext context,
+      ActionKey actionKey,
+      boolean inlineOutErr,
+      Set<String> inlineOutputFiles,
+      @Nullable Consumer<Tree> singleDiskTree) {
     var spawnExecutionContext = context.getSpawnExecutionContext();
 
     ListenableFuture<CachedActionResult> future = immediateFuture(null);
@@ -289,7 +302,7 @@ public class CombinedCache extends AbstractReferenceCounted {
           Futures.transform(
               // Repository fetches have no spawn to rewind if the disk cache is missing a blob.
               diskCacheClient.downloadActionResult(
-                  actionKey, /* canRewind= */ spawnExecutionContext != null),
+                  actionKey, /* canRewind= */ spawnExecutionContext != null, singleDiskTree),
               CachedActionResult::disk,
               directExecutor());
     }
@@ -553,6 +566,14 @@ public class CombinedCache extends AbstractReferenceCounted {
 
     return Futures.whenAllSucceed(diskCacheFuture, remoteCacheFuture)
         .call(() -> null, directExecutor());
+  }
+
+  /** Opens a local CAS hit directly when the caller is already waiting for its contents. */
+  @Nullable
+  InputStream openLocalBlob(RemoteActionExecutionContext context, Digest digest) throws IOException {
+    return diskCacheClient != null && context.getReadCachePolicy().allowDiskCache()
+        ? diskCacheClient.openBlobIfPresent(digest)
+        : null;
   }
 
   // Only for use by tests and the remote executor implementation.
