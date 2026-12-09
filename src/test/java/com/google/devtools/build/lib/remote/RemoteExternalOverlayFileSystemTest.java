@@ -637,5 +637,10 @@ public final class RemoteExternalOverlayFileSystemTest {
                 .test(RepositoryDirectoryValue.key(RepositoryName.create("untracked"))))
         .isTrue();
     assertThat(overlay.shouldValidateRepoContents()).isTrue();
+    assertThat(overlay.shouldRefetch(trackedRepo)).isTrue();
+
+    overlay.discardInMemoryRepos(evaluator);
+    assertThat(overlay.shouldValidateRepoContents()).isFalse();
+    assertThat(overlay.shouldRefetch(trackedRepo)).isFalse();
   }
 }

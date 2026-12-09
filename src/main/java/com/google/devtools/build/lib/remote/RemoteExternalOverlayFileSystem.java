@@ -632,12 +632,14 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
   }
 
   /**
-   * Informs the FS that no cache is available and in-memory repos can no longer be used.
+   * Discards repositories whose in-memory file digests refer to the previous cache.
    *
    * <p>Must not be called while accessing external repos.
    */
-  public void notifyNoCacheAvailable(MemoizingEvaluator evaluator) {
+  void discardInMemoryRepos(MemoizingEvaluator evaluator) {
     checkState(materializationExecutor == null, "must not be called when active");
+    reposToRefetch.clear();
+    validateCachedRepoContents = false;
     var reposToDiscard = ImmutableSet.copyOf(markerFileContents.keySet());
     reposToDiscard.forEach(this::evictInMemoryRepo);
     invalidateRepoDirectories(evaluator, reposToDiscard);
