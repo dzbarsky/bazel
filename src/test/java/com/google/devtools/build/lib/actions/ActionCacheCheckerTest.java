@@ -784,7 +784,7 @@ public final class ActionCacheCheckerTest {
 
     assertStatistics(1, new MissDetailsBuilder().set(MissReason.NOT_CACHED, 1).build());
     verify(metadataStore)
-        .injectFile(output, cache.get(output.getExecPathString()).getOutputFile(output));
+        .injectFile(output, cache.get(output.getExecPath()).getOutputFile(output));
   }
 
   @Test
