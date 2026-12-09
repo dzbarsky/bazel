@@ -85,6 +85,40 @@ public final class InMemoryFileSystemTest extends SymlinkAwareFileSystemTest {
   }
 
   @Test
+  public void siblingLookupRespectsAncestorChanges() throws Exception {
+    Path parent = testFS.getPath("/parent");
+    Path dir = parent.getChild("dir");
+    Path file = dir.getChild("file");
+    dir.createDirectoryAndParents();
+    FileSystemUtils.createEmptyFile(file);
+    assertThat(file.stat(Symlinks.NOFOLLOW).isFile()).isTrue();
+    parent.chmod(0600);
+    assertThrows(FileAccessException.class, () -> file.stat(Symlinks.NOFOLLOW));
+    parent.chmod(0700);
+    assertThat(file.stat(Symlinks.NOFOLLOW).isFile()).isTrue();
+    parent.setExecutable(false);
+    assertThrows(FileAccessException.class, () -> file.stat(Symlinks.NOFOLLOW));
+    parent.setExecutable(true);
+
+    Path link = testFS.getPath("/link");
+    link.createSymbolicLink(dir);
+    Path viaLink = link.getChild("file");
+    assertThat(viaLink.stat(Symlinks.NOFOLLOW).isFile()).isTrue();
+    Path alias = dir.getChild("alias");
+    alias.createSymbolicLink(PathFragment.create("file"));
+    assertThat(alias.stat(Symlinks.NOFOLLOW).isSymbolicLink()).isTrue();
+    assertThat(alias.stat().isFile()).isTrue();
+    link.delete();
+    link.createSymbolicLink(parent);
+    assertThat(viaLink.exists(Symlinks.NOFOLLOW)).isFalse();
+
+    assertThat(file.stat(Symlinks.NOFOLLOW).isFile()).isTrue();
+    parent.renameTo(testFS.getPath("/moved"));
+    dir.createDirectoryAndParents();
+    assertThat(file.exists(Symlinks.NOFOLLOW)).isFalse();
+  }
+
+  @Test
   public void testReaddirPermissions() throws Exception {
     Path dir = testFS.getPath("/dir");
     dir.createDirectory();
