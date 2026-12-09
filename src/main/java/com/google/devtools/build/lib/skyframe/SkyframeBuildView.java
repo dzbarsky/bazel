@@ -1451,6 +1451,7 @@ public final class SkyframeBuildView {
         owner,
         extendedSanityChecks,
         allowAnalysisFailures,
+        skyframeExecutor.shouldCollectImplicitDeps(),
         eventHandler,
         env,
         starlarkBuiltinsValue);
