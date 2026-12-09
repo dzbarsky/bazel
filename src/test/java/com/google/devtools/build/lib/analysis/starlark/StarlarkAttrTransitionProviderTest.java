@@ -104,6 +104,35 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
     return (StructImpl) configuredTarget.get(key);
   }
 
+  @Test
+  public void transitionCannotReadPrivateAttributeByNativeName() throws Exception {
+    scratch.file(
+        "private_attr/defs.bzl",
+        """
+        def _impl(settings, attr):
+            if hasattr(attr, "$hidden") or getattr(attr, "$hidden", None) != None:
+                fail("private attribute exposed under its native name")
+            return {"//command_line_option:foo": "ok"}
+
+        change = transition(implementation = _impl,
+            inputs = [], outputs = ["//command_line_option:foo"])
+        leaf = rule(implementation = lambda ctx: [])
+        owner = rule(implementation = lambda ctx: [], attrs = {
+            "dep": attr.label(cfg = change),
+            "_hidden": attr.string(default = "secret"),
+        })
+        """);
+    scratch.file(
+        "private_attr/BUILD",
+        """
+        load(":defs.bzl", "leaf", "owner")
+        leaf(name = "dep")
+        owner(name = "test", dep = ":dep")
+        """);
+
+    assertThat(getConfiguredTarget("//private_attr:test")).isNotNull();
+  }
+
   private void writeTransitionCacheFixture() throws Exception {
     scratch.file(
         "transition_cache/rules.bzl",
@@ -196,12 +225,17 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
     ConfiguredAttributeMapper ordinaryMapper = ordinary.getAttributeMapperForTesting();
     StarlarkAttributeTransitionProvider provider = transitionProvider(ordinaryMapper, "dep");
     ConfigurationTransition ordinaryTransition = createTransition(provider, ordinaryMapper);
+    ConfigurationTransition equivalent =
+        createTransition(provider, ordinary.getAttributeMapperForTesting());
+    assertThat(ordinaryTransition).isEqualTo(equivalent);
 
     useConfiguration("--foo=input", "--define=flavor=special");
     ConfiguredTargetAndData special = getConfiguredTargetAndData("//transition_cache:test");
     ConfigurationTransition specialTransition =
         createTransition(provider, special.getAttributeMapperForTesting());
 
+    assertThat(ordinaryTransition).isNotEqualTo(specialTransition);
+    assertThat(ordinaryTransition).isEqualTo(equivalent);
     assertThat(specialTransition).isNotEqualTo(ordinaryTransition);
     assertThat(transitionedFoo(ordinaryTransition, ordinary.getConfiguration().getOptions()))
         .isEqualTo("ordinary:input");

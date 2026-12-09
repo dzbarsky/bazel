@@ -20,6 +20,9 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Supplier;
+import com.google.common.base.Suppliers;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.analysis.config.BuildOptionsView;
@@ -35,7 +38,8 @@ import com.google.devtools.build.lib.packages.StructProvider;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
 import com.google.devtools.build.lib.starlarkbuildapi.SplitTransitionProviderApi;
 import com.google.devtools.build.lib.util.HashCodes;
-import java.util.Objects;
+import java.lang.ref.WeakReference;
+import javax.annotation.Nullable;
 import net.starlark.java.eval.Printer;
 import net.starlark.java.eval.StarlarkSemantics;
 
@@ -60,13 +64,24 @@ public class StarlarkAttributeTransitionProvider
   // AutoCodec for StarlarkExecTransitionProvider must find this field in the interface jar.
   protected final StarlarkDefinedConfigTransition starlarkDefinedConfigTransition;
 
-  // weakKeys compares mappers by identity. FunctionSplitTransition retains attributes, not mappers.
-  private final transient Cache<ConfiguredAttributeMapper, FunctionSplitTransition>
-      transitionInstances = Caffeine.newBuilder().weakKeys().build();
+  // Only the declaration and whether this is an exec transition affect the set
+  // of referenced settings. Avoid retaining or comparing configured attributes.
+  private final transient Object settingsKey = new Object();
+  @Nullable private final transient ImmutableList<String> attributeFields;
+
+  // Exec transitions discard target attributes, so their providers never use a mapper cache.
+  // Weak keys compare mappers by identity. Values retain the attributes but not the mapper.
+  private final transient Supplier<Cache<ConfiguredAttributeMapper, FunctionSplitTransition>>
+      transitionInstances = Suppliers.memoize(() -> Caffeine.newBuilder().weakKeys().build());
 
   public StarlarkAttributeTransitionProvider(
       StarlarkDefinedConfigTransition starlarkDefinedConfigTransition) {
     this.starlarkDefinedConfigTransition = starlarkDefinedConfigTransition;
+    this.attributeFields =
+        starlarkDefinedConfigTransition instanceof StarlarkDefinedConfigTransition.RegularTransition t
+                && !t.isExecTransition()
+            ? t.getAttributeFields()
+            : null;
   }
 
   @VisibleForTesting
@@ -106,13 +121,44 @@ public class StarlarkAttributeTransitionProvider
       return new FunctionSplitTransition(starlarkDefinedConfigTransition, null, scopeDetails);
     }
     FunctionSplitTransition cached =
-        transitionInstances.get(
+        transitionInstances.get().get(
             mapper,
             key -> new FunctionSplitTransition(starlarkDefinedConfigTransition, key, scopeDetails));
     // The mapper identifies the attributes, but exec transitions also depend on scope details.
     return cached.scopeDetails == scopeDetails
         ? cached
         : new FunctionSplitTransition(starlarkDefinedConfigTransition, mapper, scopeDetails);
+  }
+
+  private ImmutableMap<String, Object> attributesForTransition(
+      @Nullable ConfiguredAttributeMapper mapper) {
+    if (mapper == null) {
+      return ImmutableMap.of();
+    }
+    if (attributeFields == null) {
+      return mapper.getStarlarkAttributeValues();
+    }
+    if (attributeFields.isEmpty()) {
+      return ImmutableMap.of();
+    }
+    // Private names may refer to several different native spellings. Restrict the
+    // projection to public scalars that have the same representation in Starlark.
+    ImmutableMap.Builder<String, Object> values = ImmutableMap.builder();
+    for (String name : attributeFields) {
+      if (name.isEmpty() || name.startsWith("_")) {
+        return mapper.getStarlarkAttributeValues();
+      }
+      var attribute = mapper.getAttributeDefinition(name);
+      if (attribute == null || !attribute.getPublicName().equals(name)) {
+        return mapper.getStarlarkAttributeValues();
+      }
+      Object value = mapper.get(name, attribute.getType());
+      if (!(value instanceof String || value instanceof Boolean)) {
+        return mapper.getStarlarkAttributeValues();
+      }
+      values.put(name, value);
+    }
+    return values.buildOrThrow();
   }
 
   public boolean allowImmutableFlagChanges() {
@@ -142,6 +188,7 @@ public class StarlarkAttributeTransitionProvider
     private final StructImpl attrObject;
     private final StarlarkBuildSettingsDetailsValue scopeDetails;
     private final int hashCode;
+    private transient volatile WeakReference<StructImpl> equalAttributes;
 
     private FunctionSplitTransition(
         StarlarkDefinedConfigTransition starlarkDefinedConfigTransition,
@@ -152,8 +199,7 @@ public class StarlarkAttributeTransitionProvider
 
       attrObject =
           StructProvider.STRUCT.create(
-              attributeMap == null ? ImmutableMap.of() : attributeMap.getStarlarkAttributeValues(),
-              ERROR_MESSAGE_FOR_NO_ATTR);
+              attributesForTransition(attributeMap), ERROR_MESSAGE_FOR_NO_ATTR);
       this.hashCode = computeHashCode();
     }
 
@@ -163,6 +209,11 @@ public class StarlarkAttributeTransitionProvider
       this.attrObject = original.attrObject;
       this.scopeDetails = scopeDetails;
       this.hashCode = computeHashCode();
+    }
+
+    @Override
+    public Object settingsCacheKey() {
+      return settingsKey;
     }
 
     private int computeHashCode() {
@@ -216,8 +267,24 @@ public class StarlarkAttributeTransitionProvider
         return false;
       }
       return scopeDetails == other.scopeDetails
-          && Objects.equals(attrObject, other.attrObject)
-          && super.equals(other);
+          && super.equals(other)
+          && hasSameAttributes(other.attrObject);
+    }
+
+    // A mapper can produce hundreds of edges that all probe the same cache entry.
+    // Only memoize success for immutable structs, without retaining another target.
+    private boolean hasSameAttributes(StructImpl other) {
+      WeakReference<StructImpl> previous = equalAttributes;
+      if (attrObject == other || (previous != null && previous.refersTo(other))) {
+        return true;
+      }
+      if (!attrObject.equals(other)) {
+        return false;
+      }
+      if (attrObject.isImmutable() && other.isImmutable()) {
+        equalAttributes = new WeakReference<>(other);
+      }
+      return true;
     }
 
     @Override
