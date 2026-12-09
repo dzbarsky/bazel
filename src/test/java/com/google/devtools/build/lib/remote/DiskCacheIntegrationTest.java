@@ -40,12 +40,12 @@ import com.google.devtools.build.lib.runtime.BlockWaitingModule;
 import com.google.devtools.build.lib.runtime.BuildSummaryStatsModule;
 import com.google.devtools.build.lib.standalone.StandaloneModule;
 import com.google.devtools.build.lib.util.OS;
-import com.google.devtools.build.lib.vfs.DelegateFileSystem;
 import com.google.devtools.build.lib.vfs.DigestUtils;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.PathTransformingDelegateFileSystem;
 import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.common.options.OptionsBase;
 import com.google.testing.junit.testparameterinjector.TestParameter;
@@ -131,7 +131,7 @@ public class DiskCacheIntegrationTest extends BuildIntegrationTestCase {
 
   @Override
   protected FileSystem createFileSystem() throws Exception {
-    return new DelegateFileSystem(super.createFileSystem()) {
+    return new PathTransformingDelegateFileSystem(super.createFileSystem()) {
       @Override
       public byte[] getDigest(PathFragment path) throws IOException {
         digestedPaths.add(path);

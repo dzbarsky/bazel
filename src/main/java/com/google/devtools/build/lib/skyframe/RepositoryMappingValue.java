@@ -103,7 +103,8 @@ public record RepositoryMappingValue(
   public static RepositoryMappingValue forBuiltinsRepo(
       @Nullable RepositoryMapping.Explicit toolsRepoMapping) {
     return createSpecial(
-        DEFAULT_MAPPING_FOR_BUILTINS_REPO.withAdditionalMappings(toolsRepoMapping));
+        DEFAULT_MAPPING_FOR_BUILTINS_REPO.withAdditionalMappings(toolsRepoMapping),
+        RepositoryName.BUILTINS.getName());
   }
 
   /** Returns the {@link Key} for {@link RepositoryMappingValue}s. */
