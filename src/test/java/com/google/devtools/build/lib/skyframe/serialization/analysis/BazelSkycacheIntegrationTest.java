@@ -165,7 +165,7 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
                 byte[] entry = failingStore.entries.get(key);
                 if (entry == null) {
                   return immediateFuture(
-                      new LookupResult(null, MissReason.MISS_REASON_SKYVALUE_MISS));
+                      LookupResult.forMiss(MissReason.MISS_REASON_SKYVALUE_MISS));
                 }
                 CodedInputStream input = CodedInputStream.newInstance(entry);
                 DataType dataType = DataType.forNumber(input.readEnum());
@@ -202,17 +202,16 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
                       };
                   if (match instanceof MatchIndicator indicator && indicator.isMatch()) {
                     return immediateFuture(
-                        new LookupResult(null, MissReason.MISS_REASON_INVALIDATED));
+                        LookupResult.forMiss(MissReason.MISS_REASON_INVALIDATED));
                   }
                 }
                 int offset = input.getTotalBytesRead();
                 return immediateFuture(
-                    new LookupResult(
+                    LookupResult.forHit(
                         ByteString.copyFrom(entry, offset, entry.length - offset),
                         invalidationFingerprint == null
                             ? null
-                            : ByteString.copyFrom(invalidationFingerprint.toBytes()),
-                        MissReason.MISS_REASON_UNSPECIFIED));
+                            : ByteString.copyFrom(invalidationFingerprint.toBytes())));
               });
     }
 
@@ -245,7 +244,6 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
       @TestParameter boolean aquery) throws Exception {
     allowExternalRepositories = false;
     reinitializeAndPreserveOptions();
-    injectVersionGetter();
     write(
         "scope/BUILD",
         "genrule(name = 'subject', outs = ['out'], cmd = 'touch $@')",
@@ -295,7 +293,6 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
       @TestParameter boolean cacheReport) throws Exception {
     allowExternalRepositories = false;
     reinitializeAndPreserveOptions();
-    injectVersionGetter();
     write("scope/template", "first");
     write(
         "scope/defs.bzl",
@@ -346,7 +343,6 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
       @TestParameter boolean consumer, @TestParameter boolean cacheExecution) throws Exception {
     allowExternalRepositories = false;
     reinitializeAndPreserveOptions();
-    injectVersionGetter();
     String rules =
         """
         def _impl(ctx):
@@ -386,7 +382,6 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     String oldRoot = directories.getOutputBase().getPathString();
     outputBaseName = "relocatedOutputBase";
     reinitializeAndPreserveOptions();
-    injectVersionGetter();
     write("scope/defs.bzl", rules);
     write("scope/BUILD", "load(':defs.bzl', 'root')", "root(name = 'root')");
     write("queries/BUILD", query);
@@ -412,7 +407,6 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
   public void genaqueryProtocolIsIndependentOfNestedSetSharing() throws Exception {
     allowExternalRepositories = false;
     reinitializeAndPreserveOptions();
-    injectVersionGetter();
     write("scope/a", "a");
     write("scope/b", "b");
     write(
@@ -448,7 +442,6 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     // the supported mode that does not collect them (as opposed to Bazel's external-repo mode).
     allowExternalRepositories = false;
     reinitializeAndPreserveOptions();
-    injectVersionGetter();
     write(
         "scope/defs.bzl",
         """
@@ -534,7 +527,6 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
       throws Exception {
     allowExternalRepositories = false;
     reinitializeAndPreserveOptions();
-    injectVersionGetter();
     write(
         "scope/defs.bzl",
         """
@@ -591,7 +583,6 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
       throws Exception {
     allowExternalRepositories = false;
     reinitializeAndPreserveOptions();
-    injectVersionGetter();
     write("scope/value.bzl", "VALUE = 'first'");
     write(
         "scope/defs.bzl",
