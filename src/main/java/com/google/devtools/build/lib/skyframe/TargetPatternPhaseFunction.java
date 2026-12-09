@@ -94,6 +94,7 @@ final class TargetPatternPhaseFunction implements SkyFunction {
     // Determine targets to build:
     List<ParsingFailure> parsingFailures = new ArrayList<>();
     DetailedExitCodeAccumulator errorExitCode = new DetailedExitCodeAccumulator();
+    SelectionState state = env.getState(SelectionState::new);
     List<ExpandedPattern> expandedPatterns = ImmutableList.of();
     ExactLabelSelection exactSelection = null;
     if (options.targetsAreLabels()
@@ -111,6 +112,9 @@ final class TargetPatternPhaseFunction implements SkyFunction {
     ResolvedTargets<Target> targets;
     if (exactSelection != null) {
       targets = exactSelection.targets();
+    } else if (state.selection != null && !env.inErrorBubbling()) {
+      expandedPatterns = state.selection.expandedPatterns();
+      targets = state.selection.selectedTargets();
     } else {
       expandedPatterns =
           getTargetsToBuild(
@@ -123,14 +127,16 @@ final class TargetPatternPhaseFunction implements SkyFunction {
           env.valuesMissing()
               ? null
               : mergeAll(expandedPatterns, !parsingFailures.isEmpty(), env, options, errorExitCode);
+      // Test suite expansion can restart this function after all patterns have been resolved.
+      // Keep successful selections for this evaluation. Parsing errors must be replayed.
+      if (targets != null
+          && !targets.hasError()
+          && parsingFailures.isEmpty()
+          && !options.getCompileOneDependency()
+          && !env.inErrorBubbling()) {
+        state.selection = new Selection(ImmutableList.copyOf(expandedPatterns), targets);
+      }
     }
-
-    // Record labels before they're expanded. For example, if the build requests a test_suite //foo,
-    // record //foo here instead of the tests the suite expands to.
-    ImmutableSet<Label> nonExpandedLabels =
-        targets == null
-            ? ImmutableSet.of()
-            : targets.getTargets().stream().map(Target::getLabel).collect(toImmutableSet());
 
     // If the --build_tests_only option was specified or we want to run tests, we need to determine
     // the list of targets to test. For that, we remove manual tests and apply the command-line
@@ -161,6 +167,14 @@ final class TargetPatternPhaseFunction implements SkyFunction {
     if (env.valuesMissing()) {
       return null;
     }
+
+    // Record labels before they're expanded. For example, if the build requests a test_suite //foo,
+    // record //foo here instead of the tests the suite expands to.
+    var originalLabels = ImmutableSet.<Label>builderWithExpectedSize(targets.getTargets().size());
+    for (Target target : targets.getTargets()) {
+      originalLabels.add(target.getLabel());
+    }
+    ImmutableSet<Label> nonExpandedLabels = originalLabels.build();
 
     ImmutableSet<Target> filteredTargets = targets.getFilteredTargets();
     ImmutableSet<Target> testsToRun = null;
@@ -229,7 +243,43 @@ final class TargetPatternPhaseFunction implements SkyFunction {
         ImmutableMap.builderWithExpectedSize(testExpansionKeys.size());
     ImmutableSet<Label> selectedLabels = nonExpandedLabels;
     ResolvedTargets<Target> expandedTargets = targets;
-    if (exactSelection == null) {
+    if (exactSelection == null
+        && testTargets == null
+        && !targets.hasError()
+        && !options.getCompileOneDependency()) {
+      // All ordinary targets and their package dependencies were already resolved above.
+      // Only labels contributed by test suites can introduce new package dependencies.
+      if (!testExpansionKeys.isEmpty()) {
+        var labels = ImmutableSet.<Label>builderWithExpectedSize(nonExpandedLabels.size());
+        var results = ImmutableSet.<Target>builderWithExpectedSize(nonExpandedLabels.size());
+        boolean hasError = false;
+        for (Target target : targets.getTargets()) {
+          Label label = target.getLabel();
+          if (!TargetUtils.isTestSuiteRule(target)) {
+            labels.add(label);
+            results.add(target);
+            continue;
+          }
+          var value = (TestsForTargetPatternValue) expandedTests.get(testExpansionKeys.get(label));
+          if (value == null) {
+            return null;
+          }
+          var expansion = value.getLabels();
+          var members =
+              TestsForTargetPatternFunction.labelsToTargets(
+                  env, expansion.getTargets(), expansion.hasError());
+          if (members == null) {
+            return null;
+          }
+          hasError |= members.hasError();
+          labels.addAll(expansion.getTargets());
+          results.addAll(members.getTargets());
+          testSuiteExpansions.put(label, expansion.getTargets());
+        }
+        selectedLabels = labels.build();
+        expandedTargets = new ResolvedTargets<>(results.build(), hasError);
+      }
+    } else if (exactSelection == null) {
       ResolvedTargets.Builder<Label> expandedLabelsBuilder = ResolvedTargets.builder();
       for (Target target : targets.getTargets()) {
         Label label = target.getLabel();
@@ -494,6 +544,19 @@ final class TargetPatternPhaseFunction implements SkyFunction {
       TargetPatternPhaseKey options,
       DetailedExitCodeAccumulator errorExitCode)
       throws InterruptedException {
+    if (expandedPatterns.size() == 1
+        && !expandedPatterns.getFirst().pattern().isNegative()
+        && !options.getCompileOneDependency()) {
+      var expansion = expandedPatterns.getFirst().resolvedTargets();
+      var filter = TargetUtils.tagFilter(options.getBuildTargetFilter());
+      var included = ImmutableSet.<Target>builderWithExpectedSize(expansion.getTargets().size());
+      var excluded = ImmutableSet.<Target>builder().addAll(expansion.getFilteredTargets());
+      for (Target target : expansion.getTargets()) {
+        (filter.apply(target) ? included : excluded).add(target);
+      }
+      return new ResolvedTargets<>(
+          included.build(), excluded.build(), hasError || expansion.hasError());
+    }
     ResolvedTargets.Builder<Target> builder = ResolvedTargets.builder();
     builder.mergeError(hasError);
 
@@ -633,6 +696,13 @@ final class TargetPatternPhaseFunction implements SkyFunction {
 
     testTargetsBuilder.filter(testFilter);
     return testTargetsBuilder.build();
+  }
+
+  private record Selection(
+      ImmutableList<ExpandedPattern> expandedPatterns, ResolvedTargets<Target> selectedTargets) {}
+
+  private static final class SelectionState implements Environment.SkyKeyComputeState {
+    @Nullable Selection selection;
   }
 
   private static ImmutableSetMultimap<String, Label> mapOriginalPatternsToLabels(
