@@ -42,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 
 /**
@@ -97,6 +98,12 @@ public final class BuildConfigurationKeyProducer<C>
     void acceptTransitionError(TransitionException e);
 
     void acceptTransitionedConfiguration(C context, BuildConfigurationKey transitionedOptionKey);
+
+    /** The platform result is shared, but each edge must apply its own project scopes. */
+    default void acceptScopedConfiguration(
+        C context, Label label, Function<Label, BuildConfigurationKey> resolve) {
+      acceptTransitionedConfiguration(context, resolve.apply(label));
+    }
   }
 
   // -------------------- Input --------------------
@@ -231,6 +238,10 @@ public final class BuildConfigurationKeyProducer<C>
     if (flagDetailsError) {
       return DONE;
     }
+    // If platform processing preserved the flag map, our first lookup covers it.
+    if (postPlatformProcessedOptions.getStarlarkOptions() == options.getStarlarkOptions()) {
+      return possiblyApplyScopes(tasks);
+    }
     if (flagDetails == null
         || !flagDetails.covers(postPlatformProcessedOptions.getStarlarkOptions())) {
       requestFlagDetails(tasks, postPlatformProcessedOptions);
@@ -334,13 +345,19 @@ public final class BuildConfigurationKeyProducer<C>
   }
 
   private StateMachine applyScopes(Tasks tasks) {
-    BuildOptions finalBuildOptions =
-        baselineConfiguration
-                .getStarlarkOptions()
-                .equals(postPlatformProcessedOptions.getStarlarkOptions())
-            ? postPlatformProcessedOptions
-            : resetFlags(flagDetails, postPlatformProcessedOptions, baselineConfiguration, label);
-    return finishConfigurationKeyProcessing(finalBuildOptions);
+    if (baselineConfiguration
+        .getStarlarkOptions()
+        .equals(postPlatformProcessedOptions.getStarlarkOptions())) {
+      return finishConfigurationKeyProcessing(postPlatformProcessedOptions);
+    }
+    sink.acceptScopedConfiguration(
+        context,
+        label,
+        target ->
+            BuildConfigurationKey.create(
+                resetFlags(
+                    flagDetails, postPlatformProcessedOptions, baselineConfiguration, target)));
+    return runAfter;
   }
 
   private StateMachine finishConfigurationKeyProcessing(BuildOptions finalBuildOptions) {
