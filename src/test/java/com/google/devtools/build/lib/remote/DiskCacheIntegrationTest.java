@@ -316,7 +316,9 @@ public class DiskCacheIntegrationTest extends BuildIntegrationTestCase {
     doBlobsReferencedInAcAreMissingFromCas(rewindLostInputs, "--remote_download_minimal");
 
     if (rewindLostInputs) {
-      events.assertContainsInfo("1 disk cache hit");
+      // Neither genrule needs its outputs locally, and a cache hit for :foobar skips its stdout
+      // and stderr. Both action results are usable after their CAS blobs are deleted.
+      events.assertContainsInfo("2 disk cache hit");
     } else {
       events.assertDoesNotContainEvent("disk cache hit");
     }
