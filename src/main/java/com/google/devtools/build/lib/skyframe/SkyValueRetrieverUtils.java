@@ -103,7 +103,7 @@ public final class SkyValueRetrieverUtils {
         if (directories == null) {
           retrievalResult = Restart.RESTART;
         } else if (!directories.equals(bound.directories())) {
-          var miss = new NoCachedData(MissReason.MISS_REASON_INVALIDATED);
+          var miss = NoCachedData.of(MissReason.MISS_REASON_INVALIDATED);
           state.rejectRetrievedValue(miss);
           retrievalResult = miss;
         } else {
