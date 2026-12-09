@@ -959,6 +959,14 @@ public class RemoteActionFileSystem extends FileSystem {
       chmod(setRemoteMetadata(path, metadata), permissions);
     }
 
+    final RemoteInMemoryFileInfo newRemoteFile(FileArtifactValue metadata, int permissions) {
+      checkArgument(metadata.isRemote(), "metadata is not remote: %s", metadata);
+      var file = new RemoteInMemoryFileInfo(clock);
+      file.set(metadata);
+      chmod(file, permissions);
+      return file;
+    }
+
     private RemoteInMemoryFileInfo setRemoteMetadata(PathFragment path, FileArtifactValue metadata)
         throws IOException {
       InMemoryContentInfo node = getOrCreateWritableInode(path);

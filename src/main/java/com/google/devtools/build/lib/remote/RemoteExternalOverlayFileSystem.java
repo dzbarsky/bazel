@@ -71,8 +71,10 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -366,9 +368,16 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
       Instant expirationTime)
       throws IOException {
     // The repo's parent exists before recursion, and children are visited after their parent.
-    var unused =
+    boolean created =
         fs.createDirectory(
             path, dir.getFilesCount() + dir.getSymlinksCount() + dir.getDirectoriesCount());
+    // Build metadata outside the filesystem lock. Existing directories may have symlinks
+    // or files already, so keep normal path resolution and permission checks in that case.
+    var files =
+        created && dir.getFilesCount() > 1
+            ? LinkedHashMap.<String, RemoteActionFileSystem.RemoteInMemoryFileInfo>newLinkedHashMap(
+                dir.getFilesCount())
+            : null;
     for (var file : dir.getFilesList()) {
       String name = unicodeToInternal(file.getName());
       if (!isValidName(name)) {
@@ -382,8 +391,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
         filesToPrefetch.accept(filePath);
       }
       // Cached files are readable but cannot be modified by other repo rules.
-      fs.injectFileInExistingDirectory(
-          filePath,
+      FileArtifactValue metadata =
           // Using the *WithMaterializationData variant ensures that the file benefits from the
           // FileContentsProxy optimization to avoid widespread invalidation when it is
           // materialized later, even if expiration times aren't relevant (depends on the usage
@@ -393,8 +401,16 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
               file.getDigest().getSizeBytes(),
               /* locationIndex= */ 1,
               expirationTime,
-              /* inMemoryOutput= */ false),
-          file.getIsExecutable() ? 0555 : 0444);
+              /* inMemoryOutput= */ false);
+      int permissions = file.getIsExecutable() ? 0555 : 0444;
+      if (files == null) {
+        fs.injectFileInExistingDirectory(filePath, metadata, permissions);
+      } else if (files.putIfAbsent(name, fs.newRemoteFile(metadata, permissions)) != null) {
+        throw new IOException("duplicate remote repository file: " + filePath);
+      }
+    }
+    if (files != null) {
+      fs.insertRepositoryFiles(path, files);
     }
     for (var symlink : dir.getSymlinksList()) {
       String name = unicodeToInternal(symlink.getName());
@@ -1072,6 +1088,12 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
 
     RemoteExternalFileSystem(DigestHashFunction hashFunction) {
       super(hashFunction);
+    }
+
+    private void insertRepositoryFiles(
+        PathFragment directory, Map<String, RemoteActionFileSystem.RemoteInMemoryFileInfo> files)
+        throws IOException {
+      insertFiles(directory, files);
     }
 
     private RemoteActionExecutionContext makeRemoteContext(PathFragment relativePath) {
