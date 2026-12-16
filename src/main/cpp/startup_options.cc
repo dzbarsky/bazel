@@ -660,6 +660,27 @@ void StartupOptions::AddJVMArgumentSuffix(
   }
 }
 
+// HotSpot requires the same object alignment during training and replay.
+// Leave explicit archive options (including -XX:AOTMode=off) to the caller.
+static string ReleaseArchive(const vector<string>& options) {
+  string alignment = "8";
+  for (const auto& arg : options) {
+    if (arg.find("-XX:AOT") == 0 || arg.find("-XX:SharedArchiveFile=") == 0 ||
+        arg.find("-XX:ArchiveClassesAtExit=") == 0 ||
+        arg.find("-Xshare:") == 0 || arg == "-XX:-UseCompactObjectHeaders") {
+      return "";
+    }
+    constexpr char prefix[] = "-XX:ObjectAlignmentInBytes=";
+    if (arg.find(prefix) == 0) {
+      alignment = arg.substr(sizeof(prefix) - 1);
+    }
+  }
+  if (alignment != "8" && alignment != "16") {
+    return "";
+  }
+  return "bazel-" + alignment + ".aot";
+}
+
 blaze_exit_code::ExitCode StartupOptions::AddJVMArguments(
     const blaze_util::Path& server_javabase, std::vector<string>* result,
     const vector<string>& user_options, string* error) const {
@@ -701,6 +722,22 @@ blaze_exit_code::ExitCode StartupOptions::AddJVMArguments(
     // JDK 27 enables compact object headers by default, so an explicit opt-out
     // must also be passed to the JVM.
     result->push_back("-XX:-UseCompactObjectHeaders");
+  }
+
+  // Release builds train with the bundled VM and its default class path.
+  const auto jit = install_base.GetRelative("bazel.jit");
+  if (extra_classpath.empty() && use_compact_headers &&
+      blaze_util::PathExists(jit) &&
+      GetServerJavabaseAndType().second == JavabaseType::EMBEDDED) {
+    const string archive = ReleaseArchive(user_options);
+    if (!archive.empty()) {
+      // Only the large-heap archive uses the throughput-oriented JIT profile.
+      if (archive == "bazel-16.aot") {
+        result->push_back("@" + jit.AsJvmArgument());
+      }
+      result->push_back("-XX:AOTCache=" +
+                        install_base.GetRelative(archive).AsJvmArgument());
+    }
   }
 
   return AddJVMMemoryArguments(server_javabase, result, user_options, error);
