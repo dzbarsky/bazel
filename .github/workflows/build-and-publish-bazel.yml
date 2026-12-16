@@ -267,6 +267,9 @@ jobs:
           mkdir -p artifacts
           cp bazel-bin/src/bazel "artifacts/${asset_name}"
           chmod +x "artifacts/${asset_name}"
+          if [[ "${ARTIFACT_OS}-${ARTIFACT_ARCH}" == linux-x86_64 ]]; then
+            bash .github/scripts/package-bazel-aot.sh "artifacts/${asset_name}"
+          fi
           if [[ "${ARTIFACT_OS}-${ARTIFACT_ARCH}" == darwin-arm64 ]]; then
             xcrun vtool -show-build "artifacts/${asset_name}" | grep -Eq '^[[:space:]]*minos 11\.0(\.0)?$'
           fi
