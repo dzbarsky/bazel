@@ -13,6 +13,10 @@
 // limitations under the License.
 #include "src/main/cpp/archive_utils.h"
 
+#ifdef __linux__
+#include <utime.h>
+#endif
+
 #include <chrono>  // NOLINT
 #include <cstddef>
 #include <cstdint>
@@ -299,6 +303,21 @@ void BlessFiles(const blaze_util::Path &embedded_binaries) {
           << "': " << err;
     }
 
+#ifdef __linux__
+    // HotSpot validates the server JAR timestamp across installations.
+    // Only the server JAR is private to the launcher. Keep the usual
+    // per-install timestamps for tools that can be inputs to actions.
+    if (file == embedded_binaries.GetRelative("A-server.jar") &&
+        blaze_util::PathExists(embedded_binaries.GetRelative("bazel.jit"))) {
+      constexpr time_t kArchiveTime = 4102444800;  // 2100-01-01 UTC
+      const utimbuf times = {kArchiveTime, kArchiveTime};
+      if (utime(file.AsNativePath().c_str(), &times) != 0) {
+        BAZEL_DIE(blaze_exit_code::LOCAL_ENVIRONMENTAL_ERROR)
+            << "failed to set server JAR timestamp: "
+            << blaze_util::GetLastErrorString();
+      }
+    }
+#endif
     blaze_util::SyncFile(file);
 
     blaze_util::Path directory = file.GetParent();
