@@ -286,6 +286,23 @@ public final class Fingerprint implements BytesSink {
     } catch (IOException e) {
       throw new IllegalStateException("failed to write path", e);
     }
+    writeChunks(input);
+    return this;
+  }
+
+  /** Hashes nonempty directory and descendant names as one path without allocating the join. */
+  public void addDescendantPath(PathFragment dir, PathFragment descendant) {
+    try {
+      codedOut.writeUInt32NoTag(dir.getPathStringLength() + 1 + descendant.getPathStringLength());
+      writeChunks(dir);
+      codedOut.writeRawByte('/');
+      writeChunks(descendant);
+    } catch (IOException e) {
+      throw new IllegalStateException("failed to write path", e);
+    }
+  }
+
+  private void writeChunks(PathFragment input) {
     input.forEachPathStringChunk(
         (bytes, offset, length) -> {
           try {
@@ -294,7 +311,6 @@ public final class Fingerprint implements BytesSink {
             throw new IllegalStateException("failed to write path", e);
           }
         });
-    return this;
   }
 
   /**

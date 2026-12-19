@@ -667,23 +667,27 @@ public abstract sealed class Artifact
     return PathFragment.createAlreadyNormalized(getRlocationPathString());
   }
 
+  /** Whether the artifact can be placed directly under an external runfiles directory. */
+  public final boolean hasExternalRlocation() {
+    if (root.isSourceRoot() && !root.isExternal()) {
+      return false;
+    }
+    return getExecPathString()
+        .startsWith(EXTERNAL_PATH_PREFIX_WITH_SEPARATOR, outputDirRelativePathStart());
+  }
+
+  private int outputDirRelativePathStart() {
+    return root.isSourceRoot() ? 0 : root.getExecPath().getPathString().length() + 1;
+  }
+
   @Override
   public final String getRlocationPathString() {
-    String execPathString = execPath.getPathString();
-    if (root.isSourceRoot()) {
-      if (root.isExternal()) {
-        return execPathString.substring(EXTERNAL_PATH_PREFIX_WITH_SEPARATOR.length());
-      }
-      return LabelConstants.MAIN_REPO_DIR_NAME + PathFragment.SEPARATOR_CHAR + execPathString;
+    var path = getExecPathString();
+    int start = outputDirRelativePathStart();
+    if (root.isExternal() || hasExternalRlocation()) {
+      return path.substring(start + EXTERNAL_PATH_PREFIX_WITH_SEPARATOR.length());
     }
-    int rootRelativePathStart = root.getExecPath().getPathString().length() + 1;
-    if (execPathString.startsWith(EXTERNAL_PATH_PREFIX_WITH_SEPARATOR, rootRelativePathStart)) {
-      return execPathString.substring(
-          rootRelativePathStart + EXTERNAL_PATH_PREFIX_WITH_SEPARATOR.length());
-    }
-    return LabelConstants.MAIN_REPO_DIR_NAME
-        + PathFragment.SEPARATOR_CHAR
-        + execPathString.substring(rootRelativePathStart);
+    return LabelConstants.MAIN_REPO_DIR_NAME + PathFragment.SEPARATOR_CHAR + path.substring(start);
   }
 
   public final String prettyPrint() {
