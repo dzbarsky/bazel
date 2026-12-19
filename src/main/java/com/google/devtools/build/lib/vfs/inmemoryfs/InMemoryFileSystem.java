@@ -220,6 +220,8 @@ public class InMemoryFileSystem extends FileSystem {
      * Errno#ENOENT}.
      */
     CREATE_FILE,
+    /** Like CREATE_FILE, creating missing ancestors of the requested file. */
+    CREATE_FILE_AND_PARENTS,
     /** Create a directory node. */
     CREATE_DIRECTORY_AND_PARENTS
   }
@@ -275,8 +277,10 @@ public class InMemoryFileSystem extends FileSystem {
       } else if (childOrError == Errno.ENOENT && behavior != OnEnoent.HALT) {
         InMemoryDirectoryInfo parent = inode.asDirectory();
         Errno error;
-        if (behavior == OnEnoent.CREATE_DIRECTORY_AND_PARENTS) {
-          // ENOENT anywhere with Create.DIRECTORY_AND_PARENTS => create a new directory.
+        if (behavior == OnEnoent.CREATE_DIRECTORY_AND_PARENTS
+            || (behavior == OnEnoent.CREATE_FILE_AND_PARENTS && it.hasNext())) {
+          // The iterator excludes symlink targets. Even with CREATE_FILE_AND_PARENTS, a
+          // dangling symlink at the final component must not create its target's parents.
           InMemoryDirectoryInfo newDir = new InMemoryDirectoryInfo(clock);
           error = insert(parent, name, newDir);
           child = newDir;
@@ -778,7 +782,22 @@ public class InMemoryFileSystem extends FileSystem {
     // resolving a path with the intent to create it: instead of failing with
     // ENOENT they have to return an open file.  This is exactly how UNIX
     // kernels do it, which is what we're trying to emulate.
-    InMemoryContentInfo child = pathWalkErrno(path, OnEnoent.CREATE_FILE).inodeOrThrow(path);
+    return checkWritableFile(path, pathWalkErrno(path, OnEnoent.CREATE_FILE).inodeOrThrow(path));
+  }
+
+  /** Equivalent to creating the parent directories, then opening a writable file. */
+  protected final synchronized InMemoryContentInfo getOrCreateWritableInodeWithParents(
+      PathFragment path) throws IOException {
+    InodeOrErrno result = pathWalkErrno(path, OnEnoent.CREATE_FILE_AND_PARENTS);
+    if (result instanceof Errno) {
+      // Report the parent path if that is where creation failed.
+      createDirectoryAndParents(path.getParentDirectory());
+    }
+    return checkWritableFile(path, result.inodeOrThrow(path));
+  }
+
+  private static InMemoryContentInfo checkWritableFile(PathFragment path, InMemoryContentInfo child)
+      throws IOException {
     if (child.isDirectory()) {
       throw Errno.EISDIR.exception(path);
     }
