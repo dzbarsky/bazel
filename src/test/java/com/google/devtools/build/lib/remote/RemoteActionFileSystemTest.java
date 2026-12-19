@@ -50,6 +50,7 @@ import com.google.devtools.build.lib.actions.ArtifactPathResolver;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
+import com.google.devtools.build.lib.actions.FileStatusWithMetadata;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
 import com.google.devtools.build.lib.remote.options.RemoteOutputsMode;
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
@@ -72,6 +73,7 @@ import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.util.HashMap;
 import java.util.Map;
 import org.junit.Before;
 import org.junit.Test;
@@ -580,6 +582,59 @@ public final class RemoteActionFileSystemTest extends RemoteActionFileSystemTest
     }
 
     assertThat(actionFs.getDigest(linkPath)).isEqualTo(getDigest("content"));
+  }
+
+  @Test
+  public void listingSkipsOnlyVirtualRegularFiles() throws Exception {
+    var actionFs = (RemoteActionFileSystem) createActionFileSystem(new ActionInputMap(1));
+    injectRemoteFile(actionFs, getOutputPath("tree/leaf"), "contents");
+    injectRemoteFile(actionFs, getOutputPath("tree/both"), "contents");
+    writeLocalFile(actionFs, getOutputPath("tree/both"), "contents");
+    injectRemoteFile(actionFs, getOutputPath("tree/subdir/nested"), "contents");
+    actionFs.injectRemoteSymlink(getOutputPath("tree/link"), PathFragment.create("leaf"));
+    var listed = new HashMap<String, FileArtifactValue>();
+
+    assertThat(actionFs.readdirTreeOutput(getOutputPath("tree"), listed::put))
+        .containsExactly(
+            new Dirent("both", Dirent.Type.FILE),
+            new Dirent("subdir", Dirent.Type.DIRECTORY),
+            new Dirent("link", Dirent.Type.SYMLINK));
+    assertThat(listed.keySet()).containsExactly("leaf");
+    // Preserve the same mutable expiration and materialization state as stat.
+    var status = (FileStatusWithMetadata) actionFs.getPath(getOutputPath("tree/leaf")).stat();
+    assertThat(listed.get("leaf")).isSameInstanceAs(status.getMetadata());
+  }
+
+  @Test
+  public void listingThroughSymlinkedAncestorDoesNotSkipStat() throws Exception {
+    var actionFs = (RemoteActionFileSystem) createActionFileSystem(new ActionInputMap(1));
+    injectRemoteFile(actionFs, getOutputPath("elsewhere/tree/file"), "contents");
+    actionFs.injectRemoteSymlink(getOutputPath("parent"), PathFragment.create("elsewhere"));
+    var listed = new HashMap<String, FileArtifactValue>();
+
+    assertThat(actionFs.readdirTreeOutput(getOutputPath("parent/tree"), listed::put))
+        .containsExactly(new Dirent("file", Dirent.Type.FILE));
+    assertThat(listed).isEmpty();
+  }
+
+  @Test
+  public void listingOnCaseInsensitiveFilesystemReturnsAllEntries() throws Exception {
+    var actionFs =
+        new RemoteActionFileSystem(
+            fs, execRoot.asFragment(), RELATIVE_OUTPUT_PATH, new ActionInputMap(1), inputFetcher) {
+          @Override
+          public boolean mayBeCaseOrNormalizationInsensitive() {
+            return true;
+          }
+        };
+    injectRemoteFile(actionFs, getOutputPath("tree/file"), "content");
+    writeLocalFile(actionFs, getOutputPath("tree/FILE"), "content");
+    var listed = new HashMap<String, FileArtifactValue>();
+
+    assertThat(actionFs.readdirTreeOutput(getOutputPath("tree"), listed::put))
+        .containsExactly(
+            new Dirent("file", Dirent.Type.FILE), new Dirent("FILE", Dirent.Type.FILE));
+    assertThat(listed).isEmpty();
   }
 
   @Test

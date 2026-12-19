@@ -54,6 +54,7 @@ import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
@@ -506,12 +507,30 @@ public class TreeArtifactValue implements HasDigest, SkyValue {
         throws IOException;
   }
 
+  /** Implemented by filesystems that can distinguish purely virtual outputs in a listing. */
+  public interface VirtualTreeOutputs {
+    /**
+     * Use only within a declared tree output, where a path cannot also name an input to the same
+     * action. Reports virtual regular files with complete metadata and returns the remaining
+     * directory entries as in a no-follow readdir. Only consume a file if no local permissions need
+     * updating. The callback may run under a filesystem lock and must not perform I/O.
+     */
+    Collection<Dirent> readdirTreeOutput(
+        PathFragment directory, BiConsumer<String, FileArtifactValue> virtualFile)
+        throws IOException;
+  }
+
   /** An {@link AbstractQueueVisitor} that visits every file in the tree artifact. */
   static class Visitor extends AbstractQueueVisitor {
     private final Path parentDir;
     private final TreeArtifactVisitor visitor;
 
-    Visitor(Path parentDir, TreeArtifactVisitor visitor) {
+    @Nullable private final BiConsumer<PathFragment, FileArtifactValue> virtualFile;
+
+    Visitor(
+        Path parentDir,
+        TreeArtifactVisitor visitor,
+        @Nullable BiConsumer<PathFragment, FileArtifactValue> virtualFile) {
       super(
           VISITOR_POOL,
           ExecutorOwnership.SHARED,
@@ -519,6 +538,7 @@ public class TreeArtifactValue implements HasDigest, SkyValue {
           ErrorClassifier.DEFAULT);
       this.parentDir = checkNotNull(parentDir);
       this.visitor = checkNotNull(visitor);
+      this.virtualFile = virtualFile;
     }
 
     void run() throws IOException, InterruptedException {
@@ -567,7 +587,15 @@ public class TreeArtifactValue implements HasDigest, SkyValue {
         visitor.visit(parentRelativePath, type, traversedSymlink);
 
         if (type == Dirent.Type.DIRECTORY) {
-          for (Dirent dirent : path.readdir(Symlinks.NOFOLLOW)) {
+          Collection<Dirent> entries =
+              virtualFile != null
+                      && !traversedSymlink
+                      && path.getFileSystem() instanceof VirtualTreeOutputs fs
+                  ? fs.readdirTreeOutput(
+                      path.asFragment(),
+                      (name, value) -> virtualFile.accept(parentRelativePath.getChild(name), value))
+                  : path.readdir(Symlinks.NOFOLLOW);
+          for (Dirent dirent : entries) {
             PathFragment childPath = parentRelativePath.getChild(dirent.getName());
             Dirent.Type childType = dirent.getType();
             boolean finalTraversedSymlink = traversedSymlink;
@@ -600,7 +628,16 @@ public class TreeArtifactValue implements HasDigest, SkyValue {
    */
   public static void visitTree(Path parentDir, TreeArtifactVisitor treeArtifactVisitor)
       throws IOException, InterruptedException {
-    Visitor visitor = new Visitor(parentDir, treeArtifactVisitor);
+    visitTree(parentDir, treeArtifactVisitor, null);
+  }
+
+  /** Like the ordinary visitor, except the last callback handles known virtual files directly. */
+  static void visitTree(
+      Path parentDir,
+      TreeArtifactVisitor treeArtifactVisitor,
+      @Nullable BiConsumer<PathFragment, FileArtifactValue> virtualFile)
+      throws IOException, InterruptedException {
+    Visitor visitor = new Visitor(parentDir, treeArtifactVisitor, virtualFile);
     visitor.run();
   }
 

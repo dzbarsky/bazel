@@ -44,6 +44,7 @@ import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
 import javax.annotation.Nullable;
 
 /**
@@ -652,23 +653,36 @@ public class InMemoryFileSystem extends FileSystem {
       return super.readdir(path, true);
     }
     synchronized (this) {
-      InMemoryDirectoryInfo dirInfo = getDirectory(path);
-      if (!dirInfo.isReadable()) {
-        throw Errno.EACCES.exception(path);
-      }
-      // The entries already carry their types; avoid walking from the root for each child.
-      Collection<String> children = dirInfo.getAllChildren();
-      List<Dirent> result = new ArrayList<>(children.size());
-      for (String child : children) {
-        if (child.equals(".") || child.equals("..")) {
-          continue;
-        }
-        if (!dirInfo.isExecutable()) {
-          throw Errno.EACCES.exception(path.getChild(child));
-        }
-        result.add(new Dirent(child, direntFromStat(dirInfo.getChild(child))));
-      }
+      InMemoryDirectoryInfo dir = getDirectory(path);
+      List<Dirent> result = new ArrayList<>(dir.getAllChildren().size());
+      visitChildren(path, dir, (name, stat) -> result.add(new Dirent(name, direntFromStat(stat))));
       return result;
+    }
+  }
+
+  /**
+   * Like a no-follow readdir, with each child's status. The callback runs under this filesystem's
+   * lock.
+   */
+  protected final synchronized void visitDirectory(
+      PathFragment path, BiConsumer<String, FileStatus> visitor) throws IOException {
+    visitChildren(path, getDirectory(path), visitor);
+  }
+
+  private static void visitChildren(
+      PathFragment path, InMemoryDirectoryInfo dir, BiConsumer<String, FileStatus> visitor)
+      throws IOException {
+    if (!dir.isReadable()) {
+      throw Errno.EACCES.exception(path);
+    }
+    for (String name : dir.getAllChildren()) {
+      if (name.equals(".") || name.equals("..")) {
+        continue;
+      }
+      if (!dir.isExecutable()) {
+        throw Errno.EACCES.exception(path.getChild(name));
+      }
+      visitor.accept(name, dir.getChild(name));
     }
   }
 

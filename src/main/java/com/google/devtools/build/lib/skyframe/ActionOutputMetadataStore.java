@@ -293,7 +293,15 @@ final class ActionOutputMetadataStore implements OutputMetadataStore {
           synchronized (tree) {
             tree.putChild(child, metadata);
           }
-        });
+        },
+        batchStatter != null
+            ? null
+            : (path, metadata) -> {
+              var child = TreeFileArtifact.createTreeOutput(parent, path);
+              synchronized (tree) {
+                tree.putChild(child, metadata);
+              }
+            });
 
     if (childrenToBatchStat != null && !childrenToBatchStat.isEmpty()) {
       ImmutableList<TreeFileArtifact> children = ImmutableList.copyOf(childrenToBatchStat);

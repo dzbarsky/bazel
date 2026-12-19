@@ -70,7 +70,9 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 
@@ -105,7 +107,8 @@ import javax.annotation.Nullable;
  * sources, such as the same path existing in multiple underlying sources with different type or
  * contents.
  */
-public class RemoteActionFileSystem extends FileSystem {
+public class RemoteActionFileSystem extends FileSystem
+    implements TreeArtifactValue.VirtualTreeOutputs {
   private final PathFragment execRoot;
   private final PathFragment outputBase;
   private final InputMetadataProvider inputArtifactData;
@@ -655,7 +658,6 @@ public class RemoteActionFileSystem extends FileSystem {
         path, followSymlinks ? FollowMode.FOLLOW_ALL : FollowMode.FOLLOW_PARENT, StatSources.ALL);
   }
 
-
   /**
    * Internal stat implementation.
    *
@@ -838,7 +840,33 @@ public class RemoteActionFileSystem extends FileSystem {
   private <T extends Comparable<T>> ImmutableSortedSet<T> getDirectoryContents(
       PathFragment path, boolean followSymlinks, Function<Dirent, T> transformer)
       throws IOException {
-    path = resolveSymbolicLinks(path).asFragment();
+    return getDirectoryContents(path, followSymlinks, transformer, null);
+  }
+
+  @Override
+  public Collection<Dirent> readdirTreeOutput(
+      PathFragment directory, BiConsumer<String, FileArtifactValue> virtualFile)
+      throws IOException {
+    // A differently spelled local entry could refer to the same file on these filesystems.
+    return getDirectoryContents(
+        directory,
+        false,
+        Function.identity(),
+        mayBeCaseOrNormalizationInsensitive() ? null : virtualFile);
+  }
+
+  private <T extends Comparable<T>> ImmutableSortedSet<T> getDirectoryContents(
+      PathFragment path,
+      boolean followSymlinks,
+      Function<Dirent, T> transformer,
+      @Nullable BiConsumer<String, FileArtifactValue> virtualFile)
+      throws IOException {
+    PathFragment resolved = resolveSymbolicLinks(path).asFragment();
+    if (virtualFile != null && !resolved.equals(path)) {
+      // The resolved path may be outside the declared output, e.g. inside an input tree.
+      virtualFile = null;
+    }
+    path = resolved;
 
     HashMap<String, Dirent> entries = new HashMap<>();
     boolean exists = false;
@@ -857,7 +885,7 @@ public class RemoteActionFileSystem extends FileSystem {
     // Since actions are assumed not to modify their inputs, a directory belonging to an input tree
     // artifact cannot also contain an output, so we can safely skip the other sources.
     if (!exists) {
-      if (isOutput(path)) {
+      if (virtualFile == null && isOutput(path)) {
         try {
           for (var entry : remoteOutputTree.getPath(path).readdir(Symlinks.NOFOLLOW)) {
             entry = maybeFollowSymlinkForDirent(path, entry, followSymlinks);
@@ -877,6 +905,16 @@ public class RemoteActionFileSystem extends FileSystem {
         exists = true;
       } catch (FileNotFoundException ignored) {
         // Will be rethrown below if directory does not exist in any of the sources.
+      }
+
+      if (virtualFile != null && isOutput(path)) {
+        try {
+          // Local entries have precedence, and materialized files need permission checks.
+          remoteOutputTree.collectVirtualFiles(path, entries, virtualFile);
+          exists = true;
+        } catch (FileNotFoundException ignored) {
+          // Will be rethrown below if neither filesystem contains the directory.
+        }
       }
     }
 
@@ -949,6 +987,28 @@ public class RemoteActionFileSystem extends FileSystem {
     @Override
     protected FileInfo newFile(Clock clock, PathFragment path) {
       return new RemoteInMemoryFileInfo(clock);
+    }
+
+    /**
+     * Finishes a no-follow listing that already contains the local entries. A remote file may also
+     * be materialized locally. Only report its metadata directly when we know it isn't.
+     */
+    private void collectVirtualFiles(
+        PathFragment directory,
+        Map<String, Dirent> entries,
+        BiConsumer<String, FileArtifactValue> virtualFile)
+        throws IOException {
+      visitDirectory(
+          directory,
+          (name, status) -> {
+            if (!entries.containsKey(name)) {
+              if (status instanceof RemoteInMemoryFileInfo remote) {
+                virtualFile.accept(name, remote.getMetadata());
+              } else {
+                entries.put(name, new Dirent(name, direntFromStat(status)));
+              }
+            }
+          });
     }
 
     protected void injectFile(PathFragment path, FileArtifactValue metadata) throws IOException {
