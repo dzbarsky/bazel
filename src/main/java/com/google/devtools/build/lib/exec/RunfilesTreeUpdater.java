@@ -27,10 +27,12 @@ import com.google.devtools.build.lib.analysis.Runfiles;
 import com.google.devtools.build.lib.analysis.RunfilesSupport;
 import com.google.devtools.build.lib.analysis.SourceManifestAction;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.RunfileSymlinksMode;
+import com.google.devtools.build.lib.cmdline.LabelConstants;
 import com.google.devtools.build.lib.exec.SpawnRunner.SpawnExecutionContext;
 import com.google.devtools.build.lib.util.DeterministicWriter;
 import com.google.devtools.build.lib.vfs.DigestUtils;
 import com.google.devtools.build.lib.vfs.FileStatus;
+import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Symlinks;
@@ -76,18 +78,20 @@ public class RunfilesTreeUpdater {
   }
 
   /** Stages the trees in the execroot for an unsandboxed spawn. */
-  public void updateRunfilesForSpawn(List<RunfilesTree> trees, SpawnExecutionContext context)
+  public void updateRunfilesForSpawn(List<Artifact> trees, SpawnExecutionContext context)
       throws ExecException, IOException, InterruptedException {
     // Expanding a tree for spawn input prefetch yields its files but omits its manifest.
+    var provider = context.getInputMetadataProvider();
     List<Artifact> remoteManifests = null;
-    for (RunfilesTree tree : trees) {
+    for (Artifact artifact : trees) {
+      RunfilesTree tree = provider.getRunfilesMetadata(artifact).getRunfilesTree();
       Artifact manifest = tree.getRunfilesManifest();
       if (manifest == null
           || tree.isBuildRunfileLinks()
           || updatedTrees.containsKey(tree.getExecPath())) {
         continue;
       }
-      var metadata = context.getInputMetadataProvider().getInputMetadata(manifest);
+      var metadata = provider.getInputMetadata(manifest);
       if (checkNotNull(metadata, "Missing metadata for runfiles manifest %s", manifest)
           .isRemote()) {
         if (remoteManifests == null) {
@@ -100,13 +104,23 @@ public class RunfilesTreeUpdater {
       context.prefetchInputsAndWait(remoteManifests);
     }
 
-    for (RunfilesTree tree : trees) {
-      updateRunfiles(tree, tree.getRunfilesManifest());
+    for (Artifact artifact : trees) {
+      RunfilesTree tree = provider.getRunfilesMetadata(artifact).getRunfilesTree();
+      updateRunfiles(artifact, tree, tree.getRunfilesManifest());
     }
   }
 
+  /** Stages a top-level binary after the run command has built its input manifest. */
+  public void updateRunfilesForRun(RunfilesSupport support)
+      throws ExecException, IOException, InterruptedException {
+    updateRunfiles(
+        support.getRunfilesTreeArtifact(),
+        support.getRunfilesTree(),
+        support.getRunfilesManifestForRun());
+  }
+
   /** Stages a tree whose input manifest, if any, is already on disk. */
-  public void updateRunfiles(RunfilesTree tree, @Nullable Artifact manifest)
+  void updateRunfiles(Artifact artifact, RunfilesTree tree, @Nullable Artifact manifest)
       throws ExecException, IOException, InterruptedException {
     PathFragment runfilesDir = tree.getExecPath();
     if (tree.isBuildRunfileLinks()) {
@@ -119,7 +133,7 @@ public class RunfilesTreeUpdater {
     if (priorFuture == null) {
       // We are the first attempt; update the runfiles tree and mark the future complete.
       try {
-        updateRunfilesTree(tree, manifest);
+        updateRunfilesTree(artifact, tree, manifest);
         freshFuture.complete(null);
       } catch (Exception e) {
         freshFuture.completeExceptionally(e);
@@ -142,12 +156,45 @@ public class RunfilesTreeUpdater {
     }
   }
 
-  private void updateRunfilesTree(RunfilesTree tree, @Nullable Artifact manifest)
+  /**
+   * Ensures that {@code bazel run} can chdir into the tree, including when links were built
+   * eagerly.
+   */
+  public void ensureWorkspaceDirectory(Artifact tree) throws IOException {
+    Path root = tree.getPath();
+    ensureDirectories(tree, root);
+    root.getRelative(LabelConstants.MAIN_REPO_DIR_NAME).createDirectoryAndParents();
+  }
+
+  private static void ensureDirectories(Artifact tree, Path directory) throws IOException {
+    Path root = tree.getRoot().getRoot().asPath();
+    if (!directory.startsWith(root)) {
+      // An overridden runfiles path may share only part of the trusted artifact root.
+      root = FileSystemUtils.commonAncestor(root, directory);
+      if (root == null) {
+        throw new IOException("No common ancestor for " + tree.getPath() + " and " + directory);
+      }
+    }
+    Path path = root;
+    for (String name : directory.relativeTo(root).segments()) {
+      path = path.getChild(name);
+      var stat = path.statIfFound(Symlinks.NOFOLLOW);
+      if (stat == null) {
+        path.getParentDirectory().createDirectoryAndParents();
+        path.createDirectory(); // Unlike createDirectoryAndParents, does not follow symlinks.
+      } else if (!stat.isDirectory()) {
+        throw new IOException("Cannot stage " + tree.getExecPath() + ": not a directory: " + path);
+      }
+    }
+  }
+
+  private void updateRunfilesTree(Artifact artifact, RunfilesTree tree, @Nullable Artifact manifest)
       throws IOException, ExecException {
     Path runfilesDir = execRoot.getRelative(tree.getExecPath());
     PathFragment inputManifestExecPath = manifest == null ? null : manifest.getExecPath();
     Path inputManifest = manifest == null ? null : execRoot.getRelative(inputManifestExecPath);
     FileStatus inputManifestStat = inputManifest == null ? null : inputManifest.stat();
+    ensureDirectories(artifact, runfilesDir.getParentDirectory());
     DeterministicWriter snapshot;
     if (tree.getRunfilesManifest() != null) {
       snapshot = null;

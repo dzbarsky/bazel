@@ -228,7 +228,8 @@ public final class SymlinkTreeHelperTest {
             mode,
             /* buildRunfileLinks= */ false);
 
-    new RunfilesTreeUpdater(execRoot, new XattrProvider() {}).updateRunfiles(tree, manifest);
+    new RunfilesTreeUpdater(execRoot, new XattrProvider() {})
+        .updateRunfiles(ActionsTestUtil.createArtifact(outputRoot, "foo.runfiles"), tree, manifest);
 
     Path root = execRoot.getChild("foo.runfiles");
     assertThat(root.isDirectory(Symlinks.NOFOLLOW)).isTrue();

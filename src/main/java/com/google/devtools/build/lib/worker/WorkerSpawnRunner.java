@@ -30,7 +30,6 @@ import com.google.devtools.build.lib.actions.ResourceManager;
 import com.google.devtools.build.lib.actions.ResourceManager.ResourceHandle;
 import com.google.devtools.build.lib.actions.ResourceManager.ResourcePriority;
 import com.google.devtools.build.lib.actions.ResourceSet;
-import com.google.devtools.build.lib.actions.RunfilesTree;
 import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.SpawnMetrics;
 import com.google.devtools.build.lib.actions.SpawnResult;
@@ -264,14 +263,14 @@ final class WorkerSpawnRunner implements SpawnRunner {
             /* keepEmptyTreeArtifacts= */ false,
             /* keepRunfilesTrees= */ !key.isSandboxed());
 
-    List<RunfilesTree> execrootTrees = null;
+    List<Artifact> execrootTrees = null;
     for (ActionInput input : inputs) {
       if (input instanceof Artifact artifact && artifact.isRunfilesTree()) {
         // An unsandboxed worker reads this tree directly from the execroot.
         if (execrootTrees == null) {
           execrootTrees = new ArrayList<>();
         }
-        execrootTrees.add(inputFileCache.getRunfilesMetadata(artifact).getRunfilesTree());
+        execrootTrees.add(artifact);
         continue;
       }
       byte[] digestBytes;

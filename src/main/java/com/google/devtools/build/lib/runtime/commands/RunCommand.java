@@ -1012,8 +1012,7 @@ public class RunCommand implements BlazeCommand {
     }
 
     try {
-      runfilesTreeUpdater.updateRunfiles(
-          runfilesSupport.getRunfilesTree(), runfilesSupport.getRunfilesManifestForRun());
+      runfilesTreeUpdater.updateRunfilesForRun(runfilesSupport);
     } catch (ExecException | IOException e) {
       throw new RunfilesException(
           "Failed to create runfiles symlinks: " + e.getMessage(),
@@ -1026,10 +1025,7 @@ public class RunCommand implements BlazeCommand {
     // If the binary we run is in fact a test, it will expect to be able to chdir into the runfiles
     // directory. See https://github.com/bazelbuild/bazel/issues/10621
     try {
-      runfilesSupport
-          .getRunfilesDirectory()
-          .getRelative(LabelConstants.MAIN_REPO_DIR_NAME)
-          .createDirectoryAndParents();
+      runfilesTreeUpdater.ensureWorkspaceDirectory(runfilesSupport.getRunfilesTreeArtifact());
     } catch (IOException e) {
       throw new RunfilesException(
           "Failed to create runfiles directories: " + e.getMessage(),
