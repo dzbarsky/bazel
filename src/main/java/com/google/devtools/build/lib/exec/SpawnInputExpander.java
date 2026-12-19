@@ -13,7 +13,6 @@
 // limitations under the License.
 package com.google.devtools.build.lib.exec;
 
-import static com.google.devtools.build.lib.vfs.PathFragment.HIERARCHICAL_COMPARATOR;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -44,6 +43,16 @@ import javax.annotation.Nullable;
  */
 public final class SpawnInputExpander {
 
+  interface InputSink {
+    void put(PathFragment path, ActionInput input);
+
+    default void putTree(PathFragment path, TreeArtifactValue tree) {
+      for (var child : tree.getChildren()) {
+        put(path.getRelative(child.getParentRelativePath()), child);
+      }
+    }
+  }
+
   private final boolean expandArchivedTreeArtifacts;
 
   public SpawnInputExpander() {
@@ -54,16 +63,10 @@ public final class SpawnInputExpander {
     this.expandArchivedTreeArtifacts = expandArchivedTreeArtifacts;
   }
 
-  private static void addMapping(
-      Map<PathFragment, ActionInput> inputMap, PathFragment targetLocation, ActionInput input) {
-    Preconditions.checkArgument(!targetLocation.isAbsolute(), targetLocation);
-    inputMap.put(targetLocation, input);
-  }
-
   @VisibleForTesting
   void addSingleRunfilesTreeToInputs(
       RunfilesTree runfilesTree,
-      Map<PathFragment, ActionInput> inputMap,
+      InputSink inputMap,
       InputMetadataProvider inputMetadataProvider,
       PathMapper pathMapper) {
     PathFragment root = runfilesTree.getExecPath();
@@ -85,15 +88,14 @@ public final class SpawnInputExpander {
   }
 
   private void addRunfile(
-      Map<PathFragment, ActionInput> inputMap,
+      InputSink inputMap,
       PathFragment root,
       PathFragment location,
       @Nullable Artifact artifact,
       InputMetadataProvider inputMetadataProvider,
       PathMapper pathMapper) {
     if (artifact == null) {
-      addMapping(
-          inputMap, mapForRunfiles(pathMapper, root, location), VirtualActionInput.EMPTY_MARKER);
+      inputMap.put(mapForRunfiles(pathMapper, root, location), VirtualActionInput.EMPTY_MARKER);
       return;
     }
     Preconditions.checkArgument(!artifact.isRunfilesTree(), artifact);
@@ -102,27 +104,25 @@ public final class SpawnInputExpander {
       ArchivedTreeArtifact archivedTreeArtifact =
           expandArchivedTreeArtifacts ? null : treeArtifactValue.getArchivedArtifact();
       if (archivedTreeArtifact != null) {
-        addMapping(inputMap, mapForRunfiles(pathMapper, root, location), archivedTreeArtifact);
+        inputMap.put(mapForRunfiles(pathMapper, root, location), archivedTreeArtifact);
       } else if (treeArtifactValue.getChildren().isEmpty()) {
-        addMapping(inputMap, mapForRunfiles(pathMapper, root, location), artifact);
+        inputMap.put(mapForRunfiles(pathMapper, root, location), artifact);
       } else {
         PathFragment mapped = mapForRunfiles(pathMapper, root, location);
-        for (TreeFileArtifact input : treeArtifactValue.getChildren()) {
-          addMapping(inputMap, mapped.getRelative(input.getParentRelativePath()), input);
-        }
+        inputMap.putTree(mapped, treeArtifactValue);
       }
     } else if (artifact.isFileset()) {
       // TODO(bazel-team): Add path mapping support for filesets.
       FilesetOutputTree filesetOutput = inputMetadataProvider.getFileset(artifact);
       addFilesetManifest(location, artifact, filesetOutput, inputMap);
     } else {
-      addMapping(inputMap, mapForRunfiles(pathMapper, root, location), artifact);
+      inputMap.put(mapForRunfiles(pathMapper, root, location), artifact);
     }
   }
 
   @VisibleForTesting
   static void addFilesetManifests(
-      Map<Artifact, FilesetOutputTree> filesetMappings, Map<PathFragment, ActionInput> inputMap) {
+      Map<Artifact, FilesetOutputTree> filesetMappings, InputSink inputMap) {
     for (Map.Entry<Artifact, FilesetOutputTree> entry : filesetMappings.entrySet()) {
       Artifact fileset = entry.getKey();
       addFilesetManifest(fileset.getExecPath(), fileset, entry.getValue(), inputMap);
@@ -133,15 +133,15 @@ public final class SpawnInputExpander {
       PathFragment location,
       Artifact filesetArtifact,
       FilesetOutputTree filesetOutput,
-      Map<PathFragment, ActionInput> inputMap) {
+      InputSink inputMap) {
     Preconditions.checkArgument(filesetArtifact.isFileset(), filesetArtifact);
     for (FilesetOutputSymlink link : filesetOutput.symlinks()) {
-      addMapping(inputMap, location.getRelative(link.name()), link.target());
+      inputMap.put(location.getRelative(link.name()), link.target());
     }
   }
 
   private void addInputs(
-      Map<PathFragment, ActionInput> inputMap,
+      InputSink inputMap,
       SpawnInputs inputFiles,
       InputMetadataProvider inputMetadataProvider,
       PathMapper pathMapper) {
@@ -159,10 +159,8 @@ public final class SpawnInputExpander {
         case TreeFileArtifact child -> {
           Artifact parent = child.getParent();
           PathFragment parentPath = pathMapper.map(parent.getExecPath());
-          addMapping(
-              inputMap,
-              // If the PathMapper was no-op for the parent, we can use the child's exec path and
-              // avoid path concatenation.
+          // If the parent path is unchanged, the child already has the correct exec path.
+          inputMap.put(
               parentPath.equals(parent.getExecPath())
                   ? child.getExecPath()
                   : parentPath.getRelative(child.getParentRelativePath()),
@@ -180,7 +178,7 @@ public final class SpawnInputExpander {
                 fileset,
                 inputMetadataProvider.getFileset(fileset),
                 inputMap);
-        default -> addMapping(inputMap, pathMapper.map(input.getExecPath()), input);
+        default -> inputMap.put(pathMapper.map(input.getExecPath()), input);
       }
     }
   }
@@ -201,9 +199,19 @@ public final class SpawnInputExpander {
    */
   public SortedMap<PathFragment, ActionInput> getInputMapping(
       Spawn spawn, InputMetadataProvider inputMetadataProvider) {
-    TreeMap<PathFragment, ActionInput> inputMap = new TreeMap<>(HIERARCHICAL_COMPARATOR);
-    addInputs(inputMap, spawn.getInputFiles(), inputMetadataProvider, spawn.getPathMapper());
-    return inputMap;
+    var map = new TreeMap<PathFragment, ActionInput>(PathFragment.HIERARCHICAL_COMPARATOR);
+    expand(
+        spawn,
+        inputMetadataProvider,
+        (path, input) -> {
+          Preconditions.checkArgument(!path.isAbsolute(), path);
+          map.put(path, input);
+        });
+    return map;
+  }
+
+  void expand(Spawn spawn, InputMetadataProvider inputMetadataProvider, InputSink sink) {
+    addInputs(sink, spawn.getInputFiles(), inputMetadataProvider, spawn.getPathMapper());
   }
 
   private static PathFragment mapForRunfiles(
