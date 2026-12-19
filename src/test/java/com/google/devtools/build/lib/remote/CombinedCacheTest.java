@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -59,10 +60,15 @@ import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.StaticInputMetadataProvider;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
 import com.google.devtools.build.lib.authandtls.CallCredentialsProvider;
+import com.google.devtools.build.lib.clock.BlazeClock;
 import com.google.devtools.build.lib.clock.JavaClock;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
+import com.google.devtools.build.lib.profiler.JsonProfile;
+import com.google.devtools.build.lib.profiler.Profiler;
+import com.google.devtools.build.lib.profiler.ProfilerTask;
+import com.google.devtools.build.lib.profiler.TraceEvent;
 import com.google.devtools.build.lib.exec.SpawnCheckingCacheEvent;
 import com.google.devtools.build.lib.exec.SpawnRunner.SpawnExecutionContext;
 import com.google.devtools.build.lib.exec.util.FakeOwner;
@@ -106,6 +112,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.SortedMap;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
@@ -475,6 +482,66 @@ public class CombinedCacheTest {
         .containsExactly(
             DigestUtil.toString(digestUtil.computeAsUtf8("bar")),
             ActionInputHelper.fromPath("external/repo/foo"));
+  }
+
+  @Test
+  public void inputTransferDoesNotOccupySubscriberTraceLane() throws Exception {
+    var client = spy(new InMemoryCacheClient());
+    var missing = SettableFuture.<ImmutableSet<Digest>>create();
+    var uploaded = SettableFuture.<Void>create();
+    doReturn(missing).when(client).findMissingDigests(any(), any());
+    doReturn(uploaded).when(client).uploadBlobImpl(any(), any(), (Blob) any());
+    var cache = newRemoteExecutionCache(client);
+    var tree = merkleTreeComputer.buildForFiles(ImmutableMap.of());
+    var command = Digest.newBuilder().setHash("command").build();
+    var digest = digestUtil.compute(command);
+    var transfer =
+        cache.ensureTreePresent(
+            remoteActionExecutionContext, tree, ImmutableMap.of(digest, command), /* force= */ false);
+
+    var trace = new ByteArrayOutputStream();
+    var profiler = Profiler.instance();
+    profiler.start(
+        ImmutableSet.of(ProfilerTask.INFO),
+        trace,
+        Profiler.Format.JSON_TRACE_FILE_FORMAT,
+        "output_base",
+        UUID.randomUUID(),
+        /* recordAllDurations= */ true,
+        BlazeClock.instance(),
+        BlazeClock.nanoTime(),
+        /* slimProfile= */ false,
+        /* slimProfileSizeLimit= */ -1,
+        /* includePrimaryOutput= */ false,
+        /* includeTargetLabel= */ false,
+        /* includeConfiguration= */ false,
+        /* collectTaskHistograms= */ false);
+    try {
+      var result = transfer.work().test();
+      // The subscriber can do unrelated work while transfers are in flight. One phase
+      // ends during that work and the other outlasts it. Neither nests on this stack.
+      try (var scope = profiler.profile("other work")) {
+        missing.set(ImmutableSet.of(digest));
+      }
+      uploaded.set(null);
+      result.assertResult();
+    } finally {
+      profiler.stop();
+      profiler.clear();
+    }
+
+    var profile = new JsonProfile(new ByteArrayInputStream(trace.toByteArray()));
+    var subscriber = laneOf(profile, "other work");
+    assertThat(laneOf(profile, "findMissingDigests")).isNotEqualTo(subscriber);
+    assertThat(laneOf(profile, "upload")).isNotEqualTo(subscriber);
+  }
+
+  private static long laneOf(JsonProfile profile, String name) {
+    return profile.getTraceEvents().stream()
+        .filter(e -> e.name().equals(name))
+        .mapToLong(TraceEvent::threadId)
+        .findFirst()
+        .orElseThrow();
   }
 
   @Test
