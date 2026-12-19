@@ -70,6 +70,7 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -263,13 +264,14 @@ final class WorkerSpawnRunner implements SpawnRunner {
             /* keepEmptyTreeArtifacts= */ false,
             /* keepRunfilesTrees= */ !key.isSandboxed());
 
+    List<RunfilesTree> execrootTrees = null;
     for (ActionInput input : inputs) {
       if (input instanceof Artifact artifact && artifact.isRunfilesTree()) {
         // An unsandboxed worker reads this tree directly from the execroot.
-        RunfilesTree tree = inputFileCache.getRunfilesMetadata(artifact).getRunfilesTree();
-        try (var s = Profiler.instance().profile("updateRunfiles")) {
-          runfilesTreeUpdater.updateRunfiles(List.of(tree));
+        if (execrootTrees == null) {
+          execrootTrees = new ArrayList<>();
         }
+        execrootTrees.add(inputFileCache.getRunfilesMetadata(artifact).getRunfilesTree());
         continue;
       }
       byte[] digestBytes;
@@ -292,6 +294,11 @@ final class WorkerSpawnRunner implements SpawnRunner {
           .addInputsBuilder()
           .setPath(StringEncoding.internalToUnicode(input.getExecPathString()))
           .setDigest(digest);
+    }
+    if (execrootTrees != null) {
+      try (var s = Profiler.instance().profile("updateRunfiles")) {
+        runfilesTreeUpdater.updateRunfilesForSpawn(execrootTrees, context);
+      }
     }
     if (workerOptions.getWorkerVerbose()) {
       requestBuilder.setVerbosity(VERBOSE_LEVEL);

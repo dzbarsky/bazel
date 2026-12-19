@@ -517,6 +517,14 @@ function test_worker_reads_request_runfiles_without_manifests() {
   check_worker_request_runfiles --nobuild_runfile_manifests
 }
 
+function test_worker_reads_runfile_with_remote_manifest() {
+  check_worker_request_runfiles \
+    --disk_cache="$TEST_TMPDIR/cache" \
+    --file_write_strategy=remote \
+    --experimental_remotable_source_manifests \
+    --remote_download_minimal
+}
+
 function test_worker_restarts_when_worker_runfiles_change() {
   prepare_example_worker
   cat >>BUILD <<EOF

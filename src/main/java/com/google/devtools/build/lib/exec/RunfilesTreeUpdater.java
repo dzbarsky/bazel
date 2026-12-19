@@ -13,6 +13,7 @@
 // limitations under the License.
 package com.google.devtools.build.lib.exec;
 
+import static com.google.common.base.Preconditions.checkNotNull;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 
 import com.google.common.base.Throwables;
@@ -26,6 +27,7 @@ import com.google.devtools.build.lib.analysis.Runfiles;
 import com.google.devtools.build.lib.analysis.RunfilesSupport;
 import com.google.devtools.build.lib.analysis.SourceManifestAction;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.RunfileSymlinksMode;
+import com.google.devtools.build.lib.exec.SpawnRunner.SpawnExecutionContext;
 import com.google.devtools.build.lib.util.DeterministicWriter;
 import com.google.devtools.build.lib.vfs.DigestUtils;
 import com.google.devtools.build.lib.vfs.FileStatus;
@@ -37,7 +39,9 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -71,9 +75,31 @@ public class RunfilesTreeUpdater {
     this.xattrProvider = xattrProvider;
   }
 
-  /** Creates or updates input runfiles trees for a spawn. */
-  public void updateRunfiles(Iterable<RunfilesTree> trees)
+  /** Stages the trees in the execroot for an unsandboxed spawn. */
+  public void updateRunfilesForSpawn(List<RunfilesTree> trees, SpawnExecutionContext context)
       throws ExecException, IOException, InterruptedException {
+    // Expanding a tree for spawn input prefetch yields its files but omits its manifest.
+    List<Artifact> remoteManifests = null;
+    for (RunfilesTree tree : trees) {
+      Artifact manifest = tree.getRunfilesManifest();
+      if (manifest == null
+          || tree.isBuildRunfileLinks()
+          || updatedTrees.containsKey(tree.getExecPath())) {
+        continue;
+      }
+      var metadata = context.getInputMetadataProvider().getInputMetadata(manifest);
+      if (checkNotNull(metadata, "Missing metadata for runfiles manifest %s", manifest)
+          .isRemote()) {
+        if (remoteManifests == null) {
+          remoteManifests = new ArrayList<>();
+        }
+        remoteManifests.add(manifest);
+      }
+    }
+    if (remoteManifests != null) {
+      context.prefetchInputsAndWait(remoteManifests);
+    }
+
     for (RunfilesTree tree : trees) {
       updateRunfiles(tree, tree.getRunfilesManifest());
     }
