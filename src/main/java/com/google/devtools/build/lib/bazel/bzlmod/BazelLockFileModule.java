@@ -59,6 +59,10 @@ public class BazelLockFileModule extends BlazeModule implements WorkspaceLockfil
 
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
 
+  // Gson emits many small tokens. On virtual threads these would repeatedly grow
+  // and copy BufferedWriter's small default buffer until it reaches this size.
+  private static final int LOCKFILE_BUFFER_CHARS = 8192;
+
   private static final ImmutableSet<LockfileMode> ENABLED_IN_MODES =
       Sets.immutableEnumSet(LockfileMode.UPDATE, LockfileMode.REFRESH, LockfileMode.ERROR);
 
@@ -381,7 +385,7 @@ public class BazelLockFileModule extends BlazeModule implements WorkspaceLockfil
         RootedPath.toRootedPath(Root.fromPath(lockfileRoot), LabelConstants.MODULE_LOCKFILE_NAME);
     try (var outputStream = lockfilePath.asPath().getOutputStream();
         var outputStreamWriter = new OutputStreamWriter(outputStream, UTF_8);
-        var writer = new BufferedWriter(outputStreamWriter)) {
+        var writer = new BufferedWriter(outputStreamWriter, LOCKFILE_BUFFER_CHARS)) {
       try {
         GsonTypeAdapterUtil.LOCKFILE_GSON.toJson(updatedLockfile, writer);
       } catch (JsonIOException e) {
