@@ -23,7 +23,6 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Iterators;
 import com.google.common.escape.Escaper;
 import com.google.common.escape.Escapers;
 import com.google.common.flogger.GoogleLogger;
@@ -39,8 +38,6 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicLongArray;
-import java.util.stream.IntStream;
 import javax.annotation.Nullable;
 
 /** Utility class for actions. */
@@ -377,76 +374,6 @@ public final class Actions {
         .equals(runfilesTree.getExecPath().getRelative("MANIFEST").getPathString());
   }
 
-  // For relative output paths, every strict ancestor ends just before a slash.
-  // Probe those prefixes by their incremental String hash instead of sorting every output.
-  // A hash is only a probe hint. All matches are checked against the exact path, and the
-  // original sorted algorithm still reports every conflict in deterministic order.
-  static boolean hasNoPrefixConflicts(Artifact[] artifacts) {
-    int capacity = Integer.highestOneBit(artifacts.length) << 2;
-    int mask = capacity - 1;
-    AtomicLongArray slots = new AtomicLongArray(capacity);
-    int minLength =
-        IntStream.range(0, artifacts.length).parallel().map(
-            i -> {
-              Artifact artifact = artifacts[i];
-              PathFragment path = artifact.getExecPath();
-              if (path.getDriveStrLength() != 0 || path.getPathStringLength() == 0) {
-                return 0;
-              }
-              String name = path.getPathString();
-              int h = name.hashCode();
-              long entry = ((long) h << 32) | (i + 1);
-              int slot = (h ^ (h >>> 16)) & mask;
-              for (int probes = 0; probes < 128; probes++) {
-                long old = slots.get(slot);
-                if (old == 0) {
-                  if (slots.compareAndSet(slot, 0, entry)) {
-                    return name.length();
-                  }
-                  continue;
-                }
-                if ((int) (old >>> 32) == h) {
-                  Artifact previous = artifacts[(int) old - 1];
-                  if (previous.getExecPath().equals(path)) {
-                    return previous.isRunfilesTree() == artifact.isRunfilesTree() ? name.length() : 0;
-                  }
-                }
-                slot = (slot + 1) & mask;
-              }
-              return 0; // A long collision chain is better handled by sorting.
-            }).min().orElse(0);
-    return minLength > 0
-        && Arrays.stream(artifacts).parallel().allMatch(
-            artifact -> {
-              String name = artifact.getExecPathString();
-              int h = 0;
-              for (int i = 0; i < name.length(); i++) {
-                char c = name.charAt(i);
-                if (i >= minLength && c == '/') {
-                  int slot = (h ^ (h >>> 16)) & mask;
-                  long old;
-                  int probes = 0;
-                  while ((old = slots.getPlain(slot)) != 0) {
-                    if (++probes > 128) {
-                      return false;
-                    }
-                    if ((int) (old >>> 32) == h) {
-                      Artifact parent = artifacts[(int) old - 1];
-                      if (parent.getExecPath().getPathStringLength() == i
-                          && artifact.getExecPath().startsWith(parent.getExecPath())
-                          && !isRunfilesArtifactPair(parent, artifact)) {
-                        return false;
-                      }
-                    }
-                    slot = (slot + 1) & mask;
-                  }
-                }
-                h = 31 * h + c;
-              }
-              return true;
-            });
-  }
-
   /**
    * Finds Artifact prefix conflicts between generated artifacts. An artifact prefix conflict
    * happens if one action generates an artifact whose path is a strict prefix of another artifact's
@@ -459,38 +386,32 @@ public final class Actions {
    */
   public static ImmutableMap<ActionAnalysisMetadata, ActionConflictException>
       findArtifactPrefixConflicts(ActionGraph actionGraph, Collection<Artifact> artifacts) {
-    // No actions in graph -- currently happens only in tests. Special-cased because .next() call
-    // below is unconditional.
-    if (artifacts.isEmpty()) {
-      return ImmutableMap.of();
-    }
-
     Artifact[] artifactArray = artifacts.toArray(new Artifact[0]);
-    if (artifactArray.length >= 16_384
-        && artifactArray.length < (1 << 26)
-        && hasNoPrefixConflicts(artifactArray)) {
-      return ImmutableMap.of();
+    int count = artifactArray.length;
+    var overlaps = OutputPathOverlaps.find(artifactArray);
+    if (overlaps != null) {
+      if (!overlaps.needsPrefixCheck()) {
+        return ImmutableMap.of();
+      }
+      // Preserve input order among equal paths for deterministic conflict reporting.
+      count = 0;
+      for (int i = overlaps.nextCandidate(0); i >= 0; i = overlaps.nextCandidate(i + 1)) {
+        artifactArray[count++] = artifactArray[i];
+      }
     }
-    Arrays.parallelSort(artifactArray, EXEC_PATH_PREFIX_COMPARATOR);
+    Arrays.parallelSort(artifactArray, 0, count, EXEC_PATH_PREFIX_COMPARATOR);
 
     // Keep deterministic ordering of bad actions.
     Map<ActionAnalysisMetadata, ActionConflictException> badActions = new LinkedHashMap<>();
-    Iterator<Artifact> iter = Iterators.forArray(artifactArray);
 
     // Report an error for every derived artifact which is a strict prefix of another.
     // If x << y << z (where x << y means "y starts with x"), then we only report (x,y), (x,z), but
     // not (y,z).
-    for (Artifact artifactJ = iter.next(); iter.hasNext(); ) {
-      // For each comparison, we have a prefix candidate (pathI) and a suffix candidate (pathJ).
-      // At the beginning of the loop, we set pathI to the last suffix candidate, since it has not
-      // yet been tested as a prefix candidate, and then set pathJ to the paths coming after pathI,
-      // until we come to one that does not contain pathI as a prefix. pathI is then verified not to
-      // be the prefix of any path, so we start the next run of the loop.
-      Artifact artifactI = artifactJ;
+    for (int i = 0, j; i + 1 < count; i = j) {
+      Artifact artifactI = artifactArray[i];
       PathFragment pathI = artifactI.getExecPath();
-      // Compare pathI to the paths coming after it.
-      while (iter.hasNext()) {
-        artifactJ = iter.next();
+      for (j = i + 1; j < count; j++) {
+        Artifact artifactJ = artifactArray[j];
         PathFragment pathJ = artifactJ.getExecPath();
         // Check length first so that we only detect strict prefix conflicts. Equal exec paths are
         // possible from shared actions.
@@ -505,7 +426,7 @@ public final class Actions {
               ActionConflictException.createPrefix(artifactI, artifactJ, actionI, actionJ);
           badActions.put(actionI, exception);
           badActions.put(actionJ, exception);
-        } else { // pathJ didn't have prefix pathI, so no conflict possible for pathI.
+        } else {
           break;
         }
       }
