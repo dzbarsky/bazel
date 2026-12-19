@@ -4701,6 +4701,12 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
         }
 
         @Override
+        public SilentCloseable shareWhileDoneValuesStable() {
+          skyframeActionExecutor.schedulingFiles.enable();
+          return skyframeActionExecutor.schedulingFiles::discard;
+        }
+
+        @Override
         public void onEvaluationFinished() {
           SkyframeExecutor.this.dropper.drop();
           SkyframeExecutor.this.dropper = NULL_UNNECESSARY_TEMPORARY_STATE_DROPPER;

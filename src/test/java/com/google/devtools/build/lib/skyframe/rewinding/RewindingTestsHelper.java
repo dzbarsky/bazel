@@ -22,6 +22,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
 import static com.google.devtools.build.lib.vfs.FileSystemUtils.readContentAsLatin1;
 import static com.google.devtools.build.lib.vfs.FileSystemUtils.writeContent;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Arrays.stream;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.Collectors.joining;
@@ -48,6 +49,7 @@ import com.google.devtools.build.lib.actions.EventReportingArtifacts;
 import com.google.devtools.build.lib.actions.EventReportingArtifacts.ReportedArtifacts;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FilesetOutputSymlink;
+import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.LostInputsExecException;
 import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.SpawnExecutedEvent;
@@ -3008,6 +3010,78 @@ public class RewindingTestsHelper {
 
     assertOnlyActionsRewound(rewoundKeys);
     assertThat(rewoundArtifactOwnerLabels(rewoundKeys)).containsExactly("//genheader:gen_header");
+  }
+
+  public final void runRegeneratedHeadersHaveFreshMetadata() throws Exception {
+    // Give the compiler a large batch of declared headers to discover before execution.
+    testCase.write(
+        "genheader/BUILD",
+        """
+        load("@rules_cc//cc:cc_library.bzl", "cc_library")
+        genrule(
+            name = "gen",
+            outs = ["gen.h"] + ["header%d.h" % i for i in range(128)],
+            cmd = "touch $(OUTS)",
+        )
+        cc_library(name = "headers", hdrs = [":gen"])
+        cc_library(name = "early", srcs = ["early.cc"], deps = [":headers"])
+        genrule(
+            name = "trigger",
+            srcs = ["gen.h", ":early"],
+            outs = ["late.cc"],
+            cmd = "touch $@",
+        )
+        cc_library(name = "reader", srcs = ["late.cc"], deps = [":headers"])
+        """);
+    testCase.write("genheader/early.cc", "#include \"genheader/gen.h\"");
+    testCase.addOptions("--features=-cc_include_scanning");
+
+    // This producer intentionally generates different contents after a rewind.
+    testCase.addOptions("--noexperimental_check_rewound_action_outputs");
+    var generation = new AtomicInteger();
+    SpawnShim producer =
+        (spawn, context) -> {
+          String header = "// generation " + generation.incrementAndGet() + "\n";
+          for (var output : spawn.getOutputFiles()) {
+            var path = context.getExecRoot().getRelative(output.getExecPath());
+            path.getParentDirectory().createDirectoryAndParents();
+            writeContent(path, UTF_8, header);
+          }
+          return ExecResult.of(
+              new SpawnResult.Builder()
+                  .setStatus(SpawnResult.Status.SUCCESS)
+                  .setRunnerName("shim")
+                  .build());
+        };
+    addSpawnShim("Executing genrule //genheader:gen", producer);
+    addSpawnShim("Executing genrule //genheader:gen", producer);
+
+    // The trigger runs between the two compiles and loses their shared header. Its rewind
+    // leaves the compiles' scheduling group done. Keep the first provider alive so a stale
+    // index would still be reachable by the second compile.
+    var before = new AtomicReference<InputMetadataProvider>();
+    addSpawnShim(
+        "Compiling genheader/early.cc",
+        (spawn, context) -> {
+          before.set(context.getInputMetadataProvider());
+          return ExecResult.delegate();
+        });
+    addSpawnShim(
+        "Executing genrule //genheader:trigger",
+        (spawn, context) -> {
+          return createLostInputsExecException(context, getGeneratedHeaderRewoundLostInput(spawn));
+        });
+    addSpawnShim(
+        "Compiling genheader/late.cc",
+        (spawn, context) -> {
+          var input = getGeneratedHeaderRewoundLostInput(spawn);
+          byte[] digest = context.getInputMetadataProvider().getInputMetadata(input).getDigest();
+          assertThat(digest).isNotEqualTo(before.get().getInputMetadata(input).getDigest());
+          assertThat(digest)
+              .isEqualTo(context.getExecRoot().getRelative(input.getExecPath()).getDigest());
+          return ExecResult.delegate();
+        });
+    testCase.buildTarget("//genheader:reader");
   }
 
   public final void runGeneratedHeaderRewound_lostInActionExecution_spawnFailed() throws Exception {

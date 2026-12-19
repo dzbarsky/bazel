@@ -225,6 +225,7 @@ java_library(
         ":runfiles_metadata",
         ":runfiles_tree",
         "//src/main/java/com/google/devtools/build/lib/collect/compacthashmap",
+        "//src/main/java/com/google/devtools/build/lib/collect/nestedset:artifact_nested_set_key",
         "//src/main/java/com/google/devtools/build/lib/skyframe:tree_artifact_value",
         "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
         "//third_party/java/guava:annotations",

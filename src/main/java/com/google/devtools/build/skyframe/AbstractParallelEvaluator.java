@@ -38,6 +38,7 @@ import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.events.Reportable;
 import com.google.devtools.build.lib.profiler.Profiler;
 import com.google.devtools.build.lib.profiler.ProfilerTask;
+import com.google.devtools.build.lib.profiler.SilentCloseable;
 import com.google.devtools.build.lib.supplier.InterruptibleSupplier;
 import com.google.devtools.build.skyframe.EvaluationProgressReceiver.EvaluationState;
 import com.google.devtools.build.skyframe.EvaluationProgressReceiver.NodeState;
@@ -101,6 +102,9 @@ abstract class AbstractParallelEvaluator {
   final CycleDetector cycleDetector;
 
   final ComputeStateCache stateCache = new ComputeStateCache();
+
+  // Initialized before enqueueing worker tasks.
+  SilentCloseable doneValueScope = () -> {};
 
   AbstractParallelEvaluator(
       ProcessableGraph graph,
@@ -645,6 +649,7 @@ abstract class AbstractParallelEvaluator {
             // be racing to signal it.
             return;
           }
+          doneValueScope.close();
           dirtyRewindGraphAndResetEntry(skyKey, nodeEntry, (Reset) value);
           stateCache.invalidate(skyKey);
           cancelExternalDeps(env);

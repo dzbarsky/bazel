@@ -20,11 +20,13 @@ import static java.util.stream.Collectors.toList;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.MapMaker;
 import com.google.common.collect.Maps;
 import com.google.devtools.build.lib.actions.Artifact.FilesetArtifact;
 import com.google.devtools.build.lib.actions.Artifact.RunfilesArtifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeFileArtifact;
+import com.google.devtools.build.lib.collect.nestedset.ArtifactNestedSetKey;
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import java.util.ArrayList;
@@ -35,7 +37,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 
 /**
@@ -55,7 +59,7 @@ public final class ActionInputMap
   // Stored metadata can itself be null.
   private static final Object ABSENT = new Object();
   private int size;
-  @Nullable private RunfilesArtifactValue.FileIndex sharedRunfiles;
+  @Nullable private RunfilesArtifactValue.FileIndex sharedFiles;
 
   /**
    * The hash buckets. Values are indexes into the four arrays. The number of buckets is always the
@@ -122,10 +126,10 @@ public final class ActionInputMap
    * with an existing tree, individual puts report the first conflict in file order.
    */
   private boolean trySharingRunfiles(RunfilesArtifactValue runfiles) {
-    if (sharedRunfiles != null || runfiles.fileCount() <= keys.length || !treeArtifacts.isEmpty()) {
+    if (sharedFiles != null || runfiles.fileCount() <= keys.length || !treeArtifacts.isEmpty()) {
       return false;
     }
-    sharedRunfiles = runfiles.fileIndex(ActionInputMap::indexFiles);
+    sharedFiles = runfiles.fileIndex(ActionInputMap::indexFiles);
     return true;
   }
 
@@ -135,13 +139,95 @@ public final class ActionInputMap
     return index;
   }
 
+  /**
+   * Shares read-only tables for already-checked scheduling inputs. Enable only while done entries
+   * are stable, and discard before rewinding. Weak references let each table die with its last user
+   * during an evaluation.
+   */
+  public static final class SchedulingFileCache {
+    @Nullable private volatile ConcurrentMap<ArtifactNestedSetKey, ActionInputMap> tables;
+
+    public void enable() {
+      tables = new MapMaker().weakKeys().weakValues().makeMap();
+    }
+
+    public void discard() {
+      tables = null;
+    }
+
+    /**
+     * Adds the entire group or returns all its files for ordinary insertion, in their original
+     * order. Each table is built exclusively from the immutable key's own leaves.
+     */
+    public List<Artifact> addInputsTo(
+        ActionInputMap dest,
+        ArtifactNestedSetKey key,
+        Function<Artifact, FileArtifactValue> lookup) {
+      var cache = tables;
+      if (cache == null || dest.sharedFiles != null) {
+        return key.expandToArtifacts();
+      }
+      // Share only when individual insertion would cost substantial private table growth.
+      long threshold = 2L * dest.keys.length;
+      var index = cache.get(key);
+      var files = index == null ? key.expandToArtifacts() : null;
+      if (files != null && files.size() > threshold) {
+        index = cache.computeIfAbsent(key, unused -> indexFiles(files, lookup));
+      }
+      // Discarding the cache during lookup also revokes any unpublished result.
+      if (index != null
+          && index.size > threshold
+          && dest.preservesPrivateEntries(index)
+          && cache == tables) {
+        dest.sharedFiles = index;
+        return ImmutableList.of();
+      }
+      return files != null ? files : key.expandToArtifacts();
+    }
+  }
+
+  /** Leave duplicates, missing inputs and files with additional metadata to ordinary insertion. */
+  @Nullable
+  private static ActionInputMap indexFiles(
+      List<Artifact> files, Function<Artifact, FileArtifactValue> lookup) {
+    for (var file : files) {
+      if (file.isDirectory() || file.isRunfilesTree() || file.getParent() != null) {
+        return null;
+      }
+    }
+    // Many distinct artifacts can alias one path. Start small enough to reject those
+    // batches cheaply, but target the full batch size as the backing arrays double.
+    int capacity = files.size();
+    while (capacity > 128) {
+      capacity = (capacity + 1) >>> 1;
+    }
+    ActionInputMap result = new ActionInputMap(capacity);
+    for (var file : files) {
+      var value = lookup.apply(file);
+      if (value == null || result.putIfAbsent(file, value) != null) {
+        return null;
+      }
+    }
+    return result;
+  }
+
+  private boolean preservesPrivateEntries(ActionInputMap index) {
+    for (int i = 0; i < size; i++) {
+      int j = index.getIndex(keys[i], keys[i].getExecPath());
+      if (j != -1 && (keys[i] != index.keys[j] || values[i] != index.values[j])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   @Nullable
   private ActionInput getStoredInput(@Nullable ActionInput input, PathFragment path) {
     int index = getIndex(input, path);
     if (index != -1) {
       return keys[index];
     }
-    return sharedRunfiles == null ? null : sharedRunfiles.getInput(path);
+    return sharedFiles == null ? null : sharedFiles.getInput(path);
   }
 
   @Nullable
@@ -155,8 +241,8 @@ public final class ActionInputMap
     if (index != -1) {
       return values[index];
     }
-    if (sharedRunfiles != null) {
-      FileArtifactValue value = sharedRunfiles.getMetadata(path);
+    if (sharedFiles != null) {
+      FileArtifactValue value = sharedFiles.getMetadata(path);
       if (value != null) {
         return value;
       }
@@ -377,12 +463,12 @@ public final class ActionInputMap
    */
   @Override
   public int sizeForDebugging() {
-    if (sharedRunfiles == null) {
+    if (sharedFiles == null) {
       return size;
     }
-    int count = sharedRunfiles.sizeForDebugging();
+    int count = sharedFiles.sizeForDebugging();
     for (int i = 0; i < size; i++) {
-      if (sharedRunfiles.getInput(keys[i].getExecPath()) == null) {
+      if (sharedFiles.getInput(keys[i].getExecPath()) == null) {
         count++;
       }
     }
@@ -479,7 +565,7 @@ public final class ActionInputMap
     Arrays.fill(keys, null);
     Arrays.fill(values, null);
     size = 0;
-    sharedRunfiles = null;
+    sharedFiles = null;
     treeArtifacts.clear();
     treeArtifactsForChildInputs = null;
     filesets.clear();

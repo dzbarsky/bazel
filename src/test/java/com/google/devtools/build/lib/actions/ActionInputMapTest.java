@@ -27,6 +27,8 @@ import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeFileArtifact;
 import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
+import com.google.devtools.build.lib.collect.nestedset.ArtifactNestedSetKey;
+import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.Path;
@@ -70,6 +72,41 @@ public final class ActionInputMapTest {
         ImmutableList.of(),
         ImmutableList.of(),
         ImmutableList.of());
+  }
+
+  @Test
+  public void schedulingFiles_preservePrivateMetadataAndExpireOnDiscard() {
+    var a = ActionsTestUtil.createArtifact(artifactRoot, "a");
+    var b = ActionsTestUtil.createArtifact(artifactRoot, "b");
+    var c = ActionsTestUtil.createArtifact(artifactRoot, "c");
+    var key =
+        ArtifactNestedSetKey.create(
+            NestedSetBuilder.<Artifact>stableOrder().add(a).add(b).add(c).build());
+    var cache = new ActionInputMap.SchedulingFileCache();
+    var shared = TestMetadata.create(1);
+    var existing = TestMetadata.create(2);
+
+    cache.enable();
+    map.put(a, existing);
+    assertThat(cache.addInputsTo(map, key, f -> shared)).containsExactly(a, b, c).inOrder();
+    assertThat(map.getInputMetadata(a)).isSameInstanceAs(existing);
+    assertThat(map.getInput(b.getExecPath())).isNull();
+
+    var consumer = new ActionInputMap(1);
+    assertThat(cache.addInputsTo(consumer, key, f -> shared)).isEmpty();
+    assertThat(
+            cache.addInputsTo(
+                new ActionInputMap(1),
+                key,
+                f -> {
+                  throw new AssertionError(f);
+                }))
+        .isEmpty();
+    cache.discard();
+    assertThat(cache.addInputsTo(new ActionInputMap(1), key, f -> existing))
+        .containsExactly(a, b, c)
+        .inOrder();
+    assertThat(consumer.getInputMetadata(b)).isSameInstanceAs(shared);
   }
 
   @Test

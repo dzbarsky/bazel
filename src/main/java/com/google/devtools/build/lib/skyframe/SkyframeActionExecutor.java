@@ -43,6 +43,7 @@ import com.google.devtools.build.lib.actions.ActionExecutionContext;
 import com.google.devtools.build.lib.actions.ActionExecutionContext.LostInputsCheck;
 import com.google.devtools.build.lib.actions.ActionExecutionException;
 import com.google.devtools.build.lib.actions.ActionExecutionStatusReporter;
+import com.google.devtools.build.lib.actions.ActionInputMap.SchedulingFileCache;
 import com.google.devtools.build.lib.actions.ActionInputPrefetcher;
 import com.google.devtools.build.lib.actions.ActionKeyContext;
 import com.google.devtools.build.lib.actions.ActionLogBufferPathGenerator;
@@ -221,6 +222,7 @@ public final class SkyframeActionExecutor {
   // In both cases, we store the already-computed ActionExecutionValue to avoid having to compute it
   // again.
   private ConcurrentMap<OwnerlessArtifactWrapper, ActionExecutionState> buildActionMap;
+  final SchedulingFileCache schedulingFiles = new SchedulingFileCache();
 
   // We also keep track of actions which were rewound this build, possibly from a
   // previously-completed state. When re-evaluated, these actions should not emit progress events,
