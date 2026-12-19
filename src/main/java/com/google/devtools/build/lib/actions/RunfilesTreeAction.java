@@ -57,11 +57,9 @@ public final class RunfilesTreeAction extends AbstractAction implements RichData
   }
 
   private RunfilesArtifactValue createRunfilesArtifactValue(
-      InputMetadataProvider inputMetadataProvider)
-      throws IOException {
+      InputMetadataProvider inputMetadataProvider) throws IOException {
     ImmutableList<Artifact> inputs = getInputs().toList();
-    ImmutableList.Builder<Artifact> files = ImmutableList.builder();
-    ImmutableList.Builder<FileArtifactValue> fileValues = ImmutableList.builder();
+    var files = new RunfilesFileMetadata.Builder(inputs.size());
     ImmutableList.Builder<Artifact> trees = ImmutableList.builder();
     ImmutableList.Builder<TreeArtifactValue> treeValues = ImmutableList.builder();
     ImmutableList.Builder<Artifact> filesets = ImmutableList.builder();
@@ -78,15 +76,13 @@ public final class RunfilesTreeAction extends AbstractAction implements RichData
         trees.add(input);
         treeValues.add(inputMetadataProvider.getTreeMetadata(input));
       } else {
-        files.add(input);
-        fileValues.add(inputMetadataProvider.getInputMetadata(input));
+        files.add(input, inputMetadataProvider.getInputMetadata(input));
       }
     }
 
     return new RunfilesArtifactValue(
         runfilesTree,
         files.build(),
-        fileValues.build(),
         trees.build(),
         treeValues.build(),
         filesets.build(),
@@ -108,8 +104,7 @@ public final class RunfilesTreeAction extends AbstractAction implements RichData
   public ActionResult execute(ActionExecutionContext actionExecutionContext) {
     try {
       RunfilesArtifactValue runfilesArtifactValue =
-          createRunfilesArtifactValue(
-              actionExecutionContext.getInputMetadataProvider());
+          createRunfilesArtifactValue(actionExecutionContext.getInputMetadataProvider());
       actionExecutionContext.setRichArtifactData(runfilesArtifactValue);
     } catch (IOException e) {
       throw new IllegalStateException(e);

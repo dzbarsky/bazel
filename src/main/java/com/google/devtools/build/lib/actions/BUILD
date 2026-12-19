@@ -700,7 +700,10 @@ java_library(
 
 java_library(
     name = "runfiles_metadata",
-    srcs = ["RunfilesArtifactValue.java"],
+    srcs = [
+        "RunfilesArtifactValue.java",
+        "RunfilesFileMetadata.java",
+    ],
     deps = [
         ":action_input",
         ":artifacts",
@@ -710,7 +713,6 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/skyframe:tree_artifact_value",
         "//src/main/java/com/google/devtools/build/lib/skyframe/serialization/autocodec",
         "//src/main/java/com/google/devtools/build/lib/util",
-        "//src/main/java/com/google/devtools/build/lib/util:hash_codes",
         "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
         "//third_party/java/guava:base",
         "//third_party/java/guava:collect",

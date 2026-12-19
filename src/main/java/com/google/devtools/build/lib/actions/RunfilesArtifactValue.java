@@ -23,7 +23,6 @@ import com.google.devtools.build.lib.actions.FileArtifactValue.ConstantMetadataV
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
 import com.google.devtools.build.lib.util.Fingerprint;
-import com.google.devtools.build.lib.util.HashCodes;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import java.lang.ref.WeakReference;
 import java.util.function.Function;
@@ -51,9 +50,7 @@ public final class RunfilesArtifactValue implements RichArtifactData {
 
   @Nullable private transient WeakReference<FileIndex> fileIndex;
 
-  // Parallel lists.
-  private final ImmutableList<Artifact> files;
-  private final ImmutableList<FileArtifactValue> fileValues;
+  private final RunfilesFileMetadata regularFiles;
 
   // Parallel lists.
   private final ImmutableList<Artifact> trees;
@@ -63,6 +60,7 @@ public final class RunfilesArtifactValue implements RichArtifactData {
   private final ImmutableList<Artifact> filesets;
   private final ImmutableList<FilesetOutputTree> filesetValues;
 
+  @AutoCodec.Instantiator
   public RunfilesArtifactValue(
       RunfilesTree runfilesTree,
       ImmutableList<Artifact> files,
@@ -71,17 +69,38 @@ public final class RunfilesArtifactValue implements RichArtifactData {
       ImmutableList<TreeArtifactValue> treeValues,
       ImmutableList<Artifact> filesets,
       ImmutableList<FilesetOutputTree> filesetValues) {
+    this(
+        runfilesTree,
+        new RunfilesFileMetadata(files, fileValues),
+        trees,
+        treeValues,
+        filesets,
+        filesetValues);
+  }
+
+  ImmutableList<Artifact> files() {
+    return regularFiles.forSerialization().files();
+  }
+
+  ImmutableList<FileArtifactValue> fileValues() {
+    return regularFiles.forSerialization().values();
+  }
+
+  RunfilesArtifactValue(
+      RunfilesTree runfilesTree,
+      RunfilesFileMetadata regularFiles,
+      ImmutableList<Artifact> trees,
+      ImmutableList<TreeArtifactValue> treeValues,
+      ImmutableList<Artifact> filesets,
+      ImmutableList<FilesetOutputTree> filesetValues) {
     this.runfilesTree = checkNotNull(runfilesTree);
-    this.files = checkNotNull(files);
-    this.fileValues = checkNotNull(fileValues);
+    this.regularFiles = checkNotNull(regularFiles);
     this.trees = checkNotNull(trees);
     this.treeValues = checkNotNull(treeValues);
     this.filesets = checkNotNull(filesets);
     this.filesetValues = checkNotNull(filesetValues);
     checkArgument(
-        files.size() == fileValues.size()
-            && trees.size() == treeValues.size()
-            && filesets.size() == filesetValues.size(),
+        trees.size() == treeValues.size() && filesets.size() == filesetValues.size(),
         "Size mismatch: %s",
         this);
 
@@ -95,12 +114,10 @@ public final class RunfilesArtifactValue implements RichArtifactData {
 
     runfilesTree.getLayout().fingerprint(result);
 
-    result.addInt(files.size());
-    for (int i = 0; i < files.size(); i++) {
-      FileArtifactValue value =
-          files.get(i).isConstantMetadata() ? ConstantMetadataValue.INSTANCE : fileValues.get(i);
-      value.addTo(result);
-    }
+    result.addInt(regularFiles.size);
+    forEachFile(
+        (artifact, value) ->
+            (artifact.isConstantMetadata() ? ConstantMetadataValue.INSTANCE : value).addTo(result));
 
     result.addInt(trees.size());
     for (int i = 0; i < trees.size(); i++) {
@@ -118,7 +135,7 @@ public final class RunfilesArtifactValue implements RichArtifactData {
 
   public RunfilesArtifactValue withOverriddenRunfilesTree(RunfilesTree overrideTree) {
     return new RunfilesArtifactValue(
-        overrideTree, files, fileValues, trees, treeValues, filesets, filesetValues);
+        overrideTree, regularFiles, trees, treeValues, filesets, filesetValues);
   }
 
   /** Returns the data of the artifact for this value, as computed by the action cache checker. */
@@ -139,7 +156,7 @@ public final class RunfilesArtifactValue implements RichArtifactData {
    * #getRunfilesTree}, except this method additionally includes manifest files.
    */
   public Iterable<Artifact> getAllArtifacts() {
-    return Iterables.concat(files, trees, filesets);
+    return Iterables.concat(regularFiles.files(), trees, filesets);
   }
 
   /** Read-only view of regular files indexed by exec path. */
@@ -168,14 +185,12 @@ public final class RunfilesArtifactValue implements RichArtifactData {
   }
 
   int fileCount() {
-    return files.size();
+    return regularFiles.size;
   }
 
   /** Visits the file artifacts that this runfiles artifact expands to, together with their data. */
   public void forEachFile(RunfilesConsumer<FileArtifactValue> consumer) {
-    for (int i = 0; i < files.size(); i++) {
-      consumer.accept(files.get(i), fileValues.get(i));
-    }
+    regularFiles.visit(consumer);
   }
 
   /** Visits the tree artifacts that this runfiles artifact expands to, together with their data. */
@@ -209,8 +224,7 @@ public final class RunfilesArtifactValue implements RichArtifactData {
       return false;
     }
     return metadata.equals(that.metadata)
-        && files.equals(that.files)
-        && fileValues.equals(that.fileValues)
+        && regularFiles.sameContents(that.regularFiles)
         && trees.equals(that.trees)
         && treeValues.equals(that.treeValues)
         && filesets.equals(that.filesets)
@@ -219,16 +233,16 @@ public final class RunfilesArtifactValue implements RichArtifactData {
 
   @Override
   public int hashCode() {
-    return HashCodes.hashObjects(
-        metadata, files, fileValues, trees, treeValues, filesets, filesetValues);
+    // The fingerprint already covers the runfiles layout and file metadata.
+    return metadata.hashCode();
   }
 
   @Override
   public String toString() {
     return MoreObjects.toStringHelper(this)
         .add("metadata", metadata)
-        .add("files", files)
-        .add("fileValues", fileValues)
+        .add("files", regularFiles.files())
+        .add("fileValues", regularFiles.values())
         .add("trees", trees)
         .add("treeValues", treeValues)
         .add("filesets", filesets)
