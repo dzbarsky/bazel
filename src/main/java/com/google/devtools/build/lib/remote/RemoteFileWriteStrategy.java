@@ -17,6 +17,8 @@ import static com.google.devtools.build.lib.remote.util.Futures.getFromFuture;
 
 import build.bazel.remote.execution.v2.Digest;
 import build.bazel.remote.execution.v2.RequestMetadata;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.actions.AbstractAction;
 import com.google.devtools.build.lib.actions.ActionAnalysisMetadata;
@@ -41,7 +43,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+import javax.annotation.Nullable;
 
 /**
  * A {@link FileWriteActionContext} that stores the contents of the file in the disk and/or remote
@@ -66,6 +70,11 @@ public final class RemoteFileWriteStrategy implements FileWriteActionContext {
   private final boolean remoteUploadEnabled;
   private final boolean verboseFailures;
   private final Predicate<ActionAnalysisMetadata> wasRewound;
+
+  // Per command and used only for a read-only remote cache. Uploads already deduplicate their
+  // own presence checks via CombinedCache.uploadBlobIfMissing.
+  private final Cache<Digest, AtomicReference<Instant>> presentUntil =
+      Caffeine.newBuilder().maximumSize(16_384).build();
 
   public RemoteFileWriteStrategy(
       FileWriteActionContext localStrategy,
@@ -120,8 +129,11 @@ public final class RemoteFileWriteStrategy implements FileWriteActionContext {
       }
 
       var context = RemoteActionExecutionContext.create(buildRequestMetadata(action));
+      Instant expiresAt;
       try {
-        if (!storeInCaches(context, digest, deterministicWriter, output, wasRewound.test(action))) {
+        expiresAt =
+            storeInCaches(context, digest, deterministicWriter, output, wasRewound.test(action));
+        if (expiresAt == null) {
           // No cache has the contents and Bazel isn't allowed to store them in any, so the file
           // has to exist locally for consumers to be able to use it.
           return localStrategy.writeOutputToFile(
@@ -154,7 +166,7 @@ public final class RemoteFileWriteStrategy implements FileWriteActionContext {
             actionExecutionContext.getInputPath(output).asFragment(),
             DigestUtil.toBinaryDigest(digest),
             digest.getSizeBytes(),
-            Instant.now().plus(remoteCacheTtl),
+            expiresAt,
             /* inMemoryOutput= */ false);
       } catch (IOException e) {
         throw new EnvironmentalExecException(e, Code.FILE_WRITE_IO_EXCEPTION);
@@ -166,14 +178,15 @@ public final class RemoteFileWriteStrategy implements FileWriteActionContext {
   /**
    * Stores the contents in every cache that Bazel is allowed to write to.
    *
-   * @return whether at least one cache has the contents afterwards
+   * @return the expiration time in the cache, or null if no cache has the contents
    */
-  private boolean storeInCaches(
+  @Nullable
+  private Instant storeInCaches(
       RemoteActionExecutionContext context,
       Digest digest,
       DeterministicWriter deterministicWriter,
       Artifact output,
-      boolean forceUpload)
+      boolean rewound)
       throws IOException, InterruptedException {
     // The disk cache is always writable and skips the write if it already has the contents.
     boolean writeToDiskCache = combinedCache.hasDiskCache();
@@ -187,17 +200,40 @@ public final class RemoteFileWriteStrategy implements FileWriteActionContext {
                   CachePolicy.create(uploadToRemoteCache, writeToDiskCache)),
               digest,
               new DeterministicWriterBlob(deterministicWriter, output),
-              /* force= */ forceUpload));
-      return true;
+              /* force= */ rewound));
+      return Instant.now().plus(remoteCacheTtl);
     }
-    return combinedCache.hasRemoteCache()
-        && getFromFuture(
-                combinedCache.findMissingDigests(
-                    context.withWriteCachePolicy(
-                        CachePolicy.create(
-                            /* allowRemoteCache= */ true, /* allowDiskCache= */ false)),
-                    ImmutableList.of(digest)))
-            .isEmpty();
+    return combinedCache.hasRemoteCache() ? checkPresence(context, digest, rewound) : null;
+  }
+
+  @Nullable
+  private Instant checkPresence(
+      RemoteActionExecutionContext context, Digest digest, boolean rewound)
+      throws IOException, InterruptedException {
+    if (rewound) {
+      // Also detach any probes still in flight. Their responses can only update the old entry.
+      presentUntil.invalidate(digest);
+    }
+    var slot = presentUntil.get(digest, unused -> new AtomicReference<>());
+    Instant expiry = slot.get();
+    Instant now = Instant.now();
+    if (!rewound && expiry != null && now.isBefore(expiry)) {
+      return expiry;
+    }
+    var missing =
+        getFromFuture(
+            combinedCache.findMissingDigests(
+                context.withWriteCachePolicy(
+                    CachePolicy.create(/* allowRemoteCache= */ true, /* allowDiskCache= */ false)),
+                ImmutableList.of(digest)));
+    if (!missing.isEmpty()) {
+      presentUntil.asMap().remove(digest, slot);
+      return null;
+    }
+    // Reusing this observation doesn't extend the lease. Measure from before the RPC.
+    expiry = now.plus(remoteCacheTtl);
+    slot.set(expiry);
+    return expiry;
   }
 
   private RequestMetadata buildRequestMetadata(AbstractAction action) {

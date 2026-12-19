@@ -17,6 +17,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.remote.util.Futures.getFromFuture;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -28,6 +29,7 @@ import build.bazel.remote.execution.v2.Digest;
 import build.bazel.remote.execution.v2.RequestMetadata;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import com.google.devtools.build.lib.actions.AbstractAction;
 import com.google.devtools.build.lib.actions.ActionExecutionContext;
@@ -90,6 +92,7 @@ public final class RemoteFileWriteStrategyTest {
   private RemoteActionFileSystem actionFileSystem;
   private AbstractAction action;
   private Artifact output;
+  private Duration ttl = Duration.ofHours(1);
 
   @Before
   public void setUp() throws IOException {
@@ -123,7 +126,7 @@ public final class RemoteFileWriteStrategyTest {
             /* isRemotable= */ true);
 
     assertStoredRemotely(cacheClient);
-    var metadata = getRemoteMetadata();
+    var metadata = getRemoteMetadata(output);
     assertThat(metadata.isRemote()).isTrue();
     assertThat(metadata.getDigest()).isEqualTo(DigestUtil.toBinaryDigest(CONTENT_DIGEST));
     assertThat(metadata.getSize()).isEqualTo(CONTENT.length());
@@ -152,7 +155,7 @@ public final class RemoteFileWriteStrategyTest {
     verify(cacheClient).uploadBlobImpl(any(), any(), any());
     verify(cacheClient).findMissingDigests(any(), any());
     assertStoredRemotely(cacheClient);
-    assertThat(getRemoteMetadata().isRemote()).isTrue();
+    assertThat(getRemoteMetadata(output).isRemote()).isTrue();
     assertThat(output.getPath().exists()).isFalse();
   }
 
@@ -180,7 +183,7 @@ public final class RemoteFileWriteStrategyTest {
             CONTENT_DIGEST,
             restoredContents));
     assertThat(restoredContents.toString(UTF_8)).isEqualTo(CONTENT);
-    assertThat(getRemoteMetadata().isRemote()).isTrue();
+    assertThat(getRemoteMetadata(output).isRemote()).isTrue();
     assertThat(output.getPath().exists()).isFalse();
   }
 
@@ -251,11 +254,90 @@ public final class RemoteFileWriteStrategyTest {
             /* isRemotable= */ true);
 
     verify(prepopulatedCacheClient, never()).uploadBlobImpl(any(), any(), any());
-    var metadata = getRemoteMetadata();
+    var metadata = getRemoteMetadata(output);
     assertThat(metadata.isRemote()).isTrue();
     assertThat(metadata.getDigest()).isEqualTo(DigestUtil.toBinaryDigest(CONTENT_DIGEST));
     assertThat(output.getPath().exists()).isFalse();
     assertThat(eventHandler.getEvents()).isEmpty();
+  }
+
+  @Test
+  public void readOnlyCache_identicalWritesSharePresenceAndExpiration() throws Exception {
+    var client =
+        spy(new InMemoryCacheClient(ImmutableMap.of(CONTENT_DIGEST, CONTENT.getBytes(UTF_8))));
+    var strategy =
+        createStrategy(RemoteOutputsMode.MINIMAL, client, /* remoteUploadEnabled= */ false);
+    var first = write(strategy, "first");
+    var second = write(strategy, "second");
+
+    assertThat(first.getPath().exists()).isFalse();
+    assertThat(second.getPath().exists()).isFalse();
+    assertThat(getRemoteMetadata(second).getExpirationTime())
+        .isEqualTo(getRemoteMetadata(first).getExpirationTime());
+    verify(client).findMissingDigests(any(), any());
+  }
+
+  @Test
+  public void readOnlyCache_expiredPresenceIsCheckedAgain() throws Exception {
+    ttl = Duration.ZERO;
+    var client = new InMemoryCacheClient(ImmutableMap.of(CONTENT_DIGEST, CONTENT.getBytes(UTF_8)));
+    var strategy =
+        createStrategy(RemoteOutputsMode.MINIMAL, client, /* remoteUploadEnabled= */ false);
+    assertThat(write(strategy, "first").getPath().exists()).isFalse();
+    client.removeCasEntry(CONTENT_DIGEST);
+    assertThat(FileSystemUtils.readContent(write(strategy, "second").getPath(), UTF_8))
+        .isEqualTo(CONTENT);
+  }
+
+  @Test
+  public void readOnlyCache_rewindDiscardsLeaseBeforeProbing() throws Exception {
+    var client =
+        spy(new InMemoryCacheClient(ImmutableMap.of(CONTENT_DIGEST, CONTENT.getBytes(UTF_8))));
+    var strategy =
+        createStrategy(RemoteOutputsMode.MINIMAL, client, /* remoteUploadEnabled= */ false);
+    assertThat(write(strategy, "first").getPath().exists()).isFalse();
+    client.removeCasEntry(CONTENT_DIGEST);
+    rewoundActions.add(action);
+    var other = artifact("other");
+    doAnswer(
+            invocation -> {
+              // Other writes must see the eviction even while the rewind's probe is pending.
+              write(strategy, new NullAction(other));
+              return invocation.callRealMethod();
+            })
+        .doCallRealMethod()
+        .when(client)
+        .findMissingDigests(any(), any());
+
+    write(strategy, action);
+    assertThat(FileSystemUtils.readContent(other.getPath(), UTF_8)).isEqualTo(CONTENT);
+    assertWrittenLocally();
+  }
+
+  @Test
+  public void readOnlyCache_missDiscardsEarlierProbeStillInFlight() throws Exception {
+    var client =
+        spy(new InMemoryCacheClient(ImmutableMap.of(CONTENT_DIGEST, CONTENT.getBytes(UTF_8))));
+    var strategy =
+        createStrategy(RemoteOutputsMode.MINIMAL, client, /* remoteUploadEnabled= */ false);
+    doAnswer(
+            invocation -> {
+              // Delay delivery of a positive response until after another write has observed
+              // eviction.
+              client.removeCasEntry(CONTENT_DIGEST);
+              write(strategy, action);
+              return Futures.immediateFuture(ImmutableSet.of());
+            })
+        .doCallRealMethod()
+        .when(client)
+        .findMissingDigests(any(), any());
+
+    assertThat(write(strategy, "first").getPath().exists()).isFalse();
+    assertWrittenLocally();
+    assertThat(FileSystemUtils.readContent(write(strategy, "later").getPath(), UTF_8))
+        .isEqualTo(CONTENT);
+    verify(client, times(3)).findMissingDigests(any(), any());
+    verify(client, never()).uploadBlobImpl(any(), any(), any());
   }
 
   @Test
@@ -293,7 +375,7 @@ public final class RemoteFileWriteStrategyTest {
             /* isRemotable= */ true);
 
     assertStoredInDiskCache(diskCacheClient);
-    var metadata = getRemoteMetadata();
+    var metadata = getRemoteMetadata(output);
     assertThat(metadata.isRemote()).isTrue();
     assertThat(metadata.getDigest()).isEqualTo(DigestUtil.toBinaryDigest(CONTENT_DIGEST));
     assertThat(output.getPath().exists()).isFalse();
@@ -320,7 +402,7 @@ public final class RemoteFileWriteStrategyTest {
 
     assertStoredInDiskCache(diskCacheClient);
     assertNotStoredRemotely(cacheClient);
-    assertThat(getRemoteMetadata().isRemote()).isTrue();
+    assertThat(getRemoteMetadata(output).isRemote()).isTrue();
     assertThat(output.getPath().exists()).isFalse();
     assertThat(eventHandler.getEvents()).isEmpty();
   }
@@ -347,7 +429,7 @@ public final class RemoteFileWriteStrategyTest {
 
     verify(prepopulatedCacheClient, never()).uploadBlobImpl(any(), any(), any());
     assertStoredInDiskCache(diskCacheClient);
-    assertThat(getRemoteMetadata().isRemote()).isTrue();
+    assertThat(getRemoteMetadata(output).isRemote()).isTrue();
     assertThat(output.getPath().exists()).isFalse();
   }
 
@@ -371,7 +453,7 @@ public final class RemoteFileWriteStrategyTest {
 
     assertStoredRemotely(cacheClient);
     assertStoredInDiskCache(diskCacheClient);
-    assertThat(getRemoteMetadata().isRemote()).isTrue();
+    assertThat(getRemoteMetadata(output).isRemote()).isTrue();
     assertThat(output.getPath().exists()).isFalse();
   }
 
@@ -426,7 +508,7 @@ public final class RemoteFileWriteStrategyTest {
         DIGEST_UTIL,
         "build-request-id",
         "command-id",
-        Duration.ofHours(1),
+        ttl,
         remoteUploadEnabled,
         /* verboseFailures= */ false,
         rewoundActions::contains);
@@ -461,7 +543,28 @@ public final class RemoteFileWriteStrategyTest {
     return out -> out.write(content.getBytes(UTF_8));
   }
 
-  private FileArtifactValue getRemoteMetadata() throws IOException {
+  private Artifact artifact(String name) {
+    return ActionsTestUtil.createArtifactWithRootRelativePath(
+        output.getRoot(), PathFragment.create("pkg/" + name));
+  }
+
+  private Artifact write(RemoteFileWriteStrategy strategy, String name) throws Exception {
+    var result = artifact(name);
+    write(strategy, new NullAction(result));
+    return result;
+  }
+
+  private void write(RemoteFileWriteStrategy strategy, AbstractAction action) throws Exception {
+    var unused =
+        strategy.writeOutputToFile(
+            action,
+            createActionExecutionContext(actionFileSystem),
+            writer(CONTENT),
+            /* makeExecutable= */ false,
+            /* isRemotable= */ true);
+  }
+
+  private FileArtifactValue getRemoteMetadata(Artifact output) throws IOException {
     var status = actionFileSystem.getPath(output.getPath().asFragment()).stat();
     assertThat(status).isInstanceOf(FileStatusWithMetadata.class);
     return ((FileStatusWithMetadata) status).getMetadata();
