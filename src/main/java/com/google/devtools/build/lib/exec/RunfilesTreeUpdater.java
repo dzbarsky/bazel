@@ -19,8 +19,11 @@ import com.google.common.base.Splitter;
 import com.google.common.base.Throwables;
 import com.google.devtools.build.lib.actions.ExecException;
 import com.google.devtools.build.lib.actions.RunfilesTree;
+import com.google.devtools.build.lib.actions.UserExecException;
 import com.google.devtools.build.lib.analysis.RunfilesSupport;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.RunfileSymlinksMode;
+import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
+import com.google.devtools.build.lib.server.FailureDetails.Spawn;
 import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.DigestUtils;
 import com.google.devtools.build.lib.vfs.Path;
@@ -72,13 +75,25 @@ public class RunfilesTreeUpdater {
         continue;
       }
 
+      var manifest = tree.getRunfilesManifest();
+      if (manifest == null) {
+        // An earlier 'bazel run' may have left a manifest on disk. It wasn't built for this spawn.
+        throw new UserExecException(
+            FailureDetail.newBuilder()
+                .setMessage(
+                    "Unsandboxed execution requires --build_runfile_manifests to stage "
+                        + runfilesDir)
+                .setSpawn(Spawn.newBuilder().setCode(Spawn.Code.EXECUTION_DENIED))
+                .build());
+      }
+
       var freshFuture = new CompletableFuture<Void>();
       CompletableFuture<Void> priorFuture = updatedTrees.putIfAbsent(runfilesDir, freshFuture);
 
       if (priorFuture == null) {
         // We are the first attempt; update the runfiles tree and mark the future complete.
         try {
-          updateRunfilesTree(tree);
+          updateRunfilesTree(tree, manifest.getExecPath());
           freshFuture.complete(null);
         } catch (Exception e) {
           freshFuture.completeExceptionally(e);
@@ -102,9 +117,9 @@ public class RunfilesTreeUpdater {
     }
   }
 
-  private void updateRunfilesTree(RunfilesTree tree) throws IOException, ExecException {
+  private void updateRunfilesTree(RunfilesTree tree, PathFragment inputManifestExecPath)
+      throws IOException, ExecException {
     Path runfilesDir = execRoot.getRelative(tree.getExecPath());
-    PathFragment inputManifestExecPath = RunfilesSupport.inputManifestExecPath(tree.getExecPath());
     Path inputManifest = execRoot.getRelative(inputManifestExecPath);
     var inputManifestStat = inputManifest.statIfFound();
     if (inputManifestStat == null) {

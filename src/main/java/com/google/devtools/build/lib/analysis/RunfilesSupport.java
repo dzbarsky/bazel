@@ -48,7 +48,6 @@ import com.google.devtools.build.lib.packages.BuildType;
 import com.google.devtools.build.lib.packages.TargetUtils;
 import com.google.devtools.build.lib.packages.Types;
 import com.google.devtools.build.lib.util.Fingerprint;
-import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
@@ -120,6 +119,7 @@ public final class RunfilesSupport {
      */
     @Nullable private volatile WeakReference<SortedMap<PathFragment, Artifact>> cachedMapping;
 
+    @Nullable private final Artifact runfilesManifest;
     private final boolean buildRunfileLinks;
     private final RunfileSymlinksMode runfileSymlinksMode;
 
@@ -128,6 +128,7 @@ public final class RunfilesSupport {
         Runfiles runfiles,
         @Nullable Artifact repoMappingManifest,
         @Nullable ArtifactRoot originatingTargetRoot,
+        @Nullable Artifact runfilesManifest,
         boolean buildRunfileLinks,
         boolean cacheMapping,
         RunfileSymlinksMode runfileSymlinksMode) {
@@ -135,6 +136,7 @@ public final class RunfilesSupport {
       this.runfiles = runfiles;
       this.repoMappingManifest = repoMappingManifest;
       this.originatingTargetRoot = originatingTargetRoot;
+      this.runfilesManifest = runfilesManifest;
       this.buildRunfileLinks = buildRunfileLinks;
       this.runfileSymlinksMode = runfileSymlinksMode;
       this.cachedMapping = cacheMapping ? NOT_YET_COMPUTED : null;
@@ -147,6 +149,7 @@ public final class RunfilesSupport {
           runfiles,
           /* repoMappingManifest= */ null,
           /* originatingTargetRoot= */ null,
+          /* runfilesManifest= */ null,
           /* buildRunfileLinks= */ false,
           /* cacheMapping= */ false,
           RunfileSymlinksMode.CREATE);
@@ -159,6 +162,7 @@ public final class RunfilesSupport {
           runfiles,
           /* repoMappingManifest= */ null,
           /* originatingTargetRoot= */ null,
+          /* runfilesManifest= */ null,
           /* buildRunfileLinks= */ false,
           cacheMapping,
           RunfileSymlinksMode.CREATE);
@@ -235,6 +239,12 @@ public final class RunfilesSupport {
     }
 
     @Override
+    @Nullable
+    public Artifact getRunfilesManifest() {
+      return runfilesManifest;
+    }
+
+    @Override
     public RunfileSymlinksMode getSymlinksMode() {
       return runfileSymlinksMode;
     }
@@ -269,7 +279,6 @@ public final class RunfilesSupport {
   private final RunfilesTreeImpl runfilesTree;
 
   private final Artifact runfilesInputManifest;
-  private final Artifact runfilesManifest;
   private final Artifact runfilesManifestForRun;
   private final Artifact runfilesTreeArtifact;
   private final Artifact owningExecutable;
@@ -356,17 +365,17 @@ public final class RunfilesSupport {
             runfiles,
             repoMappingManifest,
             preferTargetConfigurationRunfiles ? runfilesTreeArtifact.getRoot() : null,
+            runfilesManifest,
             buildRunfileLinks,
             cacheRunfilesMappings(ruleContext),
             runfileSymlinksMode);
 
     createRunfilesTreeArtifactAction(
-        ruleContext, runfilesTreeArtifact, runfilesTree, runfilesManifest, repoMappingManifest);
+        ruleContext, runfilesTreeArtifact, runfilesTree, repoMappingManifest);
 
     return new RunfilesSupport(
         runfilesTree,
         buildRunfileManifests ? runfilesInputManifest : null,
-        runfilesManifest,
         runfilesManifestForRun,
         runfilesTreeArtifact,
         executable,
@@ -377,7 +386,6 @@ public final class RunfilesSupport {
   private RunfilesSupport(
       RunfilesTreeImpl runfilesTree,
       Artifact runfilesInputManifest,
-      Artifact runfilesManifest,
       Artifact runfilesManifestForRun,
       Artifact runfilesTreeArtifact,
       Artifact owningExecutable,
@@ -385,7 +393,6 @@ public final class RunfilesSupport {
       ActionEnvironment actionEnvironment) {
     this.runfilesTree = runfilesTree;
     this.runfilesInputManifest = runfilesInputManifest;
-    this.runfilesManifest = runfilesManifest;
     this.runfilesManifestForRun = runfilesManifestForRun;
     this.runfilesTreeArtifact = runfilesTreeArtifact;
     this.owningExecutable = owningExecutable;
@@ -452,7 +459,7 @@ public final class RunfilesSupport {
    */
   @Nullable
   public Artifact getRunfilesManifest() {
-    return runfilesManifest;
+    return runfilesTree.getRunfilesManifest();
   }
 
   /** Returns the manifest used to stage this target for {@code bazel run}, regardless of flags. */
@@ -497,12 +504,12 @@ public final class RunfilesSupport {
         .getRunfilesArtifact(runfilesRootRelativePath, owningExecutable.getRoot());
   }
 
-  public static void createRunfilesTreeArtifactAction(
+  private static void createRunfilesTreeArtifactAction(
       ActionConstructionContext context,
       Artifact runfilesTreeArtifact,
       RunfilesTree runfilesTree,
-      @Nullable Artifact runfilesManifest,
       @Nullable Artifact repoMappingManifest) {
+    Artifact runfilesManifest = runfilesTree.getRunfilesManifest();
     NestedSetBuilder<Artifact> contentsBuilder = NestedSetBuilder.stableOrder();
     contentsBuilder.addTransitive(runfilesTree.getArtifacts());
     if (runfilesManifest != null) {
@@ -599,15 +606,6 @@ public final class RunfilesSupport {
             .getOptions()
             .get(CoreOptions.class)
             .getPreferDependingConfigurationRunfiles();
-    RunfilesTreeImpl runfilesTree =
-        new RunfilesTreeImpl(
-            runfilesTreeArtifact.getExecPath(),
-            runfiles,
-            null,
-            preferTargetConfigurationRunfiles ? runfilesTreeArtifact.getRoot() : null,
-            buildRunfilesLinks,
-            false,
-            ruleContext.getConfiguration().getRunfileSymlinksMode());
     PathFragment rootRelativePath = runfilesTreeArtifact.getRootRelativePath();
     PathFragment manifestPath =
         rootRelativePath.replaceName(rootRelativePath.getBaseName() + ".symlink_tree_manifest");
@@ -616,8 +614,17 @@ public final class RunfilesSupport {
     Artifact runfilesManifest =
         createRunfilesAction(
             ruleContext, runfiles, runfilesTreeArtifact, buildRunfilesLinks, inputManifest, null);
-    createRunfilesTreeArtifactAction(
-        ruleContext, runfilesTreeArtifact, runfilesTree, runfilesManifest, null);
+    RunfilesTreeImpl runfilesTree =
+        new RunfilesTreeImpl(
+            runfilesTreeArtifact.getExecPath(),
+            runfiles,
+            null,
+            preferTargetConfigurationRunfiles ? runfilesTreeArtifact.getRoot() : null,
+            runfilesManifest,
+            buildRunfilesLinks,
+            false,
+            ruleContext.getConfiguration().getRunfileSymlinksMode());
+    createRunfilesTreeArtifactAction(ruleContext, runfilesTreeArtifact, runfilesTree, null);
   }
 
   /**
@@ -698,17 +705,6 @@ public final class RunfilesSupport {
   public static PathFragment runfilesDirExecPath(Artifact executable) {
     PathFragment executablePath = executable.getExecPath();
     return executablePath.replaceName(executablePath.getBaseName() + RUNFILES_DIR_EXT);
-  }
-
-  /**
-   * Returns the exec path of the corresponding {@code .runfiles_manifest} file for the given {@code
-   * .runfiles} directory.
-   *
-   * <p>The input manifest is produced by {@link SourceManifestAction} and is an input to {@link
-   * SymlinkTreeAction}.
-   */
-  public static PathFragment inputManifestExecPath(PathFragment runfilesDirExecPath) {
-    return FileSystemUtils.replaceExtension(runfilesDirExecPath, INPUT_MANIFEST_EXT);
   }
 
   /**
