@@ -25,6 +25,7 @@ java_test(
         "//src/test/java/com/google/devtools/build/lib/remote/util",
         "//third_party/java/grpc:core",
         "//third_party/java/guava:collect",
+        "//third_party/java/guava:concurrent",
         "//third_party/java/junit",
         "//third_party/java/mockito",
         "//third_party/java/rxjava3",
