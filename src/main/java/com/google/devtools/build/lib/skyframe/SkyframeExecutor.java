@@ -45,7 +45,6 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
-import com.google.common.collect.Lists;
 import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
 import com.google.common.eventbus.EventBus;
@@ -3841,6 +3840,9 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       }
 
       if (state.versionChanged()) {
+        if (newValue instanceof ActionExecutionValue execution && tracksStateForIncrementality()) {
+          execution.forEachOutput(artifactFactory::rememberExecutedOutput);
+        }
         skyKeyStateReceiver.evaluated(skyKey);
       }
       if (ignoreInvalidations) {
