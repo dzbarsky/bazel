@@ -15,7 +15,6 @@ package com.google.devtools.build.lib.actions;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Interner;
 import com.google.devtools.build.lib.actions.Artifact.ConstantMetadataArtifact;
 import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
 import com.google.devtools.build.lib.actions.Artifact.FilesetArtifact;
@@ -26,9 +25,9 @@ import com.google.devtools.build.lib.actions.Artifact.UnresolvedSymlinkArtifact;
 import com.google.devtools.build.lib.cmdline.LabelConstants;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
-import com.google.devtools.build.lib.concurrent.BlazeInterners;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
 import com.google.devtools.build.lib.util.Pair;
+import com.google.devtools.build.lib.concurrent.PooledInterner;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
@@ -53,10 +52,15 @@ public class ArtifactFactory implements ArtifactResolver {
   /** Cache of source artifacts. */
   private final SourceArtifactCache sourceArtifactCache = new SourceArtifactCache();
 
-  // Share immutable paths across reanalysis, but keep each artifact's mutable owner separate.
-  private final Interner<PathFragment> derivedArtifactPaths = BlazeInterners.newWeakInterner();
-
-  private volatile boolean internDerivedPaths = true;
+  // Analysis declares many outputs that never run. Index only the paths an
+  // execution result can keep alive across reanalysis.
+  private final PooledInterner<PathFragment> executedPaths =
+      new PooledInterner<>() {
+        @Override
+        protected Pool<PathFragment> getPool() {
+          return null;
+        }
+      };
 
   private volatile UnaryOperator<PathFragment> execPathCanonicalizer = UnaryOperator.identity();
 
@@ -274,10 +278,7 @@ public class ArtifactFactory implements ArtifactResolver {
     this.packageRoots = packageRoots;
   }
 
-  public synchronized void noteAnalysisStarting(boolean trackIncrementalState) {
-    // A one-shot graph won't retain old artifacts for reanalysis. Avoid inserting each output
-    // into the weak interner, while still canonicalizing paths through the action cache.
-    internDerivedPaths = trackIncrementalState;
+  public synchronized void noteAnalysisStarting() {
     sourceArtifactCache.newBuild();
   }
 
@@ -289,10 +290,15 @@ public class ArtifactFactory implements ArtifactResolver {
     this.execPathCanonicalizer = execPathCanonicalizer;
   }
 
+  /** Allows reanalysis to reuse a path already retained by an execution result. */
+  public void rememberExecutedOutput(Artifact output) {
+    executedPaths.weakIntern(output.getExecPath());
+  }
+
   private PathFragment execPath(ArtifactRoot root, PathFragment rootRelativePath) {
     PathFragment execPath = root.getExecPath().getRelative(rootRelativePath);
-    return execPathCanonicalizer.apply(
-        internDerivedPaths ? derivedArtifactPaths.intern(execPath) : execPath);
+    PathFragment cached = execPathCanonicalizer.apply(execPath);
+    return cached == execPath ? executedPaths.weakInternIfPresent(execPath) : cached;
   }
 
   @Override
