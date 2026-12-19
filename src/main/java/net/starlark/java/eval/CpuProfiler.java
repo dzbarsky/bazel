@@ -393,7 +393,6 @@ final class CpuProfiler {
     private static final int LABEL_NUM_UNIT = 4; // int64
     private static final int LOCATION_ID = 1; // uint64
     private static final int LOCATION_MAPPING_ID = 2; // uint64
-    private static final int LOCATION_ADDRESS = 3; // uint64
     private static final int LOCATION_LINE = 4; // repeated Line
     private static final int LINE_FUNCTION_ID = 1; // uint64
     private static final int LINE_LINE = 2; // int64
@@ -469,7 +468,8 @@ final class CpuProfiler {
 
         ByteArrayOutputStream loc = new ByteArrayOutputStream();
         writeLong(loc, LOCATION_ID, id);
-        writeLong(loc, LOCATION_ADDRESS, id);
+        // Leave the machine address unset. When pprof combines profiles, the same
+        // address in another profile could represent a different Starlark line.
         writeByteArray(loc, LOCATION_LINE, line.toByteArray());
         writeByteArray(gz, PROFILE_LOCATION, loc.toByteArray());
 

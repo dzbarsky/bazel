@@ -121,6 +121,9 @@ public final class CpuProfilerTest {
     }
     var locations = new HashMap<Long, Location>();
     for (Location location : proto.getLocationList()) {
+      if (location.getAddress() != 0) {
+        throw new AssertionError("Unexpected machine address on Starlark location " + location);
+      }
       locations.put(location.getId(), location);
     }
     var sampledFunctions = new TreeSet<String>();
