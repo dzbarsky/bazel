@@ -22,6 +22,7 @@ import static java.util.concurrent.TimeUnit.MINUTES;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterators;
 import com.google.common.escape.Escaper;
 import com.google.common.escape.Escapers;
@@ -33,6 +34,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -179,6 +181,42 @@ public final class Actions {
     return true;
   }
 
+  /** Returns the trees whose exec path is also declared as a file, in input order. */
+  public static ImmutableSet<Artifact> findTreeArtifactsConflictingWithFiles(
+      Collection<? extends Artifact> artifacts) {
+    // A rule can declare thousands of files and a single tree. Only index the trees.
+    HashSet<Artifact.ExecPathKey> unmatched = null;
+    for (Artifact artifact : artifacts) {
+      if (artifact.isTreeArtifact()) {
+        if (unmatched == null) {
+          unmatched = new HashSet<>();
+        }
+        unmatched.add(artifact.execPathKey());
+      }
+    }
+    if (unmatched == null) {
+      return ImmutableSet.of();
+    }
+
+    int treePaths = unmatched.size();
+    for (Artifact artifact : artifacts) {
+      if (!artifact.isSourceArtifact() && !artifact.isTreeArtifact()) {
+        unmatched.remove(artifact.execPathKey());
+      }
+    }
+    if (unmatched.size() == treePaths) {
+      return ImmutableSet.of();
+    }
+
+    var conflicts = ImmutableSet.<Artifact>builder();
+    for (Artifact artifact : artifacts) {
+      if (artifact.isTreeArtifact() && !unmatched.contains(artifact.execPathKey())) {
+        conflicts.add(artifact);
+      }
+    }
+    return conflicts.build();
+  }
+
   /**
    * Assigns generating action keys to artifacts, and finds action conflicts. An action conflict
    * happens if two actions generate the same output artifact. Shared actions are not allowed. See
@@ -267,7 +305,7 @@ public final class Actions {
           InterruptedException,
           ArtifactGeneratedByOtherRuleException,
           SourceArtifactUsedAsOutputException {
-    Map<PathFragment, DerivedArtifact> seenArtifacts = new HashMap<>();
+    Map<Artifact.ExecPathKey, DerivedArtifact> seenArtifacts = new HashMap<>();
     // Loop over the actions, looking at all outputs for conflicts.
     int actionIndex = 0;
     for (ActionAnalysisMetadata action : actions) {
@@ -287,7 +325,7 @@ public final class Actions {
         }
         DerivedArtifact output = (DerivedArtifact) artifact;
         // Has an artifact with this execPath been seen before?
-        DerivedArtifact equalOutput = seenArtifacts.putIfAbsent(output.getExecPath(), output);
+        DerivedArtifact equalOutput = seenArtifacts.putIfAbsent(output.execPathKey(), output);
         if (equalOutput != null) {
           // Yes: assert that its generating action and this artifact's are compatible.
           verifyGeneratingActionKeys(

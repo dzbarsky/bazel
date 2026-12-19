@@ -25,9 +25,9 @@ import com.google.devtools.build.lib.actions.Artifact.UnresolvedSymlinkArtifact;
 import com.google.devtools.build.lib.cmdline.LabelConstants;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
+import com.google.devtools.build.lib.concurrent.PooledInterner;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
 import com.google.devtools.build.lib.util.Pair;
-import com.google.devtools.build.lib.concurrent.PooledInterner;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
@@ -297,6 +297,10 @@ public class ArtifactFactory implements ArtifactResolver {
 
   private PathFragment execPath(ArtifactRoot root, PathFragment rootRelativePath) {
     PathFragment execPath = root.getExecPath().getRelative(rootRelativePath);
+    return canonicalize(execPath);
+  }
+
+  private PathFragment canonicalize(PathFragment execPath) {
     PathFragment cached = execPathCanonicalizer.apply(execPath);
     return cached == execPath ? executedPaths.weakInternIfPresent(execPath) : cached;
   }
@@ -358,7 +362,10 @@ public class ArtifactFactory implements ArtifactResolver {
   public DerivedArtifact getDerivedArtifact(
       PathFragment rootRelativePath, ArtifactRoot root, ArtifactOwner owner) {
     validatePath(rootRelativePath, root);
-    return DerivedArtifact.create(root, execPath(root, rootRelativePath), (ActionLookupKey) owner);
+    PathFragment full = root.getExecPath().getRelative(rootRelativePath);
+    PathFragment cached = canonicalize(full);
+    return new DerivedArtifact(
+        root, cached, (ActionLookupKey) owner, cached == full ? rootRelativePath : null);
   }
 
   /**
