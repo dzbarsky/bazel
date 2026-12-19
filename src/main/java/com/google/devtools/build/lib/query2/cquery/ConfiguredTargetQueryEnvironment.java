@@ -191,8 +191,13 @@ public class ConfiguredTargetQueryEnvironment extends PostAnalysisQueryEnvironme
           ImmutableMap<String, String> clientEnvironment,
           StarlarkSemantics starlarkSemantics)
           throws QueryException, InterruptedException {
-    if (cqueryOptions.getGenerateHashes()) {
+    // With an explicit universe, a label query may only probe a tiny fraction of it.
+    if (cqueryOptions.getGenerateHashes()
+        || ("label".equals(cqueryOptions.getOutputFormat())
+            && cqueryOptions.getUniverseScope().isEmpty())) {
       indexSource = skyframeExecutor;
+    }
+    if (cqueryOptions.getGenerateHashes()) {
       return ImmutableList.of(
           new HashesOutputFormatterCallback(
               eventHandler,
@@ -282,12 +287,10 @@ public class ConfiguredTargetQueryEnvironment extends PostAnalysisQueryEnvironme
   public QueryEvalResult evaluateQuery(
       QueryExpression expr, ThreadSafeOutputFormatterCallback<CqueryNode> callback)
       throws QueryException, InterruptedException, IOException {
-    // Most small cqueries are cheaper as individual lookups. Limit this index to hash queries
-    // whose universe and configuration count would make the Cartesian product substantial.
     if (topLevelConfigurations.getAnalyzedRoots() == null
         && indexSource != null
         && transitiveConfigurations.size() >= 16
-        && (long) topLevelConfigurations.size() * transitiveConfigurations.size() >= 65536) {
+        && isGraphScanWorthwhile(indexSource)) {
       configuredKeysByLabel = indexMainConfiguredKeys(indexSource);
     }
     try {
@@ -297,6 +300,14 @@ public class ConfiguredTargetQueryEnvironment extends PostAnalysisQueryEnvironme
       configuredKeysByLabel = null;
       indexSource = null;
     }
+  }
+
+  private boolean isGraphScanWorthwhile(SkyframeExecutor source) {
+    // A warm graph can retain millions of nodes unrelated to the query. Only scan it
+    // when we expect to avoid at least as many main-repo label/configuration probes.
+    int scanSize = Math.max(65536, source.getEvaluator().getInMemoryGraph().valuesSize());
+    return topLevelConfigurations.hasAtLeastMainRepoLabels(
+        Math.ceilDiv(scanSize, transitiveConfigurations.size()));
   }
 
   @Override
