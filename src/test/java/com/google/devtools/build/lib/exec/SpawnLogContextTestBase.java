@@ -2263,7 +2263,7 @@ public abstract class SpawnLogContextTestBase {
     if (runfilesTree != null) {
       new SpawnInputExpander()
           .addSingleRunfilesTreeToInputs(
-              runfilesTree, builder, inputMetadataProvider, PathMapper.NOOP);
+              runfilesTree, builder::put, inputMetadataProvider, PathMapper.NOOP);
     }
 
     for (ActionInput actionInput : actionInputs) {
