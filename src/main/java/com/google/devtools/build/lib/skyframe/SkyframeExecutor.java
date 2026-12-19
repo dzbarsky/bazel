@@ -2197,7 +2197,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
               .setExecutionPhase()
               .build();
       inExecutionPhaseEvaluation = true;
-      return memoizingEvaluator.evaluate(
+      return evaluateExecutionKeys(
           Iterables.concat(targetKeys, aspectKeys, testKeys, Artifact.keys(artifactsToBuild)),
           evaluationContext);
     } finally {
@@ -2819,10 +2819,15 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
             .setEventHandler(eventHandler)
             .setMergingSkyframeAnalysisExecutionPhases(true)
             .build();
-    return memoizingEvaluator.evaluate(
+    return evaluateExecutionKeys(
         Iterables.concat(
             buildDriverCTKeys, buildDriverAspectKeys, Artifact.keys(workspaceStatusArtifacts)),
         evaluationContext);
+  }
+
+  EvaluationResult<SkyValue> evaluateExecutionKeys(
+      Iterable<? extends SkyKey> roots, EvaluationContext context) throws InterruptedException {
+    return memoizingEvaluator.evaluate(roots, context);
   }
 
   /** Called after a single Skyframe evaluation that involves action execution. */

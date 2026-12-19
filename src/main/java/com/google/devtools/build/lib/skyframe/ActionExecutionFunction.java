@@ -114,7 +114,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
@@ -970,10 +970,10 @@ public class ActionExecutionFunction implements SkyFunction {
     Set<Artifact> directUnknownLeaves = CompactHashSet.create();
     Map<ArtifactNestedSetKey, List<Artifact>> unknownLeavesByNestedSet = new LinkedHashMap<>();
     List<SkyKey> keysToRequest = new ArrayList<>();
-    Consumer<ArtifactNestedSetKey> collectUnknownLeaves =
-        nonLeafKey -> {
+    BiConsumer<ArtifactNestedSetKey, List<Artifact>> collectUnknownLeaves =
+        (nonLeafKey, leaves) -> {
           List<Artifact> unknownLeaves = new ArrayList<>();
-          for (Artifact leaf : nonLeafKey.expandToArtifacts()) {
+          for (Artifact leaf : leaves) {
             if (state.getKnownDiscoveredInputMetadata(leaf) == null) {
               unknownLeaves.add(leaf);
             }
@@ -990,7 +990,18 @@ public class ActionExecutionFunction implements SkyFunction {
         && ArtifactNestedSetKey.create(discoveredInputs).equals(schedulingDepsKey)) {
       // Reuse the already-requested ArtifactNestedSetKey(schedulingDependencies) instead of
       // unwrapping its leaves into individual Skyframe requests.
-      collectUnknownLeaves.accept(schedulingDepsKey);
+      // checkInputs has already checked all these files, except during partial cache probes.
+      var files =
+          !afterExecution
+                  && state.lateDiscoveredInputArtifactData == null
+                  && !skyframeActionExecutor.isCacheProbe()
+              ? skyframeActionExecutor.schedulingFiles.addInputsTo(
+                  state.inputArtifactData, schedulingDepsKey, this::lookupFileForSharing)
+              : schedulingDepsKey.expandToArtifacts();
+      if (files.isEmpty()) {
+        return;
+      }
+      collectUnknownLeaves.accept(schedulingDepsKey, files);
     } else {
       ArtifactNestedSetKey.visitDirectDeps(
           discoveredInputs,
@@ -1008,7 +1019,7 @@ public class ActionExecutionFunction implements SkyFunction {
             if (!afterExecution || nonLeafKey.equals(schedulingDepsKey)) {
               // Request shared input sets only when they contain unknown metadata. The scheduling
               // dependency key, if present, was already requested by getInputDepKeys().
-              collectUnknownLeaves.accept(nonLeafKey);
+              collectUnknownLeaves.accept(nonLeafKey, nonLeafKey.expandToArtifacts());
               return;
             }
             // After execution, C++ actions have the result of .d file parsing here, which is unique
@@ -1152,6 +1163,19 @@ public class ActionExecutionFunction implements SkyFunction {
     String message = "discovered input file does not exist";
     DetailedExitCode code = createDetailedExitCodeForMissingDiscoveredInput(message);
     throw new ActionExecutionException(message, action, false, code);
+  }
+
+  @Nullable
+  private FileArtifactValue lookupFileForSharing(Artifact input) {
+    var leaf = evaluator.get().getInMemoryGraph().getIfPresent(Artifact.key(input));
+    if (leaf == null || !leaf.isDone()) {
+      return null;
+    }
+    return switch (leaf.toValue()) {
+      case FileArtifactValue file -> file;
+      case ActionExecutionValue action -> action.getAllFileValues().get(input);
+      case null, default -> null;
+    };
   }
 
   private static void addDiscoveredInputToMap(

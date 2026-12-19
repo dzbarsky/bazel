@@ -348,6 +348,12 @@ public final class RewindingTest extends BuildIntegrationTestCase {
   }
 
   @Test
+  public void regeneratedHeadersHaveFreshMetadata() throws Exception {
+    skipIfNotLinux();
+    helper.runRegeneratedHeadersHaveFreshMetadata();
+  }
+
+  @Test
   public void generatedHeaderRewound_lostInActionExecution() throws Exception {
     skipIfNotLinux();
     helper.runGeneratedHeaderRewound_lostInActionExecution_spawnFailed();
