@@ -18,6 +18,7 @@ import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import com.google.common.base.Throwables;
 import com.google.common.hash.HashFunction;
 import com.google.common.hash.HashingOutputStream;
+import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.ExecException;
 import com.google.devtools.build.lib.actions.RunfilesLayout;
 import com.google.devtools.build.lib.actions.RunfilesTree;
@@ -37,10 +38,10 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.util.Arrays;
-import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 /**
@@ -71,69 +72,60 @@ public class RunfilesTreeUpdater {
   }
 
   /** Creates or updates input runfiles trees for a spawn. */
-  public void updateRunfiles(Iterable<RunfilesTree> runfilesTrees)
+  public void updateRunfiles(Iterable<RunfilesTree> trees)
       throws ExecException, IOException, InterruptedException {
-    updateRunfiles(runfilesTrees, /* manifestsRequested= */ false);
-  }
-
-  /** Stages a top-level binary after the run command has built its input manifest. */
-  public void updateRunfilesForRun(RunfilesTree tree)
-      throws ExecException, IOException, InterruptedException {
-    updateRunfiles(List.of(tree), /* manifestsRequested= */ true);
-  }
-
-  private void updateRunfiles(Iterable<RunfilesTree> runfilesTrees, boolean manifestsRequested)
-      throws ExecException, IOException, InterruptedException {
-    for (RunfilesTree tree : runfilesTrees) {
-      PathFragment runfilesDir = tree.getExecPath();
-      if (tree.isBuildRunfileLinks()) {
-        continue;
-      }
-
-      var freshFuture = new CompletableFuture<Void>();
-      CompletableFuture<Void> priorFuture = updatedTrees.putIfAbsent(runfilesDir, freshFuture);
-
-      if (priorFuture == null) {
-        // We are the first attempt; update the runfiles tree and mark the future complete.
-        try {
-          updateRunfilesTree(tree, manifestsRequested);
-          freshFuture.complete(null);
-        } catch (Exception e) {
-          freshFuture.completeExceptionally(e);
-          throw e;
-        }
-      } else {
-        // There was a previous attempt; wait for it to complete.
-        try {
-          priorFuture.join();
-        } catch (CompletionException e) {
-          Throwable cause = e.getCause();
-          if (cause != null) {
-            Throwables.throwIfInstanceOf(cause, ExecException.class);
-            Throwables.throwIfInstanceOf(cause, IOException.class);
-            Throwables.throwIfInstanceOf(cause, InterruptedException.class);
-            Throwables.throwIfUnchecked(cause);
-          }
-          throw new AssertionError("Unexpected exception", e);
-        }
-      }
+    for (RunfilesTree tree : trees) {
+      updateRunfiles(tree, tree.getRunfilesManifest());
     }
   }
 
-  private void updateRunfilesTree(RunfilesTree tree, boolean manifestsRequested)
-      throws IOException, ExecException {
-    Path runfilesDir = execRoot.getRelative(tree.getExecPath());
-    PathFragment inputManifestExecPath = RunfilesSupport.inputManifestExecPath(tree.getExecPath());
-    Path inputManifest = execRoot.getRelative(inputManifestExecPath);
-    boolean hasInputManifest = tree.isBuildRunfileManifests() || manifestsRequested;
-    FileStatus inputManifestStat = hasInputManifest ? inputManifest.statIfFound() : null;
-    if (hasInputManifest && inputManifestStat == null) {
+  /** Stages a tree whose input manifest, if any, is already on disk. */
+  public void updateRunfiles(RunfilesTree tree, @Nullable Artifact manifest)
+      throws ExecException, IOException, InterruptedException {
+    PathFragment runfilesDir = tree.getExecPath();
+    if (tree.isBuildRunfileLinks()) {
       return;
     }
+
+    var freshFuture = new CompletableFuture<Void>();
+    CompletableFuture<Void> priorFuture = updatedTrees.putIfAbsent(runfilesDir, freshFuture);
+
+    if (priorFuture == null) {
+      // We are the first attempt; update the runfiles tree and mark the future complete.
+      try {
+        updateRunfilesTree(tree, manifest);
+        freshFuture.complete(null);
+      } catch (Exception e) {
+        freshFuture.completeExceptionally(e);
+        throw e;
+      }
+    } else {
+      // There was a previous attempt; wait for it to complete.
+      try {
+        priorFuture.join();
+      } catch (CompletionException e) {
+        Throwable cause = e.getCause();
+        if (cause != null) {
+          Throwables.throwIfInstanceOf(cause, ExecException.class);
+          Throwables.throwIfInstanceOf(cause, IOException.class);
+          Throwables.throwIfInstanceOf(cause, InterruptedException.class);
+          Throwables.throwIfUnchecked(cause);
+        }
+        throw new AssertionError("Unexpected exception", e);
+      }
+    }
+  }
+
+  private void updateRunfilesTree(RunfilesTree tree, @Nullable Artifact manifest)
+      throws IOException, ExecException {
+    Path runfilesDir = execRoot.getRelative(tree.getExecPath());
+    PathFragment inputManifestExecPath = manifest == null ? null : manifest.getExecPath();
+    Path inputManifest = manifest == null ? null : execRoot.getRelative(inputManifestExecPath);
+    FileStatus inputManifestStat = inputManifest == null ? null : inputManifest.stat();
     DeterministicWriter snapshot;
-    if (tree.isBuildRunfileManifests()) {
+    if (tree.getRunfilesManifest() != null) {
       snapshot = null;
-    } else if (hasInputManifest) {
+    } else if (inputManifest != null) {
       // 'run' built the input manifest. Save its bytes, since a symlink to it could
       // change when an action updates that manifest without refreshing our tree.
       snapshot =

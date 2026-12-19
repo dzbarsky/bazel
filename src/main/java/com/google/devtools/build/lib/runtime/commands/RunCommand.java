@@ -172,17 +172,17 @@ public class RunCommand implements BlazeCommand {
         documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,
         effectTags = {OptionEffectTag.AFFECTS_OUTPUTS},
         help =
-            "Specifies the set of environment variables available to the target to run."
-                + " Variables can be either specified by name, in which case the value will be"
-                + " taken from the invocation environment, by the <code>name=value</code> pair"
-                + " which sets the value independent of the invocation environment, or by"
-                + " <code>=name</code>, which unsets the variable of that name. This option can"
-                + " be used multiple times; for options given for the same variable, the latest"
-                + " wins, options for different variables accumulate. Note that the executed target"
-                + " will generally see the full environment of the host except for those variables"
-                + " that have been explicitly unset. The string <code>%bazel_workspace%</code> in a value"
-                + " will be replaced with the absolute path of the workspace as printed by"
-                + " <code>bazel info workspace</code>.")
+            "Specifies the set of environment variables available to the target to run. Variables"
+                + " can be either specified by name, in which case the value will be taken from the"
+                + " invocation environment, by the <code>name=value</code> pair which sets the"
+                + " value independent of the invocation environment, or by <code>=name</code>,"
+                + " which unsets the variable of that name. This option can be used multiple times;"
+                + " for options given for the same variable, the latest wins, options for different"
+                + " variables accumulate. Note that the executed target will generally see the full"
+                + " environment of the host except for those variables that have been explicitly"
+                + " unset. The string <code>%bazel_workspace%</code> in a value will be replaced"
+                + " with the absolute path of the workspace as printed by <code>bazel info"
+                + " workspace</code>.")
     public abstract List<EnvVar> getRunEnvironment();
 
     @Option(
@@ -1012,7 +1012,8 @@ public class RunCommand implements BlazeCommand {
     }
 
     try {
-      runfilesTreeUpdater.updateRunfilesForRun(runfilesSupport.getRunfilesTree());
+      runfilesTreeUpdater.updateRunfiles(
+          runfilesSupport.getRunfilesTree(), runfilesSupport.getRunfilesManifestForRun());
     } catch (ExecException | IOException e) {
       throw new RunfilesException(
           "Failed to create runfiles symlinks: " + e.getMessage(),

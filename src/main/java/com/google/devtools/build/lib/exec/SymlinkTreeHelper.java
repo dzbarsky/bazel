@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.exec;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -47,18 +48,19 @@ public final class SymlinkTreeHelper {
   private static final PathFragment MAIN_REPO_DIR_NAME_FRAGMENT =
       PathFragment.create(LabelConstants.MAIN_REPO_DIR_NAME);
 
-  private final Path inputManifest;
+  @Nullable private final Path inputManifest;
   private final Path outputManifest;
   private final Path symlinkTreeRoot;
 
   /**
    * Creates SymlinkTreeHelper instance. Can be used independently of SymlinkTreeAction.
    *
-   * @param inputManifest exec path to the input runfiles manifest
+   * @param inputManifest exec path to the input manifest, absent if generating one locally
    * @param outputManifest path to the output runfiles manifest
    * @param symlinkTreeRoot the root of the symlink tree to be created
    */
-  public SymlinkTreeHelper(Path inputManifest, Path outputManifest, Path symlinkTreeRoot) {
+  public SymlinkTreeHelper(
+      @Nullable Path inputManifest, Path outputManifest, Path symlinkTreeRoot) {
     // Do not indirect paths through overlay filesystems (such as the action filesystem or a
     // snapshotting filesystem), for a few reasons:
     // (1) we always want to create the symlinks on disk, even if the overlay filesystem creates
@@ -70,7 +72,7 @@ public final class SymlinkTreeHelper {
     // (3) Changes made to a file referenced by a symlink tree should be reflected in the symlink
     //     tree without having to rebuild. Therefore, if a snapshotting file system is used, we must
     //     use the underlying non-snapshotting file system instead to create the symlink tree.
-    this.inputManifest = inputManifest.forHostFileSystem();
+    this.inputManifest = inputManifest == null ? null : inputManifest.forHostFileSystem();
     this.outputManifest = outputManifest.forHostFileSystem();
     this.symlinkTreeRoot = symlinkTreeRoot.forHostFileSystem();
   }
@@ -206,7 +208,7 @@ public final class SymlinkTreeHelper {
     // TODO(b/443703909): This should probably be a copy, not a symlink.
     try {
       outputManifest.delete();
-      outputManifest.createSymbolicLink(inputManifest);
+      outputManifest.createSymbolicLink(checkNotNull(inputManifest));
     } catch (IOException e) {
       throw new EnvironmentalExecException(e, Code.SYMLINK_TREE_MANIFEST_LINK_IO_EXCEPTION);
     }

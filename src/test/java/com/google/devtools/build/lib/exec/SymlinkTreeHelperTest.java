@@ -217,7 +217,8 @@ public final class SymlinkTreeHelperTest {
 
   private void updateAndCheckRunfiles(RunfileSymlinksMode mode) throws Exception {
     Artifact target = ActionsTestUtil.createArtifact(outputRoot, "data");
-    Path inputManifest = execRoot.getChild("foo.runfiles_manifest");
+    Artifact manifest = ActionsTestUtil.createArtifact(outputRoot, "foo.runfiles_manifest");
+    Path inputManifest = manifest.getPath();
     FileSystemUtils.writeContent(inputManifest, UTF_8, inputManifestContent());
     var tree =
         new FakeRunfilesTree(
@@ -227,12 +228,12 @@ public final class SymlinkTreeHelperTest {
             mode,
             /* buildRunfileLinks= */ false);
 
-    new RunfilesTreeUpdater(execRoot, new XattrProvider() {})
-        .updateRunfiles(ImmutableList.of(tree));
+    new RunfilesTreeUpdater(execRoot, new XattrProvider() {}).updateRunfiles(tree, manifest);
 
     Path root = execRoot.getChild("foo.runfiles");
     assertThat(root.isDirectory(Symlinks.NOFOLLOW)).isTrue();
-    assertThat(root.getChild("MANIFEST").readSymbolicLink()).isEqualTo(inputManifest.asFragment());
+    assertThat(FileSystemUtils.readContent(root.getChild("MANIFEST"), UTF_8))
+        .isEqualTo(inputManifestContent());
     assertThat(root.getChild("data").exists(Symlinks.NOFOLLOW))
         .isEqualTo(mode == RunfileSymlinksMode.CREATE);
   }

@@ -3968,13 +3968,14 @@ public class RemoteExecutionServiceTest {
       }
 
       @Override
-      public boolean isBuildRunfileLinks() {
-        return false;
+      @Nullable
+      public Artifact getRunfilesManifest() {
+        return null;
       }
 
       @Override
-      public boolean isBuildRunfileManifests() {
-        return true;
+      public boolean isBuildRunfileLinks() {
+        return false;
       }
 
       @Override
