@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -475,6 +476,39 @@ public class CombinedCacheTest {
         .containsExactly(
             DigestUtil.toString(digestUtil.computeAsUtf8("bar")),
             ActionInputHelper.fromPath("external/repo/foo"));
+  }
+
+  @Test
+  public void inputTransferDoesNotOccupySubscriberTraceLane() throws Exception {
+    var client = spy(new InMemoryCacheClient());
+    var missing = SettableFuture.<ImmutableSet<Digest>>create();
+    var uploaded = SettableFuture.<Void>create();
+    doReturn(missing).when(client).findMissingDigests(any(), any());
+    doReturn(uploaded).when(client).uploadBlobImpl(any(), any(), (Blob) any());
+    var cache = newRemoteExecutionCache(client);
+    var tree = merkleTreeComputer.buildForFiles(ImmutableMap.of());
+    var command = Digest.newBuilder().setHash("command").build();
+    var digest = digestUtil.compute(command);
+    var transfer =
+        cache.ensureTreePresent(
+            remoteActionExecutionContext, tree, ImmutableMap.of(digest, command), /* force= */ false);
+
+    var trace =
+        RemoteTrace.record(
+            profiler -> {
+              var result = transfer.work().test();
+              // The subscriber can do unrelated work while transfers are in flight. One phase
+              // ends during that work and the other outlasts it. Neither nests on this stack.
+              try (var scope = profiler.profile("other work")) {
+                missing.set(ImmutableSet.of(digest));
+              }
+              uploaded.set(null);
+              result.assertResult();
+            });
+
+    var subscriber = trace.laneOf("other work");
+    assertThat(trace.laneOf("findMissingDigests")).isNotEqualTo(subscriber);
+    assertThat(trace.laneOf("upload")).isNotEqualTo(subscriber);
   }
 
   @Test
