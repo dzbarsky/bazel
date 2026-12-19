@@ -31,7 +31,15 @@ public interface Connection extends Closeable {
   <ReqT, RespT> ClientCall<ReqT, RespT> call(
       MethodDescriptor<ReqT, RespT> method, CallOptions options);
 
-  /** Releases any resources held by the {@link Connection}. */
+  /**
+   * Releases a connection whose creation raced with pool shutdown. Must not wait for the
+   * transport to terminate. The caller may be delivering an RPC response on that same transport.
+   */
+  void discard();
+
+  /** Releases any resources held by the connection. May wait for termination. */
   @Override
-  void close() throws IOException;
+  default void close() throws IOException {
+    discard();
+  }
 }

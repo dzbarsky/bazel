@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.remote.grpc;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.io.Closer;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
 import io.grpc.CallOptions;
 import io.grpc.ClientCall;
@@ -27,12 +28,12 @@ import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.core.SingleObserver;
 import io.reactivex.rxjava3.disposables.Disposable;
 import io.reactivex.rxjava3.disposables.SerialDisposable;
-import io.reactivex.rxjava3.functions.Action;
+import io.reactivex.rxjava3.observers.DisposableSingleObserver;
 import io.reactivex.rxjava3.subjects.AsyncSubject;
+import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
@@ -54,10 +55,50 @@ public class SharedConnectionFactory implements ConnectionPool {
 
   @Nullable
   @GuardedBy("this")
-  private AsyncSubject<Connection> connectionAsyncSubject = null;
+  private Single<Connection> current;
 
-  private final AtomicReference<Disposable> connectionCreationDisposable =
-      new AtomicReference<>(null);
+  @Nullable
+  @GuardedBy("this")
+  private ConnectionAttempt pending;
+
+  @Nullable // Detached at close.
+  @GuardedBy("this")
+  private Closer ownedConnections = Closer.create();
+
+  /**
+   * Publishes the outcome to borrowers only after the pool has taken ownership. A borrower can
+   * cancel at any time, including from inside the callback that delivers the connection.
+   */
+  private final class ConnectionAttempt extends DisposableSingleObserver<Connection>
+      implements Closeable {
+    // Unlike SingleSubject, AsyncSubject skips delivery to an already disposed borrower.
+    private final AsyncSubject<Connection> result = AsyncSubject.create();
+    private final Single<Connection> shared = Single.fromObservable(result);
+
+    @Override
+    public void onSuccess(Connection connection) {
+      if (finishCreation(this, connection)) {
+        result.onNext(connection);
+        result.onComplete();
+      } else {
+        // close() won the race after the factory committed to delivering this connection.
+        connection.discard();
+      }
+    }
+
+    @Override
+    public void onError(Throwable error) {
+      if (finishCreation(this, /* connection= */ null)) {
+        result.onError(error);
+      }
+    }
+
+    @Override
+    public void close() {
+      dispose();
+      result.onError(new IllegalStateException("closed"));
+    }
+  }
 
   public SharedConnectionFactory(ConnectionFactory factory, int maxConcurrency) {
     this(factory, maxConcurrency, SharedConnectionFactory::isFatalError);
@@ -78,45 +119,59 @@ public class SharedConnectionFactory implements ConnectionPool {
 
   @Override
   public void close() throws IOException {
-    tokenBucket.close();
-
-    Disposable d = connectionCreationDisposable.getAndSet(null);
-    if (d != null && !d.isDisposed()) {
-      d.dispose();
-    }
-
+    Closer toClose;
     synchronized (this) {
-      if (connectionAsyncSubject != null) {
-        Connection connection = connectionAsyncSubject.getValue();
-        if (connection != null) {
-          connection.close();
-        }
-
-        // If it still has observers, it means the subject hasn't completed. Complete it now.
-        if (connectionAsyncSubject.hasObservers()) {
-          connectionAsyncSubject.onError(new IllegalStateException("closed"));
-        }
+      toClose = ownedConnections;
+      if (toClose == null) {
+        return;
       }
+      toClose.register(pending);
+      pending = null;
+      current = null;
+      ownedConnections = null;
+    }
+    try (toClose) {
+      tokenBucket.close();
     }
   }
 
-  private AsyncSubject<Connection> createUnderlyingConnectionIfNot() {
+  private Single<Connection> acquireConnection() {
+    ConnectionAttempt creation;
     synchronized (this) {
-      if (connectionAsyncSubject == null || connectionAsyncSubject.hasThrowable()) {
-        connectionAsyncSubject =
-            factory
-                .create()
-                .doOnSubscribe(connectionCreationDisposable::set)
-                .toObservable()
-                .subscribeWith(AsyncSubject.create());
+      if (ownedConnections == null) {
+        return Single.error(new IllegalStateException("closed"));
       }
-
-      return connectionAsyncSubject;
+      if (current != null) {
+        return current;
+      }
+      creation = new ConnectionAttempt();
+      pending = creation;
+      current = creation.shared;
     }
+    // close() can dispose this observer even while the factory is still creating the channel.
+    Single.defer(factory::create).subscribe(creation);
+    return creation.shared;
   }
 
-  private Single<? extends Connection> acquireConnection() {
-    return Single.fromObservable(createUnderlyingConnectionIfNot());
+  private synchronized boolean finishCreation(
+      ConnectionAttempt creation, @Nullable Connection connection) {
+    if (creation != pending) {
+      return false;
+    }
+    pending = null;
+    if (connection == null) {
+      current = null;
+    } else {
+      ownedConnections.register(connection);
+    }
+    return true;
+  }
+
+  private synchronized void retire(Single<Connection> failed) {
+    if (current == failed) {
+      // Other borrowers can still have RPCs in flight. Let the pool close this connection.
+      current = null;
+    }
   }
 
   /**
@@ -195,7 +250,8 @@ public class SharedConnectionFactory implements ConnectionPool {
   }
 
   private Single<SharedConnection> createWithToken(int token) {
-    return acquireConnection()
+    var shared = acquireConnection();
+    return shared
         .doOnError(ignored -> tokenBucket.addToken(token))
         .doOnDispose(() -> tokenBucket.addToken(token))
         .map(
@@ -204,11 +260,7 @@ public class SharedConnectionFactory implements ConnectionPool {
                     conn,
                     /* onClose= */ () -> tokenBucket.addToken(token),
                     fatalErrorPredicate,
-                    /* onFatalError= */ () -> {
-                      synchronized (this) {
-                        connectionAsyncSubject = null;
-                      }
-                    }));
+                    /* onFatalError= */ () -> retire(shared)));
   }
 
   /** Returns current number of available connections. */
@@ -219,13 +271,13 @@ public class SharedConnectionFactory implements ConnectionPool {
   /** A {@link Connection} which wraps an underlying connection and is shared between consumers. */
   public static class SharedConnection implements Connection {
     private final Connection connection;
-    private final Action onClose;
+    private final Runnable onClose;
     private final Predicate<Throwable> fatalErrorPredicate;
     private final Runnable onFatalError;
 
     public SharedConnection(
         Connection connection,
-        Action onClose,
+        Runnable onClose,
         Predicate<Throwable> fatalErrorPredicate,
         Runnable onFatalError) {
       this.connection = connection;
@@ -256,12 +308,8 @@ public class SharedConnectionFactory implements ConnectionPool {
     }
 
     @Override
-    public void close() throws IOException {
-      try {
-        onClose.run();
-      } catch (Throwable t) {
-        throw new IOException(t);
-      }
+    public void discard() {
+      onClose.run();
     }
 
     /** Returns the underlying connection this shared connection built on */

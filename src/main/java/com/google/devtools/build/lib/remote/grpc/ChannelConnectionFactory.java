@@ -45,14 +45,17 @@ public interface ChannelConnectionFactory extends ConnectionFactory {
     }
 
     @Override
+    public void discard() {
+      // shutdown() can leave the channel open after a GO_AWAY frame (b/183340374).
+      channel.shutdownNow();
+    }
+
+    @Override
     public void close() throws IOException {
       // Finish closing before restoring cancellation, including interrupts received while waiting.
       boolean wasInterrupted = Thread.interrupted();
-      // There is a bug (b/183340374) in gRPC that client doesn't try to close connections with
-      // shutdown() if the channel received GO_AWAY frames. Using shutdownNow() here as a
-      // workaround.
       try {
-        channel.shutdownNow();
+        discard();
         while (true) {
           try {
             channel.awaitTermination(Integer.MAX_VALUE, SECONDS);
