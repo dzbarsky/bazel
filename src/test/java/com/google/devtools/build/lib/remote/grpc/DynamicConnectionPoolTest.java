@@ -15,6 +15,8 @@ package com.google.devtools.build.lib.remote.grpc;
 
 import static com.google.common.truth.Truth.assertThat;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.junit.Assert.assertThrows;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -217,6 +219,56 @@ public class DynamicConnectionPoolTest {
     pool.close();
 
     verify(connection0, times(1)).close();
+  }
+
+  @Test
+  public void closeCancelsSetupEvenWhileFactoryIsSubscribing() throws Exception {
+    var started = new CountDownLatch(1);
+    var cancelled = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    when(connectionFactory.create())
+        .thenAnswer(
+            ignored ->
+                Single.create(
+                    emitter -> {
+                      emitter.setCancellable(cancelled::countDown);
+                      started.countDown();
+                      release.await();
+                    }));
+    var pool = new DynamicConnectionPool(connectionFactory, 1);
+    try (var executor = Executors.newFixedThreadPool(2)) {
+      var subscriber = executor.submit(() -> pool.create().test());
+      try {
+        assertThat(started.await(10, SECONDS)).isTrue();
+        var close =
+            executor.submit(
+                () -> {
+                  pool.close();
+                  return null;
+                });
+
+        close.get(10, SECONDS);
+        assertThat(cancelled.getCount()).isEqualTo(0);
+      } finally {
+        release.countDown();
+      }
+      subscriber.get().assertError(IllegalStateException.class);
+    }
+  }
+
+  @Test
+  public void closePool_releasesEveryConnectionEvenIfOneCloseFails() throws IOException {
+    var pool = new DynamicConnectionPool(connectionFactory, 1);
+    pool.create().test().assertComplete();
+    pool.create().test().assertComplete();
+    doThrow(new IOException()).when(connection0).close();
+    doThrow(new IOException()).when(connection1).close();
+
+    IOException failure = assertThrows(IOException.class, pool::close);
+
+    verify(connection0).close();
+    verify(connection1).close();
+    assertThat(failure.getSuppressed()).hasLength(1);
   }
 
   @Test

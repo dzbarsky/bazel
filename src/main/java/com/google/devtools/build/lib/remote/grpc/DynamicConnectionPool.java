@@ -13,11 +13,12 @@
 // limitations under the License.
 package com.google.devtools.build.lib.remote.grpc;
 
+import com.google.common.io.Closer;
 import com.google.devtools.build.lib.remote.grpc.SharedConnectionFactory.SharedConnection;
 import io.reactivex.rxjava3.core.Single;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.concurrent.atomic.AtomicBoolean;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
 
 /**
@@ -31,10 +32,10 @@ public class DynamicConnectionPool implements ConnectionPool {
   private final ConnectionFactory connectionFactory;
   private final int maxConcurrencyPerConnection;
   private final int maxConnections;
-  private final AtomicBoolean closed = new AtomicBoolean(false);
 
+  @Nullable // Detached at close.
   @GuardedBy("this")
-  private final ArrayList<SharedConnectionFactory> factories;
+  private ArrayList<SharedConnectionFactory> factories;
 
   @GuardedBy("this")
   private int indexTicker = 0;
@@ -52,18 +53,18 @@ public class DynamicConnectionPool implements ConnectionPool {
     this.factories = new ArrayList<>();
   }
 
-  public boolean isClosed() {
-    return closed.get();
+  public synchronized boolean isClosed() {
+    return factories == null;
   }
 
   @Override
   public void close() throws IOException {
-    if (closed.compareAndSet(false, true)) {
+    try (Closer closer = Closer.create()) {
       synchronized (this) {
-        for (SharedConnectionFactory factory : factories) {
-          factory.close();
+        if (factories != null) {
+          factories.forEach(closer::register);
+          factories = null;
         }
-        factories.clear();
       }
     }
   }
@@ -83,11 +84,10 @@ public class DynamicConnectionPool implements ConnectionPool {
    * will create a new {@link SharedConnectionFactory}.
    */
   private Single<SharedConnection> createConnection() {
-    if (closed.get()) {
-      throw new IllegalStateException("closed");
-    }
-
     synchronized (this) {
+      if (factories == null) {
+        throw new IllegalStateException("closed");
+      }
       for (int times = 0; times < factories.size(); ++times) {
         Single<SharedConnection> connection = nextFactory().tryCreate();
         if (connection != null) {

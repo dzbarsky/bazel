@@ -14,9 +14,11 @@
 package com.google.devtools.build.lib.remote.grpc;
 
 import static com.google.common.truth.Truth.assertThat;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -134,6 +136,7 @@ public class SharedConnectionFactoryTest {
             TestObserver<SharedConnection> observer = factory.create().test();
 
             observer
+                .awaitDone(10, SECONDS)
                 .assertNoErrors()
                 .assertValue(conn -> conn.getUnderlyingConnection() == connection)
                 .assertComplete();
@@ -166,6 +169,7 @@ public class SharedConnectionFactoryTest {
   @SuppressWarnings({"unchecked", "CannotMockFinalClass"})
   @Test
   public void create_belowMaxConcurrency_fatalErrorPreventsReuse() throws IOException {
+    AtomicInteger brokenConnectionCloses = new AtomicInteger();
     Connection brokenConnection =
         new Connection() {
           @Override
@@ -184,7 +188,9 @@ public class SharedConnectionFactoryTest {
           }
 
           @Override
-          public void close() {}
+          public void discard() {
+            brokenConnectionCloses.incrementAndGet();
+          }
         };
     Connection newConnection = mock(Connection.class);
     Queue<Connection> connectionsToCreate =
@@ -214,23 +220,33 @@ public class SharedConnectionFactoryTest {
             return null;
           }
         };
-    try (Connection firstConnection = observer1.values().getFirst()) {
-      var call =
-          firstConnection.call(
-              MethodDescriptor.newBuilder(nullMarshaller, nullMarshaller)
-                  .setType(MethodDescriptor.MethodType.CLIENT_STREAMING)
-                  .setFullMethodName("testMethod")
-                  .build(),
-              CallOptions.DEFAULT);
-      ClientCall.Listener<byte[]> listener = new ClientCall.Listener<>() {};
-      call.start(listener, new Metadata());
-      listener.onClose(Status.fromThrowable(new FatalIOException()), new Metadata());
-    }
+    var method =
+        MethodDescriptor.newBuilder(nullMarshaller, nullMarshaller)
+            .setType(MethodDescriptor.MethodType.CLIENT_STREAMING)
+            .setFullMethodName("testMethod")
+            .build();
 
-    // Validate that the connection is not reused.
-    TestObserver<SharedConnection> observer2 = factory.create().test();
-    observer2.assertValue(conn -> conn.getUnderlyingConnection() == newConnection).assertComplete();
-    assertThat(factory.numAvailableConnections()).isEqualTo(1);
+    try (var otherBorrower = factory.create().blockingGet()) {
+      try (var first = observer1.values().getFirst()) {
+        first
+            .call(method, CallOptions.DEFAULT)
+            .start(new ClientCall.Listener<>() {}, new Metadata());
+      }
+      try (var replacement = factory.create().blockingGet()) {
+        assertThat(replacement.getUnderlyingConnection()).isSameInstanceAs(newConnection);
+      }
+
+      // A late failure on the old connection must not evict its healthy replacement.
+      otherBorrower
+          .call(method, CallOptions.DEFAULT)
+          .start(new ClientCall.Listener<>() {}, new Metadata());
+      try (var next = factory.create().blockingGet()) {
+        assertThat(next.getUnderlyingConnection()).isSameInstanceAs(newConnection);
+      }
+    }
+    factory.close();
+    assertThat(brokenConnectionCloses.get()).isEqualTo(1);
+    verify(newConnection).close();
   }
 
   @Test
@@ -416,6 +432,32 @@ public class SharedConnectionFactoryTest {
     observer
         .assertError(IllegalStateException.class)
         .assertError(e -> e.getMessage().contains("closed"));
+  }
+
+  @Test
+  public void permitReservedBeforeCloseCannotStartCreationAfterClose() throws IOException {
+    var factory = new SharedConnectionFactory(connectionFactory, 1);
+    var reserved = factory.tryCreate();
+
+    factory.close();
+
+    reserved.test().assertError(IllegalStateException.class);
+    verify(connectionFactory, never()).create();
+  }
+
+  @Test
+  public void connectionWhoseDeliveryRacesWithCloseIsDiscarded() {
+    var pending = SingleSubject.<Connection>create();
+    var factory = new SharedConnectionFactory(connectionFactory, 1);
+    // Close after the producer commits to delivering the connection, before the pool receives it.
+    when(connectionFactory.create())
+        .thenAnswer(ignored -> pending.doOnSuccess(conn -> factory.close()));
+    var subscriber = factory.create().test();
+
+    pending.onSuccess(connection);
+
+    subscriber.assertError(IllegalStateException.class);
+    verify(connection).discard();
   }
 
   @Test
