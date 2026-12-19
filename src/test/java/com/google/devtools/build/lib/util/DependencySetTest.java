@@ -69,6 +69,18 @@ public class DependencySetTest {
   }
 
   @Test
+  public void dotDParser_literalRunsNextToEscapes() throws IOException {
+    String content = "dir/out.o : dir/caf\u00e9\\ header.h dir/$one$$two\\\r\n/three.h\n";
+    DependencySet result = newDependencySet().process(content.getBytes(ISO_8859_1));
+
+    assertThat(result.getOutputFileName()).isEqualTo("dir/out.o");
+    assertThat(result.getDependencies())
+        .containsExactly(
+            PathFragment.create("dir/caf\u00e9 header.h"), PathFragment.create("dir/$one$two/three.h"))
+        .inOrder();
+  }
+
+  @Test
   public void dotDParser_simple() throws Exception {
     PathFragment file1 = PathFragment.create("/usr/local/blah/blah/genhello/hello.cc");
     PathFragment file2 = PathFragment.create("/usr/local/blah/blah/genhello/hello.h");
