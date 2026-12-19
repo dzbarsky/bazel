@@ -201,6 +201,7 @@ public class NestedSetFingerprintCache {
     }
     // TODO(b/112460990): Use the value from DigestHashFunction.getDefault(), but check for
     // contention.
-    return new DigestMap(DigestHashFunction.SHA256, 1024);
+    // Each map_fn gets its own table, and many see only a handful of nested sets.
+    return new DigestMap(DigestHashFunction.SHA256, /* initialSize= */ 64);
   }
 }
