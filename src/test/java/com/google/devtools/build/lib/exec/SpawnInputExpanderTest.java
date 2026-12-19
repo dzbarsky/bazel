@@ -75,7 +75,7 @@ public final class SpawnInputExpanderTest {
         AnalysisTestUtil.createRunfilesTree(PathFragment.create("runfiles"), runfiles);
 
     expander.addSingleRunfilesTreeToInputs(
-        runfilesTree, inputMap, new FakeActionInputFileCache(), PathMapper.NOOP);
+        runfilesTree, inputMap::put, new FakeActionInputFileCache(), PathMapper.NOOP);
 
     assertThat(inputMap)
         .containsExactly(
@@ -95,7 +95,7 @@ public final class SpawnInputExpanderTest {
     FakeActionInputFileCache fakeActionInputFileCache = new FakeActionInputFileCache();
     fakeActionInputFileCache.putFileset(fileset, filesetOutputTree);
     expander.addSingleRunfilesTreeToInputs(
-        runfilesTree, inputMap, fakeActionInputFileCache, PathMapper.NOOP);
+        runfilesTree, inputMap::put, fakeActionInputFileCache, PathMapper.NOOP);
 
     assertThat(inputMap)
         .containsExactly(
@@ -114,7 +114,7 @@ public final class SpawnInputExpanderTest {
         AnalysisTestUtil.createRunfilesTree(PathFragment.create("runfiles"), runfiles);
 
     expander.addSingleRunfilesTreeToInputs(
-        runfilesTree, inputMap, new FakeActionInputFileCache(), PathMapper.NOOP);
+        runfilesTree, inputMap::put, new FakeActionInputFileCache(), PathMapper.NOOP);
     assertThat(inputMap)
         .containsExactly(
             PathFragment.create("runfiles/" + MAIN_REPO_DIR_NAME + "/dir/file"), artifact);
@@ -136,7 +136,7 @@ public final class SpawnInputExpanderTest {
         AnalysisTestUtil.createRunfilesTree(PathFragment.create("runfiles"), runfiles);
 
     expander.addSingleRunfilesTreeToInputs(
-        runfilesTree, inputMap, new FakeActionInputFileCache(), PathMapper.NOOP);
+        runfilesTree, inputMap::put, new FakeActionInputFileCache(), PathMapper.NOOP);
     assertThat(inputMap)
         .containsExactly(
             PathFragment.create("runfiles/" + MAIN_REPO_DIR_NAME + "/dir/file"), artifact1,
@@ -161,7 +161,7 @@ public final class SpawnInputExpanderTest {
 
     expander.addSingleRunfilesTreeToInputs(
         runfilesTree,
-        inputMap,
+        inputMap::put,
         new FakeActionInputFileCache(),
         execPath -> PathFragment.create(execPath.getPathString().replace("k8-opt/", "")));
 
@@ -190,7 +190,7 @@ public final class SpawnInputExpanderTest {
 
     expander.addSingleRunfilesTreeToInputs(
         runfilesTree,
-        inputMap,
+        inputMap::put,
         new FakeActionInputFileCache(),
         execPath -> PathFragment.create(execPath.getPathString().replace("k8-opt/", "")));
 
@@ -215,7 +215,7 @@ public final class SpawnInputExpanderTest {
 
     expander.addSingleRunfilesTreeToInputs(
         runfilesTree,
-        inputMap,
+        inputMap::put,
         new FakeActionInputFileCache(),
         // Embed the mapped path's basename into the config segment to verify that pathMapper.map
         // is called on the full overridden runfiles path rather than stripping a suffix.
@@ -244,7 +244,7 @@ public final class SpawnInputExpanderTest {
 
     expander.addSingleRunfilesTreeToInputs(
         runfilesTree,
-        inputMap,
+        inputMap::put,
         new FakeActionInputFileCache(),
         execPath -> PathFragment.create(execPath.getPathString().replace("k8-opt/", "")));
 
@@ -265,7 +265,7 @@ public final class SpawnInputExpanderTest {
         AnalysisTestUtil.createRunfilesTree(PathFragment.create("runfiles"), runfiles);
 
     expander.addSingleRunfilesTreeToInputs(
-        runfilesTree, inputMap, new FakeActionInputFileCache(), PathMapper.NOOP);
+        runfilesTree, inputMap::put, new FakeActionInputFileCache(), PathMapper.NOOP);
 
     assertThat(inputMap)
         .containsExactly(
@@ -284,7 +284,7 @@ public final class SpawnInputExpanderTest {
         AnalysisTestUtil.createRunfilesTree(PathFragment.create("runfiles"), runfiles);
 
     expander.addSingleRunfilesTreeToInputs(
-        runfilesTree, inputMap, new FakeActionInputFileCache(), PathMapper.NOOP);
+        runfilesTree, inputMap::put, new FakeActionInputFileCache(), PathMapper.NOOP);
 
     assertThat(inputMap)
         .containsExactly(
@@ -318,12 +318,45 @@ public final class SpawnInputExpanderTest {
         AnalysisTestUtil.createRunfilesTree(PathFragment.create("runfiles"), runfiles);
 
     expander.addSingleRunfilesTreeToInputs(
-        runfilesTree, inputMap, fakeActionInputFileCache, PathMapper.NOOP);
+        runfilesTree, inputMap::put, fakeActionInputFileCache, PathMapper.NOOP);
 
     assertThat(inputMap)
         .containsExactly(
             PathFragment.create("runfiles/" + MAIN_REPO_DIR_NAME + "/treeArtifact/file1"), file1,
             PathFragment.create("runfiles/" + MAIN_REPO_DIR_NAME + "/treeArtifact/file2"), file2);
+  }
+
+  @Test
+  public void prefetchAndStagingUseLastInputAtEachPath() throws Exception {
+    var inputs = new PrefetchInputs();
+    var a = createTreeArtifact("a");
+    var b = createTreeArtifact("b");
+    var ax = TreeFileArtifact.createTreeOutput(a, "lib/x");
+    var ay = TreeFileArtifact.createTreeOutput(a, "lib/y");
+    var bx = TreeFileArtifact.createTreeOutput(b, "x");
+    FileSystemUtils.writeContentAsLatin1(bx.getPath(), "x");
+    var md = FileArtifactValue.createForTesting(bx);
+    var outer = TreeArtifactValue.newBuilder(a).putChild(ax, md).putChild(ay, md).build();
+    var inner = TreeArtifactValue.newBuilder(b).putChild(bx, md).build();
+    var dir = PathFragment.create("runfiles");
+    var lib = dir.getRelative("lib");
+    var x = lib.getRelative("x");
+    var y = lib.getRelative("y");
+    var alias = PathFragment.create("alias");
+    var aliasX = alias.getRelative("x");
+
+    inputs.putTree(alias, inner);
+    assertThat(inputs.values()).containsExactly(bx);
+    inputs.putTree(dir, outer);
+    inputs.putTree(lib, inner);
+    assertThat(inputs.values()).containsExactly(bx, bx, ay);
+
+    inputs.put(aliasX, ay);
+    inputs.putTree(dir, outer);
+    inputs.putTree(alias, inner);
+    inputs.put(y, ax);
+    assertThat(inputs.values()).containsExactly(bx, ax, ax);
+    assertThat(inputs.expanded()).containsExactly(aliasX, bx, x, ax, y, ax).inOrder();
   }
 
   @Test
@@ -366,7 +399,7 @@ public final class SpawnInputExpanderTest {
         };
 
     expander.addSingleRunfilesTreeToInputs(
-        runfilesTree, inputMap, fakeActionInputFileCache, pathMapper);
+        runfilesTree, inputMap::put, fakeActionInputFileCache, pathMapper);
 
     assertThat(inputMap)
         .containsExactly(
@@ -400,7 +433,7 @@ public final class SpawnInputExpanderTest {
 
     expander = new SpawnInputExpander(/* expandArchivedTreeArtifacts= */ false);
     expander.addSingleRunfilesTreeToInputs(
-        runfilesTree, inputMap, fakeActionInputFileCache, PathMapper.NOOP);
+        runfilesTree, inputMap::put, fakeActionInputFileCache, PathMapper.NOOP);
 
     assertThat(inputMap)
         .containsExactly(
@@ -430,7 +463,7 @@ public final class SpawnInputExpanderTest {
         AnalysisTestUtil.createRunfilesTree(PathFragment.create("runfiles"), runfiles);
 
     expander.addSingleRunfilesTreeToInputs(
-        runfilesTree, inputMap, fakeActionInputFileCache, PathMapper.NOOP);
+        runfilesTree, inputMap::put, fakeActionInputFileCache, PathMapper.NOOP);
 
     assertThat(inputMap)
         .containsExactly(
@@ -498,7 +531,7 @@ public final class SpawnInputExpanderTest {
     ImmutableMap<Artifact, FilesetOutputTree> filesetMappings =
         ImmutableMap.of(createFileset("out"), FilesetOutputTree.EMPTY);
 
-    SpawnInputExpander.addFilesetManifests(filesetMappings, inputMap);
+    SpawnInputExpander.addFilesetManifests(filesetMappings, inputMap::put);
 
     assertThat(inputMap).isEmpty();
   }
@@ -514,7 +547,7 @@ public final class SpawnInputExpanderTest {
             FilesetOutputTree.create(
                 ImmutableList.of(link1, link2), /* treeArtifacts= */ ImmutableMap.of()));
 
-    SpawnInputExpander.addFilesetManifests(filesetMappings, inputMap);
+    SpawnInputExpander.addFilesetManifests(filesetMappings, inputMap::put);
 
     assertThat(inputMap)
         .containsExactly(
