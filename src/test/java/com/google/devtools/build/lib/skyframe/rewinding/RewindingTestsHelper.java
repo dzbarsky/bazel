@@ -3023,9 +3023,17 @@ public class RewindingTestsHelper {
             outs = ["gen.h"] + ["header%d.h" % i for i in range(128)],
             cmd = "touch $(OUTS)",
         )
-        cc_library(name = "reader", srcs = ["consumes.cc"], hdrs = [":gen"])
+        cc_library(name = "headers", hdrs = [":gen"])
+        cc_library(name = "early", srcs = ["early.cc"], deps = [":headers"])
+        genrule(
+            name = "trigger",
+            srcs = ["gen.h", ":early"],
+            outs = ["late.cc"],
+            cmd = "touch $@",
+        )
+        cc_library(name = "reader", srcs = ["late.cc"], deps = [":headers"])
         """);
-    testCase.write("genheader/consumes.cc", "#include \"genheader/gen.h\"");
+    testCase.write("genheader/early.cc", "#include \"genheader/gen.h\"");
     testCase.addOptions("--features=-cc_include_scanning");
 
     // This producer intentionally generates different contents after a rewind.
@@ -3048,16 +3056,23 @@ public class RewindingTestsHelper {
     addSpawnShim("Executing genrule //genheader:gen", producer);
     addSpawnShim("Executing genrule //genheader:gen", producer);
 
-    // Keep the old tables reachable so garbage collection can't hide stale cache reuse.
+    // The trigger runs between the two compiles and loses their shared header. Its rewind
+    // leaves the compiles' scheduling group done. Keep the first provider alive so a stale
+    // index would still be reachable by the second compile.
     var before = new AtomicReference<InputMetadataProvider>();
     addSpawnShim(
-        "Compiling genheader/consumes.cc",
+        "Compiling genheader/early.cc",
         (spawn, context) -> {
           before.set(context.getInputMetadataProvider());
+          return ExecResult.delegate();
+        });
+    addSpawnShim(
+        "Executing genrule //genheader:trigger",
+        (spawn, context) -> {
           return createLostInputsExecException(context, getGeneratedHeaderRewoundLostInput(spawn));
         });
     addSpawnShim(
-        "Compiling genheader/consumes.cc",
+        "Compiling genheader/late.cc",
         (spawn, context) -> {
           var input = getGeneratedHeaderRewoundLostInput(spawn);
           byte[] digest = context.getInputMetadataProvider().getInputMetadata(input).getDigest();

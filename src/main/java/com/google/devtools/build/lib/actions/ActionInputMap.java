@@ -170,23 +170,15 @@ public final class ActionInputMap
       // Share only when individual insertion would cost substantial private table growth.
       long threshold = 2L * dest.keys.length;
       var index = cache.get(key);
-      List<Artifact> files = null;
-      if (index == null) {
-        files = key.expandToArtifacts();
-        if (files.size() <= threshold) {
-          return files;
-        }
-        index = indexFiles(files, lookup);
-        if (index == null) {
-          return files;
-        }
-        var winner = cache.putIfAbsent(key, index);
-        if (winner != null) {
-          index = winner;
-        }
+      var files = index == null ? key.expandToArtifacts() : null;
+      if (files != null && files.size() > threshold) {
+        index = cache.computeIfAbsent(key, unused -> indexFiles(files, lookup));
       }
       // Discarding the cache during lookup also revokes any unpublished result.
-      if (index.size > threshold && dest.preservesPrivateEntries(index) && cache == tables) {
+      if (index != null
+          && index.size > threshold
+          && dest.preservesPrivateEntries(index)
+          && cache == tables) {
         dest.sharedFiles = index;
         return ImmutableList.of();
       }

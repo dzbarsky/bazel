@@ -784,7 +784,10 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
 
     unnecessaryTemporaryStateDropperReceiver.onEvaluationStarted(stateCache::dropEvictable);
     try (SilentCloseable c =
-        Profiler.instance().profile(ProfilerTask.SKYFRAME_EVAL, "Parallel Evaluator evaluation")) {
+            Profiler.instance()
+                .profile(ProfilerTask.SKYFRAME_EVAL, "Parallel Evaluator evaluation");
+        var scope = unnecessaryTemporaryStateDropperReceiver.shareWhileDoneValuesStable()) {
+      doneValueScope = scope;
       return doMutatingEvaluation(skyKeySet, doneBeforeEvaluation, orderedResultThreads);
     } finally {
       try {

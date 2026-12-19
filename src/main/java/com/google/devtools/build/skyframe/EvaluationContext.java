@@ -18,6 +18,7 @@ import com.google.common.base.Preconditions;
 import com.google.devtools.build.lib.concurrent.QuiescingExecutor;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
+import com.google.devtools.build.lib.profiler.SilentCloseable;
 import com.google.devtools.build.skyframe.WalkableGraph.WalkableGraphFactory;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.util.Optional;
@@ -119,6 +120,16 @@ public class EvaluationContext {
         };
 
     void onEvaluationStarted(UnnecessaryTemporaryStateDropper dropper);
+
+    /**
+     * Opens a scope in which done values can be shared without rechecking their nodes.
+     *
+     * <p>The evaluator closes it before processing any {@link SkyFunction.Reset} and when
+     * evaluation ends. The scope must be safe to close repeatedly and from concurrent workers.
+     */
+    default SilentCloseable shareWhileDoneValuesStable() {
+      return () -> {};
+    }
 
     void onEvaluationFinished();
   }

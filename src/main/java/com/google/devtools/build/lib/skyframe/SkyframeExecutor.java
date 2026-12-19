@@ -2197,7 +2197,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
               .setExecutionPhase()
               .build();
       inExecutionPhaseEvaluation = true;
-      return evaluateExecutionKeys(
+      return memoizingEvaluator.evaluate(
           Iterables.concat(targetKeys, aspectKeys, testKeys, Artifact.keys(artifactsToBuild)),
           evaluationContext);
     } finally {
@@ -2819,15 +2819,10 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
             .setEventHandler(eventHandler)
             .setMergingSkyframeAnalysisExecutionPhases(true)
             .build();
-    return evaluateExecutionKeys(
+    return memoizingEvaluator.evaluate(
         Iterables.concat(
             buildDriverCTKeys, buildDriverAspectKeys, Artifact.keys(workspaceStatusArtifacts)),
         evaluationContext);
-  }
-
-  EvaluationResult<SkyValue> evaluateExecutionKeys(
-      Iterable<? extends SkyKey> roots, EvaluationContext context) throws InterruptedException {
-    return memoizingEvaluator.evaluate(roots, context);
   }
 
   /** Called after a single Skyframe evaluation that involves action execution. */
@@ -4703,6 +4698,12 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
         @Override
         public void onEvaluationStarted(UnnecessaryTemporaryStateDropper dropper) {
           SkyframeExecutor.this.dropper = dropper;
+        }
+
+        @Override
+        public SilentCloseable shareWhileDoneValuesStable() {
+          skyframeActionExecutor.schedulingFiles.enable();
+          return skyframeActionExecutor.schedulingFiles::discard;
         }
 
         @Override

@@ -92,7 +92,6 @@ import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.build.skyframe.DelegatingGraphInconsistencyReceiver;
 import com.google.devtools.build.skyframe.EmittedEventState;
 import com.google.devtools.build.skyframe.EvaluationContext;
-import com.google.devtools.build.skyframe.EvaluationResult;
 import com.google.devtools.build.skyframe.EventFilter;
 import com.google.devtools.build.skyframe.GraphInconsistencyReceiver;
 import com.google.devtools.build.skyframe.InMemoryMemoizingEvaluator;
@@ -110,7 +109,6 @@ import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.errorprone.annotations.ForOverride;
 import java.io.IOException;
 import java.io.PrintStream;
-import java.lang.ref.WeakReference;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
@@ -160,9 +158,6 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
   // recreating the evaluator.
   protected final DelegatingGraphInconsistencyReceiver inconsistencyReceiver =
       new DelegatingGraphInconsistencyReceiver(GraphInconsistencyReceiver.THROWING);
-  // Subclasses can return a different evaluator from createEvaluator. Share only when the
-  // installed evaluator is the one that notifies us before rewinding.
-  private WeakReference<MemoizingEvaluator> evaluatorForSharing = new WeakReference<>(null);
 
   protected SequencedSkyframeExecutor(
       Consumer<SkyframeExecutor> skyframeExecutorConsumerOnInit,
@@ -222,40 +217,19 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
   }
 
   @Override
-  EvaluationResult<SkyValue> evaluateExecutionKeys(
-      Iterable<? extends SkyKey> roots, EvaluationContext context) throws InterruptedException {
-    if (!evaluatorForSharing.refersTo(memoizingEvaluator)) {
-      return super.evaluateExecutionKeys(roots, context);
-    }
-    skyframeActionExecutor.schedulingFiles.enable();
-    try {
-      return super.evaluateExecutionKeys(roots, context);
-    } finally {
-      skyframeActionExecutor.schedulingFiles.discard();
-    }
-  }
-
-  @Override
   protected MemoizingEvaluator createEvaluator(
       ImmutableMap<SkyFunctionName, SkyFunction> skyFunctions,
       SkyframeProgressReceiver progressReceiver,
       EmittedEventState emittedEventState) {
-    var evaluator =
-        new InMemoryMemoizingEvaluator(
-            skyFunctions,
-            recordingDiffer,
-            progressReceiver,
-            // Skyframe notifies this receiver before it dirties any done entry for a rewind.
-            (key, children, inconsistency) -> {
-              skyframeActionExecutor.schedulingFiles.discard();
-              inconsistencyReceiver.noteInconsistencyAndMaybeThrow(key, children, inconsistency);
-            },
-            trackIncrementalState ? DEFAULT_EVENT_FILTER_WITH_ACTIONS : EventFilter.NO_STORAGE,
-            emittedEventState,
-            trackIncrementalState,
-            /* usePooledInterning= */ true);
-    evaluatorForSharing = new WeakReference<>(evaluator);
-    return evaluator;
+    return new InMemoryMemoizingEvaluator(
+        skyFunctions,
+        recordingDiffer,
+        progressReceiver,
+        inconsistencyReceiver,
+        trackIncrementalState ? DEFAULT_EVENT_FILTER_WITH_ACTIONS : EventFilter.NO_STORAGE,
+        emittedEventState,
+        trackIncrementalState,
+        /* usePooledInterning= */ true);
   }
 
   @Override
