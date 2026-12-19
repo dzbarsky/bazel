@@ -182,8 +182,43 @@ public class RemoteExecutionCache extends CombinedCache implements MerkleTreeUpl
       Map<Digest, Message> additionalInputs,
       boolean force)
       throws IOException, InterruptedException {
+    ensureTreePresent(context, merkleTree, additionalInputs, force).finish();
+  }
+
+  /**
+   * Finishes any uploads that need the tree before returning. If all its blobs are known to be
+   * present, only the action and command may remain. Otherwise, include them in the tree's
+   * FindMissingBlobs request to avoid a second round trip.
+   */
+  InputUpload ensureTreePresent(
+      RemoteActionExecutionContext context,
+      MerkleTree.Uploadable merkleTree,
+      Map<Digest, Message> additionalInputs,
+      boolean force)
+      throws IOException, InterruptedException {
+    var keys = new ArrayList<BlobKey>();
+    MerkleTree.Uploadable treeToUpload;
+    try (SilentCloseable c = Profiler.instance().profile("collect digests")) {
+      // Avoid creating (and retaining) upload tasks for blobs known to be present.
+      ObjLongConsumer<byte[]> addUnlessKnownPresent =
+          (hash, size) -> {
+            var key = new BlobKey(hash, size);
+            if (force || !Boolean.FALSE.equals(findMissingCache.getFinished(key))) {
+              keys.add(key);
+            }
+          };
+      merkleTree.forEachBlob(addUnlessKnownPresent);
+      treeToUpload = keys.isEmpty() ? null : merkleTree;
+      for (Digest digest : additionalInputs.keySet()) {
+        addUnlessKnownPresent.accept(DigestUtil.toBinaryDigest(digest), digest.getSizeBytes());
+      }
+    }
+
     Flowable<TransferResult> uploads =
-        createUploadTasks(context, merkleTree, additionalInputs, force)
+        Flowable.fromIterable(keys)
+            .flatMapMaybe(
+                key -> maybeCreateUploadTask(context, treeToUpload, additionalInputs, key, force))
+            .collect(toImmutableList())
             .flatMapPublisher(
                 result ->
                     Flowable.using(
@@ -199,16 +234,29 @@ public class RemoteExecutionCache extends CombinedCache implements MerkleTreeUpl
                             }
                           }
                         }));
+    var upload = new InputUpload(mergeBulkTransfer(uploads));
+    if (treeToUpload == null) {
+      return upload;
+    }
+    upload.finish();
+    return InputUpload.DONE;
+  }
 
-    try {
-      mergeBulkTransfer(uploads).blockingAwait();
-    } catch (RuntimeException e) {
-      Throwable cause = e.getCause();
-      if (cause != null) {
-        Throwables.throwIfInstanceOf(cause, InterruptedException.class);
-        Throwables.throwIfInstanceOf(cause, IOException.class);
+  /** An upload that can be finished after releasing the input-tree permit. */
+  record InputUpload(Completable work) {
+    static final InputUpload DONE = new InputUpload(Completable.complete());
+
+    void finish() throws IOException, InterruptedException {
+      try {
+        work.blockingAwait();
+      } catch (RuntimeException e) {
+        Throwable cause = e.getCause();
+        if (cause != null) {
+          Throwables.throwIfInstanceOf(cause, InterruptedException.class);
+          Throwables.throwIfInstanceOf(cause, IOException.class);
+        }
+        throw e;
       }
-      throw e;
     }
   }
 
@@ -268,14 +316,15 @@ public class RemoteExecutionCache extends CombinedCache implements MerkleTreeUpl
   private ListenableFuture<Void> uploadBlob(
       RemoteActionExecutionContext context,
       Digest digest,
-      MerkleTree.Uploadable merkleTree,
+      @Nullable MerkleTree.Uploadable merkleTree,
       Map<Digest, Message> additionalInputs,
       boolean force) {
-    var upload = merkleTree.upload(this, context, digest, force);
-    if (upload.isPresent()) {
-      return upload.get();
+    if (merkleTree != null) {
+      var upload = merkleTree.upload(this, context, digest, force);
+      if (upload.isPresent()) {
+        return upload.get();
+      }
     }
-
     Message message = additionalInputs.get(digest);
     if (message != null) {
       return remoteCacheClient.uploadBlob(context, digest, message.toByteString(), force);
@@ -316,46 +365,9 @@ public class RemoteExecutionCache extends CombinedCache implements MerkleTreeUpl
     }
   }
 
-  private Single<List<UploadTask>> createUploadTasks(
-      RemoteActionExecutionContext context,
-      MerkleTree.Uploadable merkleTree,
-      Map<Digest, Message> additionalInputs,
-      boolean force) {
-    return Single.using(
-        () -> Profiler.instance().profile("collect digests"),
-        ignored ->
-            Flowable.fromIterable(collectBlobKeysToCheck(merkleTree, additionalInputs, force))
-                .flatMapMaybe(
-                    key ->
-                        maybeCreateUploadTask(context, merkleTree, additionalInputs, key, force))
-                .collect(toImmutableList()),
-        SilentCloseable::close);
-  }
-
-  /**
-   * Returns the keys of all blobs that aren't known to be present. Blobs known to be present are
-   * skipped as their upload tasks would be retained until all other blobs have been uploaded.
-   */
-  private List<BlobKey> collectBlobKeysToCheck(
-      MerkleTree.Uploadable merkleTree, Map<Digest, Message> additionalInputs, boolean force) {
-    var keys = new ArrayList<BlobKey>();
-    ObjLongConsumer<byte[]> addUnlessKnownPresent =
-        (hash, size) -> {
-          var key = new BlobKey(hash, size);
-          if (force || !Boolean.FALSE.equals(findMissingCache.getFinished(key))) {
-            keys.add(key);
-          }
-        };
-    merkleTree.forEachBlob(addUnlessKnownPresent);
-    for (Digest digest : additionalInputs.keySet()) {
-      addUnlessKnownPresent.accept(DigestUtil.toBinaryDigest(digest), digest.getSizeBytes());
-    }
-    return keys;
-  }
-
   private Maybe<UploadTask> maybeCreateUploadTask(
       RemoteActionExecutionContext context,
-      MerkleTree.Uploadable merkleTree,
+      @Nullable MerkleTree.Uploadable merkleTree,
       Map<Digest, Message> additionalInputs,
       BlobKey key,
       boolean force) {
