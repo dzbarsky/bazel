@@ -13,9 +13,6 @@
 // limitations under the License.
 package com.google.devtools.build.lib.remote.grpc;
 
-import io.grpc.CallOptions;
-import io.grpc.ClientCall;
-import io.grpc.MethodDescriptor;
 import java.io.Closeable;
 import java.io.IOException;
 
@@ -26,10 +23,6 @@ import java.io.IOException;
  * <p>Connections must be closed to ensure proper resource disposal.
  */
 public interface Connection extends Closeable {
-
-  /** Creates a new {@link ClientCall} for issuing RPC. */
-  <ReqT, RespT> ClientCall<ReqT, RespT> call(
-      MethodDescriptor<ReqT, RespT> method, CallOptions options);
 
   /**
    * Releases a connection whose creation raced with pool shutdown. Must not wait for the

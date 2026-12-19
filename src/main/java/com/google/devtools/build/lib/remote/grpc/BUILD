@@ -17,11 +17,9 @@ java_library(
     deps = [
         "//src/main/java/com/google/devtools/build/lib/concurrent:thread_safety",
         "//third_party/java/grpc:core",
-        "//third_party/java/guava:annotations",
         "//third_party/java/guava:collect",
         "//third_party/java/guava:io",
         "//third_party/java/jsr305_annotations",
-        "//third_party/java/netty4:transport_native_unix_common",
         "//third_party/java/rxjava3",
     ],
 )

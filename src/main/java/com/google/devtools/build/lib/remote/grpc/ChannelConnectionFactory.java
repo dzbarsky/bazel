@@ -15,10 +15,7 @@ package com.google.devtools.build.lib.remote.grpc;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 
-import io.grpc.CallOptions;
-import io.grpc.ClientCall;
 import io.grpc.ManagedChannel;
-import io.grpc.MethodDescriptor;
 import io.reactivex.rxjava3.core.Single;
 import java.io.IOException;
 
@@ -36,12 +33,6 @@ public interface ChannelConnectionFactory extends ConnectionFactory {
 
     public ChannelConnection(ManagedChannel channel) {
       this.channel = channel;
-    }
-
-    @Override
-    public <ReqT, RespT> ClientCall<ReqT, RespT> call(
-        MethodDescriptor<ReqT, RespT> method, CallOptions options) {
-      return channel.newCall(method, options);
     }
 
     @Override
