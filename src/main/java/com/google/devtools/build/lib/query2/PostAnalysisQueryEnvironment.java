@@ -1263,8 +1263,16 @@ public abstract class PostAnalysisQueryEnvironment<T> extends AbstractBlazeQuery
       return configuredTopLevelKeys.contains(key);
     }
 
-    public int size() {
-      return nonNulls.size() + nulls.size();
+    public boolean hasAtLeastMainRepoLabels(int count) {
+      if ((long) nonNulls.size() + nulls.size() < count) {
+        return false;
+      }
+      for (Label label : Iterables.concat(nonNulls.keySet(), nulls)) {
+        if (label.getRepository().isMain() && --count <= 0) {
+          return true;
+        }
+      }
+      return count <= 0;
     }
 
     public boolean isTopLevelTarget(Label label) {
