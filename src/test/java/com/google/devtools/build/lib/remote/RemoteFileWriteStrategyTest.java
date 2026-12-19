@@ -17,9 +17,11 @@ import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.remote.util.Futures.getFromFuture;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -67,6 +69,7 @@ import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.HashSet;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -268,7 +271,12 @@ public final class RemoteFileWriteStrategyTest {
     var strategy =
         createStrategy(RemoteOutputsMode.MINIMAL, client, /* remoteUploadEnabled= */ false);
     var first = write(strategy, "first");
-    var second = write(strategy, "second");
+    var second = artifact("second");
+    var duplicate = spy(new NullAction(second));
+    write(strategy, duplicate);
+
+    // Reusing a lease doesn't need the owner's label or configuration for RPC tracing.
+    verify(duplicate, never()).getOwner();
 
     assertThat(first.getPath().exists()).isFalse();
     assertThat(second.getPath().exists()).isFalse();
@@ -278,15 +286,35 @@ public final class RemoteFileWriteStrategyTest {
   }
 
   @Test
-  public void readOnlyCache_expiredPresenceIsCheckedAgain() throws Exception {
+  public void readOnlyCache_zeroTtlDisablesReuseEvenIfTimeGoesBackwards() throws Exception {
     ttl = Duration.ZERO;
+    assertProbesAgain(Duration.ofSeconds(-1));
+  }
+
+  @Test
+  public void readOnlyCache_probesAgainAfterLeaseExpires() throws Exception {
+    assertProbesAgain(Duration.ofMillis(1));
+  }
+
+  private void assertProbesAgain(Duration timeFromExpiry) throws Exception {
     var client = new InMemoryCacheClient(ImmutableMap.of(CONTENT_DIGEST, CONTENT.getBytes(UTF_8)));
     var strategy =
         createStrategy(RemoteOutputsMode.MINIMAL, client, /* remoteUploadEnabled= */ false);
-    assertThat(write(strategy, "first").getPath().exists()).isFalse();
+    var first = write(strategy, "first");
+    assertThat(first.getPath().exists()).isFalse();
+    Instant secondWrite = getRemoteMetadata(first).getExpirationTime().plus(timeFromExpiry);
     client.removeCasEntry(CONTENT_DIGEST);
-    assertThat(FileSystemUtils.readContent(write(strategy, "second").getPath(), UTF_8))
-        .isEqualTo(CONTENT);
+
+    try (var clock = mockStatic(Instant.class, CALLS_REAL_METHODS)) {
+      clock
+          .when(
+              () -> {
+                Instant unused = Instant.now();
+              })
+          .thenReturn(secondWrite);
+      assertThat(FileSystemUtils.readContent(write(strategy, "second").getPath(), UTF_8))
+          .isEqualTo(CONTENT);
+    }
   }
 
   @Test
