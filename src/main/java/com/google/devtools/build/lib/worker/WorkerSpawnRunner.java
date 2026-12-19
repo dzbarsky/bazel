@@ -268,7 +268,7 @@ final class WorkerSpawnRunner implements SpawnRunner {
         // An unsandboxed worker reads this tree directly from the execroot.
         RunfilesTree tree = inputFileCache.getRunfilesMetadata(artifact).getRunfilesTree();
         try (var s = Profiler.instance().profile("updateRunfiles")) {
-          runfilesTreeUpdater.updateRunfiles(List.of(tree));
+          runfilesTreeUpdater.updateRunfiles(artifact, tree);
         }
         continue;
       }
