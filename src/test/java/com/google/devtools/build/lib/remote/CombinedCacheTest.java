@@ -60,15 +60,10 @@ import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.StaticInputMetadataProvider;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
 import com.google.devtools.build.lib.authandtls.CallCredentialsProvider;
-import com.google.devtools.build.lib.clock.BlazeClock;
 import com.google.devtools.build.lib.clock.JavaClock;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
-import com.google.devtools.build.lib.profiler.JsonProfile;
-import com.google.devtools.build.lib.profiler.Profiler;
-import com.google.devtools.build.lib.profiler.ProfilerTask;
-import com.google.devtools.build.lib.profiler.TraceEvent;
 import com.google.devtools.build.lib.exec.SpawnCheckingCacheEvent;
 import com.google.devtools.build.lib.exec.SpawnRunner.SpawnExecutionContext;
 import com.google.devtools.build.lib.exec.util.FakeOwner;
@@ -112,7 +107,6 @@ import java.util.Map;
 import java.util.Random;
 import java.util.SortedMap;
 import java.util.TreeMap;
-import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
@@ -499,49 +493,22 @@ public class CombinedCacheTest {
         cache.ensureTreePresent(
             remoteActionExecutionContext, tree, ImmutableMap.of(digest, command), /* force= */ false);
 
-    var trace = new ByteArrayOutputStream();
-    var profiler = Profiler.instance();
-    profiler.start(
-        ImmutableSet.of(ProfilerTask.INFO),
-        trace,
-        Profiler.Format.JSON_TRACE_FILE_FORMAT,
-        "output_base",
-        UUID.randomUUID(),
-        /* recordAllDurations= */ true,
-        BlazeClock.instance(),
-        BlazeClock.nanoTime(),
-        /* slimProfile= */ false,
-        /* slimProfileSizeLimit= */ -1,
-        /* includePrimaryOutput= */ false,
-        /* includeTargetLabel= */ false,
-        /* includeConfiguration= */ false,
-        /* collectTaskHistograms= */ false);
-    try {
-      var result = transfer.work().test();
-      // The subscriber can do unrelated work while transfers are in flight. One phase
-      // ends during that work and the other outlasts it. Neither nests on this stack.
-      try (var scope = profiler.profile("other work")) {
-        missing.set(ImmutableSet.of(digest));
-      }
-      uploaded.set(null);
-      result.assertResult();
-    } finally {
-      profiler.stop();
-      profiler.clear();
-    }
+    var trace =
+        RemoteTrace.record(
+            profiler -> {
+              var result = transfer.work().test();
+              // The subscriber can do unrelated work while transfers are in flight. One phase
+              // ends during that work and the other outlasts it. Neither nests on this stack.
+              try (var scope = profiler.profile("other work")) {
+                missing.set(ImmutableSet.of(digest));
+              }
+              uploaded.set(null);
+              result.assertResult();
+            });
 
-    var profile = new JsonProfile(new ByteArrayInputStream(trace.toByteArray()));
-    var subscriber = laneOf(profile, "other work");
-    assertThat(laneOf(profile, "findMissingDigests")).isNotEqualTo(subscriber);
-    assertThat(laneOf(profile, "upload")).isNotEqualTo(subscriber);
-  }
-
-  private static long laneOf(JsonProfile profile, String name) {
-    return profile.getTraceEvents().stream()
-        .filter(e -> e.name().equals(name))
-        .mapToLong(TraceEvent::threadId)
-        .findFirst()
-        .orElseThrow();
+    var subscriber = trace.laneOf("other work");
+    assertThat(trace.laneOf("findMissingDigests")).isNotEqualTo(subscriber);
+    assertThat(trace.laneOf("upload")).isNotEqualTo(subscriber);
   }
 
   @Test
