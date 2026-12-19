@@ -14,7 +14,6 @@
 package com.google.devtools.build.lib.actions;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static java.util.stream.Collectors.toList;
 
@@ -50,10 +49,13 @@ import javax.annotation.Nullable;
  *
  * <p>This class is thread-compatible.
  */
-public final class ActionInputMap implements InputMetadataProvider {
+public final class ActionInputMap
+    implements InputMetadataProvider, RunfilesArtifactValue.FileIndex {
 
-  /** The number of elements contained in this map. */
+  // Stored metadata can itself be null.
+  private static final Object ABSENT = new Object();
   private int size;
+  @Nullable private RunfilesArtifactValue.FileIndex sharedRunfiles;
 
   /**
    * The hash buckets. Values are indexes into the four arrays. The number of buckets is always the
@@ -103,12 +105,63 @@ public final class ActionInputMap implements InputMetadataProvider {
     values = new Object[sizeHint];
   }
 
-  private int getIndex(ActionInput input) {
-    return getIndex(input, input.getExecPath());
+  /**
+   * Adds file entries with the same first-insertion semantics as individual calls to {@link #put}.
+   */
+  public void putFilesFrom(RunfilesArtifactValue runfiles) {
+    if (!trySharingRunfiles(runfiles)) {
+      runfiles.forEachFile(this::put);
+    }
   }
 
-  private int getIndex(PathFragment execPath) {
-    return getIndex(/* input= */ null, execPath);
+  /**
+   * Uses a shared read-only lookup for a runfiles tree larger than the private table. Share at most
+   * one so a miss probes at most two tables.
+   *
+   * <p>Private entries take precedence, and later inserts check both tables. If files may collide
+   * with an existing tree, individual puts report the first conflict in file order.
+   */
+  private boolean trySharingRunfiles(RunfilesArtifactValue runfiles) {
+    if (sharedRunfiles != null || runfiles.fileCount() <= keys.length || !treeArtifacts.isEmpty()) {
+      return false;
+    }
+    sharedRunfiles = runfiles.fileIndex(ActionInputMap::indexFiles);
+    return true;
+  }
+
+  private static RunfilesArtifactValue.FileIndex indexFiles(RunfilesArtifactValue runfiles) {
+    ActionInputMap index = new ActionInputMap(runfiles.fileCount());
+    runfiles.forEachFile(index::put);
+    return index;
+  }
+
+  @Nullable
+  private ActionInput getStoredInput(@Nullable ActionInput input, PathFragment path) {
+    int index = getIndex(input, path);
+    if (index != -1) {
+      return keys[index];
+    }
+    return sharedRunfiles == null ? null : sharedRunfiles.getInput(path);
+  }
+
+  @Nullable
+  private Object getStoredMetadata(ActionInput input) {
+    return getStoredMetadata(input, input.getExecPath());
+  }
+
+  @Nullable
+  private Object getStoredMetadata(@Nullable ActionInput input, PathFragment path) {
+    int index = getIndex(input, path);
+    if (index != -1) {
+      return values[index];
+    }
+    if (sharedRunfiles != null) {
+      FileArtifactValue value = sharedRunfiles.getMetadata(path);
+      if (value != null) {
+        return value;
+      }
+    }
+    return ABSENT;
   }
 
   /**
@@ -119,9 +172,6 @@ public final class ActionInputMap implements InputMetadataProvider {
   private int getIndex(@Nullable ActionInput input, PathFragment execPath) {
     int hashCode = execPath.hashCode();
     int index = hashCode & (table.length - 1);
-    if (table[index] == -1) {
-      return -1;
-    }
     index = table[index];
     while (index != -1) {
       ActionInput key = keys[index];
@@ -151,7 +201,7 @@ public final class ActionInputMap implements InputMetadataProvider {
       PathFragment execPath = input.getExecPath();
       if (treeArtifactsForChildInputs.contains(execPath)
           || (input instanceof TreeFileArtifact child
-              && getIndex(execPath) < 0
+              && getStoredInput(child, execPath) == null
               && !hasDeclaredTreeParent(child))) {
         return null;
       }
@@ -183,18 +233,17 @@ public final class ActionInputMap implements InputMetadataProvider {
     }
 
     if (input instanceof TreeFileArtifact treeFileArtifact) {
-      int treeIndex = getIndex(treeFileArtifact.getParent());
-      if (treeIndex != -1) {
+      Object treeValue = getStoredMetadata(treeFileArtifact.getParent());
+      if (treeValue != ABSENT) {
         checkArgument(
-            values[treeIndex] instanceof TreeArtifactValue,
+            treeValue instanceof TreeArtifactValue,
             "Requested tree file artifact under non-tree/omitted tree artifact: %s",
             input);
-        return ((TreeArtifactValue) values[treeIndex]).getChildValues().get(treeFileArtifact);
+        return ((TreeArtifactValue) treeValue).getChildValues().get(treeFileArtifact);
       }
     }
-    int index = getIndex(input);
-    if (index != -1) {
-      Object value = values[index];
+    Object value = getStoredMetadata(input);
+    if (value != ABSENT) {
       return value instanceof TreeArtifactValue treeValue
           ? treeValue.getMetadata()
           : (FileArtifactValue) value;
@@ -229,12 +278,8 @@ public final class ActionInputMap implements InputMetadataProvider {
   public RunfilesArtifactValue getRunfilesMetadata(ActionInput input) {
     checkArgument(input instanceof RunfilesArtifact, input);
 
-    int index = getIndex(input);
-    if (index == -1) {
-      return null;
-    }
-
-    return (RunfilesArtifactValue) values[index];
+    Object value = getStoredMetadata(input);
+    return value == ABSENT ? null : (RunfilesArtifactValue) value;
   }
 
   @Override
@@ -258,9 +303,8 @@ public final class ActionInputMap implements InputMetadataProvider {
    */
   @Nullable
   public FileArtifactValue getMetadata(PathFragment execPath) {
-    int index = getIndex(execPath);
-    if (index != -1) {
-      Object value = values[index];
+    Object value = getStoredMetadata(/* input= */ null, execPath);
+    if (value != ABSENT) {
       return value instanceof TreeArtifactValue treeValue
           ? treeValue.getMetadata()
           : (FileArtifactValue) value;
@@ -290,11 +334,7 @@ public final class ActionInputMap implements InputMetadataProvider {
 
   @Nullable
   public TreeArtifactValue getTreeMetadata(PathFragment execPath) {
-    int index = getIndex(execPath);
-    if (index < 0) {
-      return null;
-    }
-    Object value = values[index];
+    Object value = getStoredMetadata(/* input= */ null, execPath);
     return value instanceof TreeArtifactValue treeValue ? treeValue : null;
   }
 
@@ -311,9 +351,9 @@ public final class ActionInputMap implements InputMetadataProvider {
   @Nullable
   @Override
   public ActionInput getInput(PathFragment execPath) {
-    int index = getIndex(execPath);
-    if (index != -1) {
-      return keys[index];
+    ActionInput stored = getStoredInput(/* input= */ null, execPath);
+    if (stored != null) {
+      return stored;
     }
 
     // Search ancestor paths since execPathString may point to a TreeFileArtifact within one of the
@@ -335,8 +375,18 @@ public final class ActionInputMap implements InputMetadataProvider {
    * <p>Top-level means that each tree artifact, counts as 1, irrespective of the number of children
    * it has.
    */
+  @Override
   public int sizeForDebugging() {
-    return size;
+    if (sharedRunfiles == null) {
+      return size;
+    }
+    int count = sharedRunfiles.sizeForDebugging();
+    for (int i = 0; i < size; i++) {
+      if (sharedRunfiles.getInput(keys[i].getExecPath()) == null) {
+        count++;
+      }
+    }
+    return count;
   }
 
   public void put(ActionInput input, FileArtifactValue metadata) {
@@ -349,9 +399,9 @@ public final class ActionInputMap implements InputMetadataProvider {
         "Can't add runfiles tree: %s using put -- please use putRunfilesMetadata for that",
         input);
 
-    int oldIndex = putIfAbsent(input, metadata);
+    ActionInput previous = putIfAbsent(input, metadata);
     checkArgument(
-        oldIndex == -1 || !(keys[oldIndex] instanceof TreeArtifact),
+        !(previous instanceof TreeArtifact),
         "Tried to overwrite tree artifact with a file: '%s' with the same exec path",
         input);
   }
@@ -365,8 +415,8 @@ public final class ActionInputMap implements InputMetadataProvider {
   public void putRunfilesMetadata(Artifact input, RunfilesArtifactValue metadata) {
     checkArgument(input.isRunfilesTree(), input);
 
-    int oldIndex = putIfAbsent(input, metadata);
-    checkState(oldIndex == -1);
+    ActionInput previous = putIfAbsent(input, metadata);
+    checkState(previous == null);
 
     runfilesTrees.add(metadata.getRunfilesTree());
   }
@@ -382,10 +432,10 @@ public final class ActionInputMap implements InputMetadataProvider {
   public void putTreeArtifact(
       Artifact tree, TreeArtifactValue treeArtifactValue, boolean forChildInput) {
     checkArgument(tree.isTreeArtifact(), tree);
-    int oldIndex = putIfAbsent(tree, treeArtifactValue);
-    if (oldIndex != -1) {
+    ActionInput previous = putIfAbsent(tree, treeArtifactValue);
+    if (previous != null) {
       checkArgument(
-          keys[oldIndex] instanceof TreeArtifact,
+          previous instanceof TreeArtifact,
           "Tried to overwrite file with a tree artifact: '%s' with the same exec path",
           tree);
       if (!forChildInput && treeArtifactsForChildInputs != null) {
@@ -403,33 +453,23 @@ public final class ActionInputMap implements InputMetadataProvider {
     }
   }
 
-  private int putIfAbsent(ActionInput input, Object metadata) {
-    checkNotNull(input);
+  @Nullable
+  private ActionInput putIfAbsent(ActionInput input, Object metadata) {
+    PathFragment path = input.getExecPath();
+    ActionInput previous = getStoredInput(input, path);
+    if (previous != null) {
+      return previous;
+    }
     if (size >= keys.length) {
       resize();
     }
-    PathFragment execPath = input.getExecPath();
-    int hashCode = execPath.hashCode();
-    int index = hashCode & (table.length - 1);
-    int nextIndex = table[index];
-    if (nextIndex == -1) {
-      table[index] = size;
-    } else {
-      do {
-        index = nextIndex;
-        PathFragment otherExecPath = keys[index].getExecPath();
-        if (hashCode == otherExecPath.hashCode() && execPath.equals(otherExecPath)) {
-          return index;
-        }
-        nextIndex = next[index];
-      } while (nextIndex != -1);
-      next[index] = size;
-    }
-    next[size] = -1;
+    int bucket = path.hashCode() & (table.length - 1);
+    next[size] = table[bucket];
+    table[bucket] = size;
     keys[size] = input;
     values[size] = metadata;
     size++;
-    return -1;
+    return null;
   }
 
   @VisibleForTesting
@@ -439,6 +479,7 @@ public final class ActionInputMap implements InputMetadataProvider {
     Arrays.fill(keys, null);
     Arrays.fill(values, null);
     size = 0;
+    sharedRunfiles = null;
     treeArtifacts.clear();
     treeArtifactsForChildInputs = null;
     filesets.clear();
@@ -467,10 +508,10 @@ public final class ActionInputMap implements InputMetadataProvider {
   @Override
   public String toString() {
     return MoreObjects.toStringHelper(this)
-        .add("size", size)
+        .add("private-size", size)
         .add("all-files", sizeForDebugging())
-        .add("first-fifty-keys", Arrays.stream(keys).limit(50).collect(toList()))
-        .add("first-fifty-values", Arrays.stream(values).limit(50).collect(toList()))
+        .add("first-fifty-private-keys", Arrays.stream(keys).limit(50).collect(toList()))
+        .add("first-fifty-private-values", Arrays.stream(values).limit(50).collect(toList()))
         .toString();
   }
 }
