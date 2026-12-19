@@ -125,21 +125,16 @@ public class ArtifactFactoryTest {
   }
 
   @Test
-  public void derivedPathsHonorBuildModeAndCanonicalizer() {
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ false);
-    PathFragment canonical = outRoot.getExecPath().getRelative(barRelative);
-    artifactFactory.setExecPathCanonicalizer(path -> path.equals(canonical) ? canonical : path);
-    var first = artifactFactory.getDerivedArtifact(barRelative, outRoot, NULL_ARTIFACT_OWNER);
-    assertThat(first.getExecPath()).isSameInstanceAs(canonical);
+  public void reanalysisReusesPathsFromExecution() {
+    var analyzed = artifactFactory.getDerivedArtifact(barRelative, outRoot, NULL_ARTIFACT_OWNER);
+    var executed = artifactFactory.getDerivedArtifact(barRelative, outRoot, NULL_ARTIFACT_OWNER);
+    artifactFactory.rememberExecutedOutput(executed);
 
-    artifactFactory.setExecPathCanonicalizer(path -> path);
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
-    var second = artifactFactory.getDerivedArtifact(barRelative, outRoot, NULL_ARTIFACT_OWNER);
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
-    var third = artifactFactory.getDerivedArtifact(barRelative, outRoot, NULL_ARTIFACT_OWNER);
-    assertThat(second.getExecPath()).isEqualTo(canonical);
-    assertThat(second.getExecPath()).isSameInstanceAs(third.getExecPath());
-    assertThat(second).isNotSameInstanceAs(third);
+    artifactFactory.noteAnalysisStarting();
+    var reanalyzed = artifactFactory.getDerivedArtifact(barRelative, outRoot, NULL_ARTIFACT_OWNER);
+    assertThat(reanalyzed).isNotSameInstanceAs(executed);
+    assertThat(reanalyzed.getExecPath()).isSameInstanceAs(executed.getExecPath());
+    assertThat(reanalyzed.getExecPath()).isNotSameInstanceAs(analyzed.getExecPath());
   }
 
   @Test
@@ -308,7 +303,7 @@ public class ArtifactFactoryTest {
 
   @Test
   public void testResolveSourceArtifactCaseInsensitively_exactMatch() {
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     Artifact.SourceArtifact original = artifactFactory.getSourceArtifact(fooRelative, clientRoot);
 
     ImmutableList<Artifact.SourceArtifact> result =
@@ -319,7 +314,7 @@ public class ArtifactFactoryTest {
 
   @Test
   public void testResolveSourceArtifactCaseInsensitively_upperCaseLookupFindsLowerCaseArtifact() {
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     PathFragment lowerPath = PathFragment.create("foo/foosource.txt");
     Artifact.SourceArtifact original = artifactFactory.getSourceArtifact(lowerPath, clientRoot);
 
@@ -332,7 +327,7 @@ public class ArtifactFactoryTest {
 
   @Test
   public void testResolveSourceArtifactCaseInsensitively_lowerCaseLookupFindsUpperCaseArtifact() {
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     PathFragment upperPath = PathFragment.create("foo/FooSource.txt");
     Artifact.SourceArtifact original = artifactFactory.getSourceArtifact(upperPath, clientRoot);
 
@@ -345,7 +340,7 @@ public class ArtifactFactoryTest {
 
   @Test
   public void testGetSourceArtifactDifferentCasings_returnsDifferentArtifacts() {
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     PathFragment lower = PathFragment.create("foo/header.h");
     PathFragment upper = PathFragment.create("foo/Header.h");
     Artifact.SourceArtifact lowerArtifact = artifactFactory.getSourceArtifact(lower, clientRoot);
@@ -358,7 +353,7 @@ public class ArtifactFactoryTest {
 
   @Test
   public void testResolveSourceArtifactCaseInsensitively_multipleMatches() {
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     PathFragment lower = PathFragment.create("foo/header.h");
     PathFragment upper = PathFragment.create("foo/Header.h");
     Artifact.SourceArtifact lowerArtifact = artifactFactory.getSourceArtifact(lower, clientRoot);
@@ -375,7 +370,7 @@ public class ArtifactFactoryTest {
 
   @Test
   public void testCaseInsensitiveLookupWithThreeVariants() {
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     PathFragment path1 = PathFragment.create("foo/File.h");
     PathFragment path2 = PathFragment.create("foo/file.h");
     PathFragment path3 = PathFragment.create("foo/FILE.h");
@@ -395,7 +390,7 @@ public class ArtifactFactoryTest {
 
   @Test
   public void testResolveSourceArtifactCaseInsensitively_derivedPathReturnsEmpty() {
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     PathFragment derivedPath = PathFragment.create("bazel-out/x/bin/foo/header.h");
 
     ImmutableList<Artifact.SourceArtifact> result =
@@ -407,13 +402,13 @@ public class ArtifactFactoryTest {
   @Test
   public void testResolveSourceArtifactCaseInsensitively_staleArtifactRevalidatedViaSourceRoot() {
     // First build: create an artifact.
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     PathFragment path = PathFragment.create("foo/stale.h");
     var unused = artifactFactory.getSourceArtifact(path, clientRoot);
 
     // Second build: the artifact from the first build is invalid in the cache, but the method
     // falls back to source root resolution which re-validates it.
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     ImmutableList<Artifact.SourceArtifact> result =
         artifactFactory.resolveSourceArtifactsAsciiCaseInsensitively(path, MAIN);
 
@@ -423,7 +418,7 @@ public class ArtifactFactoryTest {
 
   @Test
   public void testResolveSourceArtifactCaseInsensitively_uplevelReturnsEmpty() {
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     PathFragment uplevelPath = PathFragment.create("../outside/header.h");
 
     ImmutableList<Artifact.SourceArtifact> result =
@@ -434,7 +429,7 @@ public class ArtifactFactoryTest {
 
   @Test
   public void testResolveSourceArtifactCaseInsensitively_fallbackToSourceRootResolution() {
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     // Path not in cache but resolvable via source roots (foo package exists).
     PathFragment path = PathFragment.create("foo/brand_new.h");
 
@@ -447,7 +442,7 @@ public class ArtifactFactoryTest {
 
   @Test
   public void testExactLookupStillWorksWithCaseInsensitiveCache() {
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     PathFragment lower = PathFragment.create("foo/header.h");
     Artifact.SourceArtifact lowerArtifact = artifactFactory.getSourceArtifact(lower, clientRoot);
 
@@ -459,12 +454,12 @@ public class ArtifactFactoryTest {
   public void
       testResolveSourceArtifactCaseInsensitively_staleArtifactWithDifferentCasingRevalidated() {
     // First build: create an artifact with specific casing.
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     PathFragment originalPath = PathFragment.create("foo/Header.h");
     Artifact.SourceArtifact original = artifactFactory.getSourceArtifact(originalPath, clientRoot);
 
     // Second build: the artifact from the first build is stale. Resolve with different casing.
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     PathFragment wrongCasePath = PathFragment.create("foo/header.h");
     ImmutableList<Artifact.SourceArtifact> result =
         artifactFactory.resolveSourceArtifactsAsciiCaseInsensitively(wrongCasePath, MAIN);
@@ -479,14 +474,14 @@ public class ArtifactFactoryTest {
   public void
       testResolveSourceArtifactCaseInsensitively_multipleStaleArtifactsWithDifferentCasingsRevalidated() {
     // First build: create artifacts with different casings.
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     PathFragment path1 = PathFragment.create("foo/Header.h");
     PathFragment path2 = PathFragment.create("foo/HEADER.h");
     Artifact.SourceArtifact artifact1 = artifactFactory.getSourceArtifact(path1, clientRoot);
     Artifact.SourceArtifact artifact2 = artifactFactory.getSourceArtifact(path2, clientRoot);
 
     // Second build: both are stale. Resolve with yet another casing.
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     PathFragment queryCasePath = PathFragment.create("foo/header.h");
     ImmutableList<Artifact.SourceArtifact> result =
         artifactFactory.resolveSourceArtifactsAsciiCaseInsensitively(queryCasePath, MAIN);
@@ -497,13 +492,13 @@ public class ArtifactFactoryTest {
 
   @Test
   public void testClearResetsCaseInsensitiveCache() {
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
     PathFragment path = PathFragment.create("foo/header.h");
     Artifact.SourceArtifact oldArtifact = artifactFactory.getSourceArtifact(path, clientRoot);
 
     artifactFactory.clear();
     setupRoots();
-    artifactFactory.noteAnalysisStarting(/* trackIncrementalState= */ true);
+    artifactFactory.noteAnalysisStarting();
 
     Artifact.SourceArtifact newArtifact = artifactFactory.getSourceArtifact(path, clientRoot);
     assertThat(newArtifact).isNotSameInstanceAs(oldArtifact);
