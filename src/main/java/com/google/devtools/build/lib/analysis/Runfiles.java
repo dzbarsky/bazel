@@ -613,7 +613,7 @@ public final class Runfiles implements RunfilesApi {
     for (SymlinkEntry link : links) {
       Artifact target = link.getArtifact();
       chunk.add(target);
-      int hash = target.getExecPath().hashCode();
+      int hash = target.getExecPathHashCode();
       if (++count == MAX_LINK_CHUNK_SIZE || (count >= 16 && ((hash ^ (hash >>> 16)) & 63) == 0)) {
         builder.addTransitive(chunk.buildUnowned());
         chunk = NestedSetBuilder.stableOrder();
