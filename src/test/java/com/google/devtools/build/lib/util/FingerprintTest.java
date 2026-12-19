@@ -242,4 +242,16 @@ public class FingerprintTest {
     assertThat(new Fingerprint().addCommandLineItem(42).hexDigestAndReset())
         .isEqualTo(new Fingerprint().addString("42").hexDigestAndReset());
   }
+
+  @Test
+  public void descendantPathMatchesConcreteBytesAcrossVarintBoundaries() {
+    var dir = PathFragment.create("p/\u00ff");
+    for (int bytes : new int[] {127, 128, 129, 16_383, 16_384, 16_385}) {
+      var name = PathFragment.create("a/" + "\u0080".repeat(bytes - 6));
+      var actual = new Fingerprint();
+      actual.addDescendantPath(dir, name);
+      assertThat(actual.hexDigestAndReset())
+          .isEqualTo(new Fingerprint().addPath(dir.getRelative(name)).hexDigestAndReset());
+    }
+  }
 }
