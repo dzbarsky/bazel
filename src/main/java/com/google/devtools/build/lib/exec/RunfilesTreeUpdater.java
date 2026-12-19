@@ -13,14 +13,20 @@
 // limitations under the License.
 package com.google.devtools.build.lib.exec;
 
+import static com.google.common.base.Preconditions.checkNotNull;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 
 import com.google.common.base.Splitter;
 import com.google.common.base.Throwables;
+import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.ExecException;
 import com.google.devtools.build.lib.actions.RunfilesTree;
+import com.google.devtools.build.lib.actions.UserExecException;
 import com.google.devtools.build.lib.analysis.RunfilesSupport;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.RunfileSymlinksMode;
+import com.google.devtools.build.lib.exec.SpawnRunner.SpawnExecutionContext;
+import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
+import com.google.devtools.build.lib.server.FailureDetails.Spawn;
 import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.DigestUtils;
 import com.google.devtools.build.lib.vfs.Path;
@@ -30,7 +36,9 @@ import com.google.devtools.build.lib.vfs.XattrProvider;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -63,7 +71,34 @@ public class RunfilesTreeUpdater {
     this.xattrProvider = xattrProvider;
   }
 
-  /** Creates or updates input runfiles trees for a spawn. */
+  /** Stages the trees in the execroot for an unsandboxed spawn. */
+  public void updateRunfilesForSpawn(List<RunfilesTree> trees, SpawnExecutionContext context)
+      throws ExecException, IOException, InterruptedException {
+    // Expanding a tree for spawn input prefetch yields its files but omits its manifest.
+    List<Artifact> remoteManifests = null;
+    for (RunfilesTree tree : trees) {
+      Artifact manifest = tree.getRunfilesManifest();
+      if (manifest == null
+          || tree.isBuildRunfileLinks()
+          || updatedTrees.containsKey(tree.getExecPath())) {
+        continue;
+      }
+      var metadata = context.getInputMetadataProvider().getInputMetadata(manifest);
+      if (checkNotNull(metadata, "Missing metadata for runfiles manifest %s", manifest)
+          .isRemote()) {
+        if (remoteManifests == null) {
+          remoteManifests = new ArrayList<>();
+        }
+        remoteManifests.add(manifest);
+      }
+    }
+    if (remoteManifests != null) {
+      context.prefetchInputsAndWait(remoteManifests);
+    }
+    updateRunfiles(trees);
+  }
+
+  /** Updates trees whose manifests are already on disk, as for 'bazel run'. */
   public void updateRunfiles(Iterable<RunfilesTree> runfilesTrees)
       throws ExecException, IOException, InterruptedException {
     for (RunfilesTree tree : runfilesTrees) {
@@ -72,13 +107,25 @@ public class RunfilesTreeUpdater {
         continue;
       }
 
+      var manifest = tree.getRunfilesManifest();
+      if (manifest == null) {
+        // An earlier 'bazel run' may have left a manifest on disk. It wasn't built for this spawn.
+        throw new UserExecException(
+            FailureDetail.newBuilder()
+                .setMessage(
+                    "Unsandboxed execution requires --build_runfile_manifests to stage "
+                        + runfilesDir)
+                .setSpawn(Spawn.newBuilder().setCode(Spawn.Code.EXECUTION_DENIED))
+                .build());
+      }
+
       var freshFuture = new CompletableFuture<Void>();
       CompletableFuture<Void> priorFuture = updatedTrees.putIfAbsent(runfilesDir, freshFuture);
 
       if (priorFuture == null) {
         // We are the first attempt; update the runfiles tree and mark the future complete.
         try {
-          updateRunfilesTree(tree);
+          updateRunfilesTree(tree, manifest.getExecPath());
           freshFuture.complete(null);
         } catch (Exception e) {
           freshFuture.completeExceptionally(e);
@@ -102,9 +149,9 @@ public class RunfilesTreeUpdater {
     }
   }
 
-  private void updateRunfilesTree(RunfilesTree tree) throws IOException, ExecException {
+  private void updateRunfilesTree(RunfilesTree tree, PathFragment inputManifestExecPath)
+      throws IOException, ExecException {
     Path runfilesDir = execRoot.getRelative(tree.getExecPath());
-    PathFragment inputManifestExecPath = RunfilesSupport.inputManifestExecPath(tree.getExecPath());
     Path inputManifest = execRoot.getRelative(inputManifestExecPath);
     var inputManifestStat = inputManifest.statIfFound();
     if (inputManifestStat == null) {

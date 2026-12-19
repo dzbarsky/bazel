@@ -1396,19 +1396,28 @@ function test_test_with_nobuild_runfile_manifests() {
   mkdir -p dir
   add_rules_shell "MODULE.bazel"
 
-  touch dir/test.sh
+  touch dir/first.txt
+  echo '#!/bin/sh' > dir/test.sh
   chmod u+x dir/test.sh
   cat <<'EOF' > dir/BUILD
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 sh_test(
     name = 'test',
     srcs = ['test.sh'],
+    data = glob(['*.txt']),
 )
 EOF
   bazel test --nobuild_runfile_manifests --spawn_strategy=local --test_output=errors //dir:test >& $TEST_log && fail "should have failed"
-  expect_log "ERROR: RUNFILES_DIR does not exist. This can happen when using --nobuild_runfile_manifests with local execution."
+  expect_log "Unsandboxed execution requires --build_runfile_manifests"
+
+  # Leave a stale manifest in the execroot. Its presence must not let a
+  # standalone test start with runfiles from the earlier command.
+  bazel run --nobuild_runfile_manifests //dir:test >& "$TEST_log" || fail "run failed"
+  [[ -f bazel-bin/dir/test.runfiles/MANIFEST ]] || fail "run did not stage runfiles"
+  mv dir/first.txt dir/second.txt
   bazel test --nobuild_runfile_manifests --spawn_strategy=standalone --test_output=errors //dir:test >& $TEST_log && fail "should have failed"
-  expect_log "ERROR: RUNFILES_DIR does not exist. This can happen when using --nobuild_runfile_manifests with local execution."
+  expect_log "Unsandboxed execution requires --build_runfile_manifests"
+
   bazel test --nobuild_runfile_manifests --spawn_strategy=sandboxed //dir:test >& $TEST_log || fail "should have succeeded"
 }
 

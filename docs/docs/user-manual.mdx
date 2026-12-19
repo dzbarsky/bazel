@@ -801,8 +801,12 @@ This option, which is enabled by default, specifies whether runfiles manifests
 should be written to the output tree.
 Disabling it implies `--nobuild_runfile_links`.
 
-It can be disabled when executing tests remotely, as runfiles trees will
-be created remotely from in-memory manifests.
+Remote and sandboxed strategies can stage runfiles from the action's
+in-memory mapping. An unsandboxed spawn that declares a runfiles tree as
+an input requires `--build_runfile_manifests`, even if its process never
+reads the tree. Without a manifest prerequisite, a tree left in the execution
+root by an earlier command may be stale. The `bazel run` command stages runfiles
+separately for the executable it launches.
 
 #### `--[no]discard_analysis_cache` {#discard-analysis-cache}
 
