@@ -31,7 +31,6 @@ import com.google.devtools.build.lib.events.Reporter;
 import com.google.devtools.build.lib.profiler.Profiler;
 import com.google.devtools.build.lib.remote.RemoteServerCapabilities.ServerCapabilitiesRequirement;
 import com.google.devtools.build.lib.remote.common.RemoteExecutionCapabilitiesException;
-import com.google.devtools.build.lib.remote.grpc.ChannelConnectionFactory;
 import com.google.devtools.build.lib.remote.options.RemoteOptions;
 import com.google.devtools.build.lib.remote.util.RxFutures;
 import io.grpc.ClientInterceptor;
@@ -43,10 +42,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 
-/**
- * A {@link ChannelConnectionFactory} which creates {@link ChannelConnection} using {@link
- * ChannelFactory}.
- */
+/** Opens gRPC channels and shares the server capabilities check across them. */
 public class GoogleChannelConnectionFactory
     implements ChannelConnectionWithServerCapabilitiesFactory {
   private final AtomicBoolean getAndVerifyServerCapabilitiesStarted = new AtomicBoolean(false);
