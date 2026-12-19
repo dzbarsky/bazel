@@ -93,11 +93,29 @@ public final class Runfiles implements RunfilesApi {
 
   private static final int MAX_LINK_CHUNK_SIZE = 256;
 
-  private static final PathFragment REPO_MAPPING_PATH_FRAGMENT =
+  public static final PathFragment REPO_MAPPING_PATH_FRAGMENT =
       PathFragment.create("_repo_mapping");
 
   private static final PathFragment WORKSPACE =
       PathFragment.create(LabelConstants.MAIN_REPO_DIR_NAME);
+
+  /** Returns a path to check on disk, or null if none can distinguish the two modes. */
+  @Nullable
+  public static PathFragment findPopulationProbe(Iterable<PathFragment> runfiles) {
+    for (PathFragment runfile : runfiles) {
+      if (isPopulationProbe(runfile)) {
+        return runfile;
+      }
+    }
+    return null;
+  }
+
+  /** Whether finding this runfile on disk distinguishes a populated tree from a minimal one. */
+  public static boolean isPopulationProbe(PathFragment runfile) {
+    // A minimal tree has two root entries, _main and MANIFEST. Avoid names that could
+    // resolve to either entry, e.g. _MAIN on a case-insensitive filesystem.
+    return runfile.isMultiSegment() || runfile.equals(REPO_MAPPING_PATH_FRAGMENT);
+  }
 
   private static final CommandLineItem.ExceptionlessMapFn<SymlinkEntry>
       SYMLINK_ENTRY_ABSOLUTE_PATH_MAP_FN =

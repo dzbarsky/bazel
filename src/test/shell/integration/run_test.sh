@@ -186,11 +186,13 @@ function test_run_with_no_build_runfile_manifests {
   expect_log_once "initial data"
   [[ -f bazel-bin/cc/kitty.runfiles_manifest ]] || fail "input manifest is missing"
   [[ -f bazel-bin/cc/kitty.runfiles/MANIFEST ]] || fail "output manifest is missing"
-  bazel build --nobuild_runfile_manifests --noallow_analysis_cache_discard \
-      //cc:alias >& $TEST_log || fail "build after run failed"
-
   rm cc/hello_kitty.txt
   echo "updated data" > cc/pussycat.txt
+  # Refresh the input manifest separately to exercise a run with a stale tree.
+  bazel build --nobuild_runfile_manifests --noallow_analysis_cache_discard \
+      --output_groups=+_runfiles_for_run_INTERNAL_ \
+      //cc:alias >& $TEST_log || fail "build after run failed"
+  assert_contains "cc/pussycat.txt" bazel-bin/cc/kitty.runfiles_manifest
   bazel run --nobuild_runfile_manifests --noallow_analysis_cache_discard \
       //cc:alias >& $TEST_log || fail "run with updated data failed"
   expect_log_once "updated data"

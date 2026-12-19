@@ -25,6 +25,9 @@ import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FilesetOutputSymlink;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
+import com.google.devtools.build.lib.analysis.Runfiles;
+import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.RunfileSymlinksMode;
+import com.google.devtools.build.lib.analysis.util.FakeRunfilesTree;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
@@ -32,6 +35,7 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.SymlinkTargetType;
 import com.google.devtools.build.lib.vfs.Symlinks;
+import com.google.devtools.build.lib.vfs.XattrProvider;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.testing.junit.testparameterinjector.TestParameter;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
@@ -168,6 +172,88 @@ public final class SymlinkTreeHelperTest {
       symlinksCreated.incrementAndGet();
       super.createSymbolicLink(linkPath, targetFragment, type);
     }
+  }
+
+  @Test
+  public void updateRunfiles_replacesSymlinkRootWithoutModifyingTarget(
+      @TestParameter RunfileSymlinksMode mode, @TestParameter boolean manifestMatches)
+      throws Exception {
+    Path elsewhere = execRoot.getChild("elsewhere");
+    elsewhere.createDirectory();
+    String original = manifestMatches ? inputManifestContent() : "different";
+    FileSystemUtils.writeContent(elsewhere.getChild("MANIFEST"), UTF_8, original);
+    FileSystemUtils.writeContent(elsewhere.getChild("data"), UTF_8, "keep me");
+    execRoot.getChild("foo.runfiles").createSymbolicLink(elsewhere);
+
+    updateAndCheckRunfiles(mode);
+
+    assertThat(FileSystemUtils.readContent(elsewhere.getChild("MANIFEST"), UTF_8))
+        .isEqualTo(original);
+    assertThat(FileSystemUtils.readContent(elsewhere.getChild("data"), UTF_8)).isEqualTo("keep me");
+  }
+
+  @Test
+  public void updateRunfiles_repairsReadOnlyRoot(@TestParameter RunfileSymlinksMode mode)
+      throws Exception {
+    Path root = execRoot.getChild("foo.runfiles");
+    root.createDirectory();
+    FileSystemUtils.createEmptyFile(root.getChild("MANIFEST"));
+    root.chmod(0500);
+
+    updateAndCheckRunfiles(mode);
+  }
+
+  @Test
+  public void updateRunfiles_replacesNonemptyManifestDirectory(
+      @TestParameter RunfileSymlinksMode mode) throws Exception {
+    execRoot.getRelative("foo.runfiles/MANIFEST/subdir").createDirectoryAndParents();
+
+    updateAndCheckRunfiles(mode);
+  }
+
+  private String inputManifestContent() {
+    return "data " + outputRoot.getRoot().asPath().getChild("data") + "\n";
+  }
+
+  private void updateAndCheckRunfiles(RunfileSymlinksMode mode) throws Exception {
+    Artifact target = ActionsTestUtil.createArtifact(outputRoot, "data");
+    Path inputManifest = execRoot.getChild("foo.runfiles_manifest");
+    FileSystemUtils.writeContent(inputManifest, UTF_8, inputManifestContent());
+    var tree =
+        new FakeRunfilesTree(
+            PathFragment.create("foo.runfiles"),
+            new Runfiles.Builder().addRootSymlink(PathFragment.create("data"), target).build(),
+            /* repoMappingManifest= */ null,
+            mode,
+            /* buildRunfileLinks= */ false);
+
+    new RunfilesTreeUpdater(execRoot, new XattrProvider() {})
+        .updateRunfiles(ImmutableList.of(tree));
+
+    Path root = execRoot.getChild("foo.runfiles");
+    assertThat(root.isDirectory(Symlinks.NOFOLLOW)).isTrue();
+    assertThat(root.getChild("MANIFEST").readSymbolicLink()).isEqualTo(inputManifest.asFragment());
+    assertThat(root.getChild("data").exists(Symlinks.NOFOLLOW))
+        .isEqualTo(mode == RunfileSymlinksMode.CREATE);
+  }
+
+  @Test
+  public void writeManifest_keepsRunfileAtTemporaryPath() throws Exception {
+    Path treeRoot = execRoot.getRelative("foo.runfiles");
+    Path inputManifestPath = execRoot.getRelative("foo.runfiles_manifest");
+    Path outputManifestPath = execRoot.getRelative("foo.runfiles/MANIFEST");
+    SymlinkTreeHelper helper =
+        new SymlinkTreeHelper(inputManifestPath, outputManifestPath, treeRoot);
+    treeRoot.createDirectory();
+    Path runfile = treeRoot.getRelative("MANIFEST.tmp");
+    Path target = execRoot.getRelative("target");
+    runfile.createSymbolicLink(target);
+
+    helper.writeManifest(out -> out.write("foo bar\n".getBytes(UTF_8)));
+
+    assertThat(runfile.readSymbolicLink()).isEqualTo(target.asFragment());
+    assertThat(target.exists()).isFalse();
+    assertThat(FileSystemUtils.readContent(outputManifestPath, UTF_8)).isEqualTo("foo bar\n");
   }
 
   @Test

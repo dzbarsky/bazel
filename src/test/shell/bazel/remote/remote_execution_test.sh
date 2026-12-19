@@ -1417,7 +1417,7 @@ EOF
   expect_not_log "remote cache hit"
 }
 
-function test_nobuild_runfile_links() {
+function create_test_with_runtime_data() {
   mkdir data && echo "hello" > data/hello && echo "world" > data/world
   add_rules_shell "MODULE.bazel"
   cat > test.sh <<'EOF'
@@ -1442,7 +1442,18 @@ sh_test(
   data = [":runfiles"],
 )
 EOF
+}
 
+function test_local_fallback_with_no_build_time_manifests() {
+  create_test_with_runtime_data
+  bazel test --nobuild_runfile_links --nobuild_runfile_manifests \
+    --spawn_strategy=remote,local --remote_local_fallback \
+    --remote_executor=grpc://noexist.invalid //:test &> "$TEST_log" \
+    || fail "Local fallback did not stage runtime data"
+}
+
+function test_nobuild_runfile_links() {
+  create_test_with_runtime_data
   bazel test \
     --nobuild_runfile_links \
     --remote_executor=grpc://localhost:${worker_port} \

@@ -121,6 +121,7 @@ public final class RunfilesSupport {
     @Nullable private volatile WeakReference<SortedMap<PathFragment, Artifact>> cachedMapping;
 
     private final boolean buildRunfileLinks;
+    private final boolean buildRunfileManifests;
     private final RunfileSymlinksMode runfileSymlinksMode;
 
     private RunfilesTreeImpl(
@@ -129,6 +130,7 @@ public final class RunfilesSupport {
         @Nullable Artifact repoMappingManifest,
         @Nullable ArtifactRoot originatingTargetRoot,
         boolean buildRunfileLinks,
+        boolean buildRunfileManifests,
         boolean cacheMapping,
         RunfileSymlinksMode runfileSymlinksMode) {
       this.execPath = execPath;
@@ -136,6 +138,7 @@ public final class RunfilesSupport {
       this.repoMappingManifest = repoMappingManifest;
       this.originatingTargetRoot = originatingTargetRoot;
       this.buildRunfileLinks = buildRunfileLinks;
+      this.buildRunfileManifests = buildRunfileManifests;
       this.runfileSymlinksMode = runfileSymlinksMode;
       this.cachedMapping = cacheMapping ? NOT_YET_COMPUTED : null;
     }
@@ -148,6 +151,7 @@ public final class RunfilesSupport {
           /* repoMappingManifest= */ null,
           /* originatingTargetRoot= */ null,
           /* buildRunfileLinks= */ false,
+          /* buildRunfileManifests= */ true,
           /* cacheMapping= */ false,
           RunfileSymlinksMode.CREATE);
     }
@@ -160,6 +164,7 @@ public final class RunfilesSupport {
           /* repoMappingManifest= */ null,
           /* originatingTargetRoot= */ null,
           /* buildRunfileLinks= */ false,
+          /* buildRunfileManifests= */ true,
           cacheMapping,
           RunfileSymlinksMode.CREATE);
     }
@@ -254,6 +259,11 @@ public final class RunfilesSupport {
     }
 
     @Override
+    public boolean isBuildRunfileManifests() {
+      return buildRunfileManifests;
+    }
+
+    @Override
     public boolean containsConstantMetadata() {
       if (cachedMapping != null) {
         SortedMap<PathFragment, Artifact> mapping = cachedMapping.get();
@@ -332,14 +342,14 @@ public final class RunfilesSupport {
     Artifact runfilesTreeArtifact = declareRunfilesTreeArtifact(ruleContext, executable);
 
     Artifact runfilesInputManifest = createRunfilesInputManifestArtifact(ruleContext, executable);
-    // Register staging actions even when ordinary builds omit manifests. The run command requests
-    // them through a separate output group, without changing the target's configuration or inputs.
+    // The run command always requests a manifest. If links are created on demand, do
+    // not register another action that could modify the tree while a local tool uses it.
     Artifact runfilesManifestForRun =
         createRunfilesAction(
             ruleContext,
             runfiles,
             runfilesTreeArtifact,
-            !buildRunfileManifests || buildRunfileLinks,
+            buildRunfileLinks,
             runfilesInputManifest,
             repoMappingManifest);
     Artifact runfilesManifest = buildRunfileManifests ? runfilesManifestForRun : null;
@@ -357,6 +367,7 @@ public final class RunfilesSupport {
             repoMappingManifest,
             preferTargetConfigurationRunfiles ? runfilesTreeArtifact.getRoot() : null,
             buildRunfileLinks,
+            buildRunfileManifests,
             cacheRunfilesMappings(ruleContext),
             runfileSymlinksMode);
 
@@ -456,7 +467,7 @@ public final class RunfilesSupport {
   }
 
   /** Returns the manifest used to stage this target for {@code bazel run}, regardless of flags. */
-  Artifact getRunfilesManifestForRun() {
+  public Artifact getRunfilesManifestForRun() {
     return runfilesManifestForRun;
   }
 
@@ -606,6 +617,7 @@ public final class RunfilesSupport {
             null,
             preferTargetConfigurationRunfiles ? runfilesTreeArtifact.getRoot() : null,
             buildRunfilesLinks,
+            /* buildRunfileManifests= */ true,
             false,
             ruleContext.getConfiguration().getRunfileSymlinksMode());
     PathFragment rootRelativePath = runfilesTreeArtifact.getRootRelativePath();

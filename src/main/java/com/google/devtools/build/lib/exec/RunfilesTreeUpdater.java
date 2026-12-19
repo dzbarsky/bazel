@@ -15,14 +15,19 @@ package com.google.devtools.build.lib.exec;
 
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 
-import com.google.common.base.Splitter;
 import com.google.common.base.Throwables;
+import com.google.common.hash.HashFunction;
+import com.google.common.hash.HashingOutputStream;
 import com.google.devtools.build.lib.actions.ExecException;
+import com.google.devtools.build.lib.actions.RunfilesLayout;
 import com.google.devtools.build.lib.actions.RunfilesTree;
+import com.google.devtools.build.lib.analysis.Runfiles;
 import com.google.devtools.build.lib.analysis.RunfilesSupport;
+import com.google.devtools.build.lib.analysis.SourceManifestAction;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.RunfileSymlinksMode;
-import com.google.devtools.build.lib.util.OS;
+import com.google.devtools.build.lib.util.DeterministicWriter;
 import com.google.devtools.build.lib.vfs.DigestUtils;
+import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Symlinks;
@@ -30,7 +35,9 @@ import com.google.devtools.build.lib.vfs.XattrProvider;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -66,6 +73,17 @@ public class RunfilesTreeUpdater {
   /** Creates or updates input runfiles trees for a spawn. */
   public void updateRunfiles(Iterable<RunfilesTree> runfilesTrees)
       throws ExecException, IOException, InterruptedException {
+    updateRunfiles(runfilesTrees, /* manifestsRequested= */ false);
+  }
+
+  /** Stages a top-level binary after the run command has built its input manifest. */
+  public void updateRunfilesForRun(RunfilesTree tree)
+      throws ExecException, IOException, InterruptedException {
+    updateRunfiles(List.of(tree), /* manifestsRequested= */ true);
+  }
+
+  private void updateRunfiles(Iterable<RunfilesTree> runfilesTrees, boolean manifestsRequested)
+      throws ExecException, IOException, InterruptedException {
     for (RunfilesTree tree : runfilesTrees) {
       PathFragment runfilesDir = tree.getExecPath();
       if (tree.isBuildRunfileLinks()) {
@@ -78,7 +96,7 @@ public class RunfilesTreeUpdater {
       if (priorFuture == null) {
         // We are the first attempt; update the runfiles tree and mark the future complete.
         try {
-          updateRunfilesTree(tree);
+          updateRunfilesTree(tree, manifestsRequested);
           freshFuture.complete(null);
         } catch (Exception e) {
           freshFuture.completeExceptionally(e);
@@ -102,42 +120,70 @@ public class RunfilesTreeUpdater {
     }
   }
 
-  private void updateRunfilesTree(RunfilesTree tree) throws IOException, ExecException {
+  private void updateRunfilesTree(RunfilesTree tree, boolean manifestsRequested)
+      throws IOException, ExecException {
     Path runfilesDir = execRoot.getRelative(tree.getExecPath());
     PathFragment inputManifestExecPath = RunfilesSupport.inputManifestExecPath(tree.getExecPath());
     Path inputManifest = execRoot.getRelative(inputManifestExecPath);
-    var inputManifestStat = inputManifest.statIfFound();
-    if (inputManifestStat == null) {
+    boolean hasInputManifest = tree.isBuildRunfileManifests() || manifestsRequested;
+    FileStatus inputManifestStat = hasInputManifest ? inputManifest.statIfFound() : null;
+    if (hasInputManifest && inputManifestStat == null) {
       return;
+    }
+    DeterministicWriter snapshot;
+    if (tree.isBuildRunfileManifests()) {
+      snapshot = null;
+    } else if (hasInputManifest) {
+      // 'run' built the input manifest. Save its bytes, since a symlink to it could
+      // change when an action updates that manifest without refreshing our tree.
+      snapshot =
+          out -> {
+            try (var in = inputManifest.getInputStream()) {
+              in.transferTo(out);
+            }
+          };
+    } else {
+      // A local action can use this tree before 'run' has built the input manifest.
+      RunfilesLayout layout = tree.getLayout();
+      snapshot = out -> SourceManifestAction.writeSourceSymlinksManifest(out, layout);
     }
     PathFragment outputManifestExecPath =
         RunfilesSupport.outputManifestExecPath(tree.getExecPath());
     Path outputManifest = execRoot.getRelative(outputManifestExecPath);
+    SymlinkTreeHelper helper = new SymlinkTreeHelper(inputManifest, outputManifest, runfilesDir);
     try {
       // Avoid rebuilding the runfiles directory if the manifest in it matches the input manifest,
       // implying the symlinks exist and are already up to date. If the output manifest is a
       // symbolic link, it is likely a symbolic link to the input manifest, so we cannot trust it as
       // an up-to-date check.
-      // On Windows, where symlinks may be silently replaced by copies, a previous run in SKIP mode
-      // could have resulted in an output manifest that is an identical copy of the input manifest,
-      // which we must not treat as up to date, but we also don't want to unnecessarily rebuild the
-      // runfiles directory all the time. Instead, check for the presence of the first runfile in
-      // the manifest. If it is present, we can be certain that the previous mode wasn't SKIP.
-      if (tree.getSymlinksMode() == RunfileSymlinksMode.CREATE) {
+      // A previous run in SKIP mode can leave a regular file with the same content behind: a
+      // generated manifest is always written as one, and on Windows symlinks may be silently
+      // replaced by copies. We must not treat that as up to date, but we also don't want to
+      // unnecessarily rebuild the runfiles directory all the time. Instead, check for the presence
+      // of a runfile. If it is present, we can be certain that the previous mode wasn't
+      // SKIP.
+      if (tree.getSymlinksMode() == RunfileSymlinksMode.CREATE
+          // The manifest contains paths, so it can't validate the contents of file copies.
+          && !helper.requiresExistingFileTargets()
+          && runfilesDir.isDirectory(Symlinks.NOFOLLOW)) {
         // Not following symlinks means that the stat describes the output manifest itself, which is
         // only the file we digest below if it isn't a symbolic link - which is checked first.
         var outputManifestStat = outputManifest.statIfFound(Symlinks.NOFOLLOW);
         if (outputManifestStat != null
-            && !outputManifestStat.isSymbolicLink()
+            && outputManifestStat.isFile()
+            && !outputManifestStat.isSpecialFile()
             && Arrays.equals(
                 DigestUtils.getDigestWithManualFallback(
                     outputManifestExecPath, outputManifest, xattrProvider, outputManifestStat),
-                // The input manifest is an action output, so looking it up by its exec path hits
-                // the entry made when it was produced.
-                DigestUtils.getDigestWithManualFallback(
-                    inputManifestExecPath, inputManifest, xattrProvider, inputManifestStat))
-            && (OS.getCurrent() != OS.WINDOWS
-                || isRunfilesDirectoryPopulated(runfilesDir, outputManifest))) {
+                inputManifestStat == null
+                    ? digest(
+                        snapshot,
+                        outputManifest.getFileSystem().getDigestFunction().getHashFunction())
+                    // The input manifest is an action output, so looking it up by its exec path
+                    // hits the entry made when it was produced.
+                    : DigestUtils.getDigestWithManualFallback(
+                        inputManifestExecPath, inputManifest, xattrProvider, inputManifestStat))
+            && isRunfilesDirectoryPopulated(runfilesDir, outputManifest, tree)) {
           return;
         }
       }
@@ -145,29 +191,55 @@ public class RunfilesTreeUpdater {
       // Ignore it - we will just try to create runfiles directory.
     }
 
-    if (!runfilesDir.exists()) {
-      runfilesDir.createDirectoryAndParents();
-    }
-
-    SymlinkTreeHelper helper = new SymlinkTreeHelper(inputManifest, outputManifest, runfilesDir);
-
     switch (tree.getSymlinksMode()) {
       case CREATE -> {
         helper.createRunfilesSymlinks(tree.getMapping());
-        helper.linkManifest();
+        if (snapshot != null) {
+          helper.writeManifest(snapshot);
+        } else {
+          helper.linkManifest();
+        }
       }
-      case SKIP -> helper.createMinimalRunfilesDirectory();
+      case SKIP -> {
+        if (snapshot != null) {
+          helper.createMinimalRunfilesDirectory(snapshot);
+        } else {
+          helper.createMinimalRunfilesDirectory();
+        }
+      }
     }
   }
 
-  private static boolean isRunfilesDirectoryPopulated(Path runfilesDir, Path outputManifest) {
-    String relativeRunfilePath;
+  private static byte[] digest(DeterministicWriter manifest, HashFunction hashFunction)
+      throws IOException {
+    try (HashingOutputStream out =
+        new HashingOutputStream(hashFunction, OutputStream.nullOutputStream())) {
+      manifest.writeTo(out);
+      return out.hash().asBytes();
+    }
+  }
+
+  private static boolean isRunfilesDirectoryPopulated(
+      Path runfilesDir, Path outputManifest, RunfilesTree tree) {
     try (BufferedReader reader =
         new BufferedReader(new InputStreamReader(outputManifest.getInputStream(), ISO_8859_1))) {
-      // If it is created at all, the manifest always contains at least one line.
-      relativeRunfilePath = Splitter.on(' ').splitToList(reader.readLine()).get(0);
-      // The runfile could be a dangling symlink.
-      return runfilesDir.getRelative(relativeRunfilePath).exists(Symlinks.NOFOLLOW);
+      String line = reader.readLine();
+      if (line == null) {
+        return true; // Both modes create the same empty tree.
+      }
+      do {
+        int end = line.indexOf(' ');
+        if (end == 0) {
+          // For an escaped entry, use the mapping since it has the unescaped paths.
+          PathFragment probe = Runfiles.findPopulationProbe(tree.getMapping().keySet());
+          return probe != null && runfilesDir.getRelative(probe).exists(Symlinks.NOFOLLOW);
+        }
+        PathFragment key = PathFragment.create(end < 0 ? line : line.substring(0, end));
+        if (Runfiles.isPopulationProbe(key)) {
+          return runfilesDir.getRelative(key).exists(Symlinks.NOFOLLOW);
+        }
+      } while ((line = reader.readLine()) != null);
+      return false;
     } catch (IOException e) {
       // Instead of failing outright, just assume the runfiles directory is not populated.
       return false;

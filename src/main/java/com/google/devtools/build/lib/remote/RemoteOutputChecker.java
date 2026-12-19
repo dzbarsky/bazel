@@ -249,7 +249,7 @@ public class RemoteOutputChecker implements OutputChecker {
     // RunCommand stages the top-level tree from its manifest after the build finishes.
     if (commandMode == CommandMode.RUN
         && !runfilesSupport.getRunfilesTree().isBuildRunfileLinks()) {
-      var manifest = runfilesSupport.getRunfilesManifest();
+      var manifest = runfilesSupport.getRunfilesManifestForRun();
       if (manifest != null) {
         addOutputToDownload(manifest);
       }

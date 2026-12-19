@@ -1007,10 +1007,17 @@ public class RunCommand implements BlazeCommand {
       workingDir = workingDir.getRelative(LabelConstants.MAIN_REPO_DIR_NAME);
     }
 
-    // Without build-time manifests, the run-only output group already staged the runfiles.
-    if (runfilesSupport.getRunfilesManifest() == null
-        || env.getOutputService().stagesTopLevelRunfiles()) {
+    if (env.getOutputService().stagesTopLevelRunfiles()) {
       return workingDir;
+    }
+
+    try {
+      runfilesTreeUpdater.updateRunfilesForRun(runfilesSupport.getRunfilesTree());
+    } catch (ExecException | IOException e) {
+      throw new RunfilesException(
+          "Failed to create runfiles symlinks: " + e.getMessage(),
+          Code.RUNFILES_SYMLINKS_CREATION_FAILURE,
+          e);
     }
 
     // Always create runfiles directory and the workspace-named directory underneath, even if we
@@ -1029,14 +1036,6 @@ public class RunCommand implements BlazeCommand {
           e);
     }
 
-    try {
-      runfilesTreeUpdater.updateRunfiles(ImmutableList.of(runfilesSupport.getRunfilesTree()));
-    } catch (ExecException | IOException e) {
-      throw new RunfilesException(
-          "Failed to create runfiles symlinks: " + e.getMessage(),
-          Code.RUNFILES_SYMLINKS_CREATION_FAILURE,
-          e);
-    }
     return workingDir;
   }
 

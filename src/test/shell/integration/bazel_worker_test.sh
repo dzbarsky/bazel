@@ -493,7 +493,7 @@ EOF
   assert_not_equals "$worker_uuid_2" "$worker_uuid_3"
 }
 
-function test_worker_reads_runfile_from_request_input() {
+function check_worker_request_runfiles() {
   prepare_example_worker
   cat >>BUILD <<EOF
 work(
@@ -505,8 +505,16 @@ work(
 EOF
   # Only the exec configuration's binary is a worker tool. The request
   # reads from the target configuration's runfiles tree.
-  bazel build --nobuild_runfile_links :read &> "$TEST_log" || fail "build failed"
+  bazel build --nobuild_runfile_links "$@" :read &> "$TEST_log" || fail "build failed"
   grep -q exampledata "$BINS/read.out" || fail "worker did not read the runfile"
+}
+
+function test_worker_reads_runfile_from_request_input() {
+  check_worker_request_runfiles
+}
+
+function test_worker_reads_request_runfiles_without_manifests() {
+  check_worker_request_runfiles --nobuild_runfile_manifests
 }
 
 function test_worker_restarts_when_worker_runfiles_change() {

@@ -25,6 +25,7 @@ import com.google.devtools.build.lib.cmdline.LabelConstants;
 import com.google.devtools.build.lib.profiler.Profiler;
 import com.google.devtools.build.lib.profiler.SilentCloseable;
 import com.google.devtools.build.lib.server.FailureDetails.Execution.Code;
+import com.google.devtools.build.lib.util.DeterministicWriter;
 import com.google.devtools.build.lib.vfs.Dirent;
 import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
@@ -32,6 +33,7 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.util.HashMap;
 import java.util.Map;
 import javax.annotation.Nullable;
@@ -157,7 +159,11 @@ public final class SymlinkTreeHelper {
         }
         parentDir.addSymlink(path.getBaseName(), entry.getValue());
       }
-      root.syncTreeRecursively(symlinkTreeRoot, targetPathFn, requiresExistingFileTargets());
+      boolean copyFiles = requiresExistingFileTargets();
+      if (prepareRoot()) {
+        root.syncExistingEntries(symlinkTreeRoot, targetPathFn, copyFiles);
+      }
+      root.createMissingEntries(symlinkTreeRoot, targetPathFn, copyFiles);
       createWorkspaceSubdirectory();
     } catch (IOException e) {
       throw new EnvironmentalExecException(e, Code.SYMLINK_TREE_CREATION_IO_EXCEPTION);
@@ -174,10 +180,22 @@ public final class SymlinkTreeHelper {
     createWorkspaceSubdirectory();
   }
 
+  /**
+   * Like {@link #createMinimalRunfilesDirectory()}, but writes {@code manifest} as the output
+   * manifest instead of linking it to an input manifest.
+   */
+  public void createMinimalRunfilesDirectory(DeterministicWriter manifest) throws ExecException {
+    clearRunfilesDirectory();
+    createWorkspaceSubdirectory();
+    writeManifest(manifest);
+  }
+
   /** Deletes the contents of the runfiles directory. */
   private void clearRunfilesDirectory() throws ExecException {
     try (SilentCloseable c = Profiler.instance().profile("Clear symlink tree")) {
-      symlinkTreeRoot.deleteTreesBelow();
+      if (prepareRoot()) {
+        symlinkTreeRoot.deleteTreesBelow();
+      }
     } catch (IOException e) {
       throw new EnvironmentalExecException(e, Code.SYMLINK_TREE_DELETION_IO_EXCEPTION);
     }
@@ -189,6 +207,58 @@ public final class SymlinkTreeHelper {
     try {
       outputManifest.delete();
       outputManifest.createSymbolicLink(inputManifest);
+    } catch (IOException e) {
+      throw new EnvironmentalExecException(e, Code.SYMLINK_TREE_MANIFEST_LINK_IO_EXCEPTION);
+    }
+  }
+
+  /** Invalidates any existing tree and returns true if its contents need checking. */
+  private boolean prepareRoot() throws IOException {
+    if (!prepareDirectory(symlinkTreeRoot)) {
+      return false;
+    }
+    // Now that the root is a writable directory, remove its manifest first so that an
+    // interrupted sync or clear cannot leave a manifest vouching for a partial tree.
+    outputManifest.deleteTree();
+    return true;
+  }
+
+  /** Makes {@code at} a writable directory and returns true if it was already a directory. */
+  private static boolean prepareDirectory(Path at) throws IOException {
+    FileStatus stat = at.statIfFound(Symlinks.NOFOLLOW);
+    if (stat == null || !stat.isDirectory()) {
+      if (stat != null) {
+        at.deleteTree();
+      }
+      at.createDirectoryAndParents();
+      return false;
+    }
+    // If the directory already exists, ensure it has appropriate permissions.
+    int perms = stat.getPermissions();
+    if (perms == -1) {
+      at.chmod(0755);
+    } else if ((perms & 0700) != 0700) {
+      at.chmod(perms | 0700);
+    }
+    return true;
+  }
+
+  /**
+   * Replaces the output manifest with a regular file holding {@code manifest}. The rename keeps
+   * readers of the manifest from seeing a partially written file.
+   */
+  public void writeManifest(DeterministicWriter manifest) throws ExecException {
+    try {
+      // Only MANIFEST is reserved, so MANIFEST.tmp may be a runfile.
+      String prefix = outputManifest.getBaseName() + ".tmp";
+      Path tmpManifest = symlinkTreeRoot.getChild(prefix);
+      for (int i = 1; tmpManifest.statIfFound(Symlinks.NOFOLLOW) != null; i++) {
+        tmpManifest = symlinkTreeRoot.getChild(prefix + i);
+      }
+      try (OutputStream out = tmpManifest.getOutputStream()) {
+        manifest.writeTo(out);
+      }
+      tmpManifest.renameTo(outputManifest);
     } catch (IOException e) {
       throw new EnvironmentalExecException(e, Code.SYMLINK_TREE_MANIFEST_LINK_IO_EXCEPTION);
     }
@@ -256,22 +326,15 @@ public final class SymlinkTreeHelper {
     void syncTreeRecursively(
         Path at, TargetPathFunction<T> targetPathFn, boolean fileSymlinksAreCopies)
         throws IOException {
-      FileStatus stat = at.statIfFound(Symlinks.NOFOLLOW);
-      if (stat == null || !stat.isDirectory()) {
-        if (stat != null) {
-          at.deleteTree();
-        }
-        at.createDirectoryAndParents();
-        createMissingEntries(at, targetPathFn, fileSymlinksAreCopies);
-        return;
+      if (prepareDirectory(at)) {
+        syncExistingEntries(at, targetPathFn, fileSymlinksAreCopies);
       }
-      // If the directory already exists, ensure it has appropriate permissions.
-      int perms = stat.getPermissions();
-      if (perms == -1) {
-        at.chmod(0755);
-      } else if ((perms & 0700) != 0700) {
-        at.chmod(perms | 0700);
-      }
+      createMissingEntries(at, targetPathFn, fileSymlinksAreCopies);
+    }
+
+    private void syncExistingEntries(
+        Path at, TargetPathFunction<T> targetPathFn, boolean fileSymlinksAreCopies)
+        throws IOException {
       for (Dirent dirent : at.readdir(Symlinks.NOFOLLOW)) {
         String basename = dirent.getName();
         Path next = at.getChild(basename);
@@ -299,8 +362,6 @@ public final class SymlinkTreeHelper {
           next.deleteTree();
         }
       }
-
-      createMissingEntries(at, targetPathFn, fileSymlinksAreCopies);
     }
 
     void createMissingEntries(

@@ -2352,7 +2352,7 @@ sh_binary(
 EOF
   cat > a/bin.sh <<'EOF'
 #!/bin/sh
-cat a/data.txt
+test -s ../_repo_mapping && cat a/data.txt
 EOF
   chmod +x a/bin.sh
 
@@ -2361,6 +2361,7 @@ EOF
     --remote_download_minimal \
     --nobuild_runfile_manifests \
     --experimental_remotable_source_manifests \
+    --file_write_strategy=remote \
     --enable_runfiles=yes \
     //a:bin >& $TEST_log || fail "Failed to run //a:bin without build-time manifests"
 
