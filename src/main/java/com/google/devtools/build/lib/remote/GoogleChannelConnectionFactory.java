@@ -21,7 +21,6 @@ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import build.bazel.remote.execution.v2.DigestFunction;
 import build.bazel.remote.execution.v2.DigestFunction.Value;
 import build.bazel.remote.execution.v2.ServerCapabilities;
-import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
@@ -122,10 +121,11 @@ public class GoogleChannelConnectionFactory
   private ListenableFuture<ServerCapabilities> getAndVerifyServerCapabilities(
       ManagedChannel channel) {
     if (getAndVerifyServerCapabilitiesStarted.compareAndSet(false, true)) {
-      var s =
+      var scope =
           Profiler.instance()
               .profileAsync(
                   "remote capabilities", ProfilerTask.INFO, "getAndVerifyServerCapabilities");
+      serverCapabilities.addListener(scope::close, directExecutor());
       var future =
           Futures.transformAsync(
               checkNotNull(remoteServerCapabilities).get(channel),
@@ -147,28 +147,19 @@ public class GoogleChannelConnectionFactory
                 return immediateFuture(serverCapabilities);
               },
               directExecutor());
-      future.addListener(s::close, directExecutor());
-      Futures.addCallback(
-          future,
-          new FutureCallback<ServerCapabilities>() {
-            @Override
-            public void onSuccess(ServerCapabilities result) {
-              serverCapabilities.set(result);
-            }
-
-            @Override
-            public void onFailure(Throwable error) {
-              Throwable cause;
-              if (!(error instanceof IOException)
-                  && error.getCause() instanceof IOException ioException) {
-                cause = ioException;
-              } else {
-                cause = error;
-              }
-              serverCapabilities.setException(new RemoteExecutionCapabilitiesException(cause));
-            }
-          },
-          directExecutor());
+      // Disposing connection creation must also cancel the outstanding RPC.
+      serverCapabilities.setFuture(
+          Futures.catchingAsync(
+              future,
+              Throwable.class,
+              error -> {
+                Throwable cause =
+                    !(error instanceof IOException) && error.getCause() instanceof IOException io
+                        ? io
+                        : error;
+                return immediateFailedFuture(new RemoteExecutionCapabilitiesException(cause));
+              },
+              directExecutor()));
     }
     return serverCapabilities;
   }
