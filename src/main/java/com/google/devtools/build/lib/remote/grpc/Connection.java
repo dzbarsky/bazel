@@ -14,13 +14,10 @@
 package com.google.devtools.build.lib.remote.grpc;
 
 import java.io.Closeable;
-import java.io.IOException;
 
 /**
  * A single connection to a server. RPCs are executed within the context of a connection. A {@link
  * Connection} object can consist of any number of transport connections.
- *
- * <p>Connections must be closed to ensure proper resource disposal.
  */
 public interface Connection extends Closeable {
 
@@ -29,10 +26,4 @@ public interface Connection extends Closeable {
    * transport to terminate. The caller may be delivering an RPC response on that same transport.
    */
   void discard();
-
-  /** Releases any resources held by the connection. May wait for termination. */
-  @Override
-  default void close() throws IOException {
-    discard();
-  }
 }

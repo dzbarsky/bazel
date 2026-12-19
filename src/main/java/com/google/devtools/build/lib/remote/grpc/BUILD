@@ -16,9 +16,8 @@ java_library(
     srcs = glob(["*.java"]),
     deps = [
         "//src/main/java/com/google/devtools/build/lib/concurrent:thread_safety",
-        "//third_party/java/grpc:core",
+        "//src/main/java/com/google/devtools/build/lib/remote/util:rx_futures",
         "//third_party/java/guava:base",
-        "//third_party/java/guava:collect",
         "//third_party/java/guava:concurrent",
         "//third_party/java/guava:io",
         "//third_party/java/jsr305_annotations",

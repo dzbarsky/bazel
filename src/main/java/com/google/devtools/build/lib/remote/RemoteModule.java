@@ -14,6 +14,7 @@
 
 package com.google.devtools.build.lib.remote;
 
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.devtools.build.lib.util.StringEncoding.internalToUnicode;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
@@ -1067,7 +1068,7 @@ public final class RemoteModule extends BlazeModule {
     var unused =
         executorService.submit(
             () -> {
-              var unused2 = channel.withChannelFuture(c -> null);
+              var unused2 = channel.withChannelFuture(c -> immediateVoidFuture());
             });
     return channel;
   }
