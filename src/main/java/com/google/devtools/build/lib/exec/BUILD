@@ -198,8 +198,10 @@ java_library(
     name = "runfiles_tree_updater",
     srcs = ["RunfilesTreeUpdater.java"],
     deps = [
+        ":spawn_runner",
         ":symlink_tree_helper",
         "//src/main/java/com/google/devtools/build/lib/actions",
+        "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
         "//src/main/java/com/google/devtools/build/lib/actions:exec_exception",
         "//src/main/java/com/google/devtools/build/lib/actions:runfiles_tree",
         "//src/main/java/com/google/devtools/build/lib/analysis:analysis_core",
