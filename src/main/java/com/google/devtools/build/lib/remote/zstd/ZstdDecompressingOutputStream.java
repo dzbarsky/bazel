@@ -22,7 +22,7 @@ import java.io.OutputStream;
 /** An {@link OutputStream} that use zstd to decompress the content. */
 public final class ZstdDecompressingOutputStream extends OutputStream {
   private final OutputStream out;
-  private ByteArrayInputStream inner;
+  private InputStream inner;
   private final ZstdInputStreamNoFinalizer zis;
 
   public ZstdDecompressingOutputStream(OutputStream out) throws IOException {
@@ -31,12 +31,12 @@ public final class ZstdDecompressingOutputStream extends OutputStream {
         new ZstdInputStreamNoFinalizer(
                 new InputStream() {
                   @Override
-                  public int read() {
+                  public int read() throws IOException {
                     return inner.read();
                   }
 
                   @Override
-                  public int read(byte[] b, int off, int len) {
+                  public int read(byte[] b, int off, int len) throws IOException {
                     return inner.read(b, off, len);
                   }
                 })
@@ -55,8 +55,17 @@ public final class ZstdDecompressingOutputStream extends OutputStream {
 
   @Override
   public void write(byte[] b, int off, int len) throws IOException {
-    inner = new ByteArrayInputStream(b, off, len);
-    zis.transferTo(out);
+    writeFrom(new ByteArrayInputStream(b, off, len));
+  }
+
+  /** Reads to the end of this chunk. A compressed frame may continue in the next chunk. */
+  public void writeFrom(InputStream input) throws IOException {
+    inner = input;
+    try {
+      zis.transferTo(out);
+    } finally {
+      inner = null;
+    }
   }
 
   @Override
