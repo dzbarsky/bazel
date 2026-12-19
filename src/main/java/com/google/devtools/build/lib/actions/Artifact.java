@@ -1339,9 +1339,7 @@ public abstract sealed class Artifact
       if (((Artifact) this).path instanceof String relative) {
         return relative;
       }
-      // The constructor concatenates the parent's exec path and the parent-relative path, so we can
-      // skip the checks in PathFragment#relativeTo and just take a substring.
-      return getExecPathString().substring(parent.getExecPath().getPathStringLength() + 1);
+      return getExecPath().relativeTo(parent.getExecPath()).getPathString();
     }
 
     @Override
