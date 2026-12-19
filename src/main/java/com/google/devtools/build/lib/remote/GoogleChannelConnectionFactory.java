@@ -37,6 +37,7 @@ import com.google.devtools.build.lib.remote.util.RxFutures;
 import io.grpc.ClientInterceptor;
 import io.grpc.ManagedChannel;
 import io.reactivex.rxjava3.core.Single;
+import io.reactivex.rxjava3.core.SingleEmitter;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
@@ -98,24 +99,48 @@ public class GoogleChannelConnectionFactory
 
   @Override
   public Single<ChannelConnectionWithServerCapabilities> create() {
-    return Single.fromCallable(
-            () -> channelFactory.newChannel(target, proxy, options, interceptors, serviceConfig))
-        .flatMap(
-            channel -> {
-              var serverCapabilitiesSingle =
-                  RxFutures.toSingle(
-                      () -> getAndVerifyServerCapabilities(channel), directExecutor());
+    return Single.defer(
+        () -> {
+          var transferred = new AtomicBoolean();
+          return Single.<ChannelConnectionWithServerCapabilities>create(
+                  emitter -> openChannel(emitter, transferred))
+              // Only transfer ownership if success wins the emitter's race with disposal.
+              .doOnSuccess(connection -> transferred.set(true));
+        });
+  }
 
-              // Don't issue GetCapabilities calls if the requirement is NONE because the endpoint,
-              // e.g. Remote Asset API, might not implement the API. See #20342.
-              if (requirement == ServerCapabilitiesRequirement.NONE) {
-                return Single.just(
-                    new ChannelConnectionWithServerCapabilities(channel, serverCapabilitiesSingle));
-              }
+  private void openChannel(
+      SingleEmitter<ChannelConnectionWithServerCapabilities> emitter, AtomicBoolean transferred) {
+    if (emitter.isDisposed()) {
+      return;
+    }
+    // Give the emitter the subscription before starting the handshake.
+    var unused =
+        Single.using(
+                () ->
+                    channelFactory.newChannel(target, proxy, options, interceptors, serviceConfig),
+                channel -> emitter.isDisposed() ? Single.never() : connect(channel),
+                channel -> {
+                  if (!transferred.get()) {
+                    // A gRPC callback can run this cleanup. Don't wait here for termination.
+                    channel.shutdownNow();
+                  }
+                },
+                /* eager= */ false)
+            .doOnSubscribe(emitter::setDisposable)
+            .subscribe(emitter::onSuccess, emitter::tryOnError);
+  }
 
-              return serverCapabilitiesSingle.map(
-                  sc -> new ChannelConnectionWithServerCapabilities(channel, Single.just(sc)));
-            });
+  private Single<ChannelConnectionWithServerCapabilities> connect(ManagedChannel channel) {
+    var capabilities =
+        RxFutures.toSingle(() -> getAndVerifyServerCapabilities(channel), directExecutor());
+
+    // Endpoints such as the Remote Asset API need not implement GetCapabilities. See #20342.
+    if (requirement == ServerCapabilitiesRequirement.NONE) {
+      return Single.just(new ChannelConnectionWithServerCapabilities(channel, capabilities));
+    }
+    return capabilities.map(
+        sc -> new ChannelConnectionWithServerCapabilities(channel, Single.just(sc)));
   }
 
   private ListenableFuture<ServerCapabilities> getAndVerifyServerCapabilities(

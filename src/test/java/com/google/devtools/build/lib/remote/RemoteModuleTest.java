@@ -16,6 +16,7 @@ package com.google.devtools.build.lib.remote;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.extensions.proto.ProtoTruth.assertThat;
 import static com.google.devtools.build.lib.util.io.CommandExtensionReporter.NO_OP_COMMAND_EXTENSION_REPORTER;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -57,6 +58,7 @@ import com.google.devtools.build.lib.exec.ExecutionOptions;
 import com.google.devtools.build.lib.pkgcache.PackageOptions;
 import com.google.devtools.build.lib.remote.RemoteServerCapabilities.ServerCapabilitiesRequirement;
 import com.google.devtools.build.lib.remote.circuitbreaker.FailureCircuitBreaker;
+import com.google.devtools.build.lib.remote.common.RemoteExecutionCapabilitiesException;
 import com.google.devtools.build.lib.remote.disk.DiskCacheGarbageCollector.CollectionPolicy;
 import com.google.devtools.build.lib.remote.disk.DiskCacheGarbageCollectorIdleTask;
 import com.google.devtools.build.lib.remote.downloader.GrpcRemoteDownloader;
@@ -96,6 +98,7 @@ import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
 import io.grpc.util.MutableHandlerRegistry;
+import io.reactivex.rxjava3.observers.TestObserver;
 import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
@@ -277,6 +280,7 @@ public final class RemoteModuleTest {
   private final String outputServiceServerName = uniqueServerName("output-service");
 
   private RemoteModule remoteModule;
+  private ChannelFactory channelFactory;
   private RemoteOptions remoteOptions;
   private Map<String, Map<String, ?>> serviceConfigsByTarget;
   private List<ManagedChannel> createdChannels;
@@ -286,23 +290,23 @@ public final class RemoteModuleTest {
     serviceConfigsByTarget = Collections.synchronizedMap(new HashMap<>());
     createdChannels = new CopyOnWriteArrayList<>();
     remoteModule = new RemoteModule();
-    remoteModule.setChannelFactory(
+    channelFactory =
         (target, proxy, options, interceptors, serviceConfig) -> {
           serviceConfigsByTarget.put(target, serviceConfig);
           ManagedChannel channel = InProcessChannelBuilder.forName(target).directExecutor().build();
           createdChannels.add(channel);
           return channel;
-        });
+        };
+    remoteModule.setChannelFactory(channelFactory);
     remoteOptions = Options.getDefaults(RemoteOptions.class);
   }
 
   private GoogleChannelConnectionFactory connectionFactory(
-      ListenableFuture<ServerCapabilities> reply) {
-    var channel = mock(ManagedChannel.class);
+      ChannelFactory channels, ListenableFuture<ServerCapabilities> reply) {
     var client = mock(RemoteServerCapabilities.class);
-    when(client.get(channel)).thenReturn(reply);
+    when(client.get(any())).thenReturn(reply);
     return new GoogleChannelConnectionFactory(
-        (target, proxy, options, interceptors, serviceConfig) -> channel,
+        channels,
         cacheServerName,
         /* proxy= */ null,
         remoteOptions,
@@ -319,17 +323,46 @@ public final class RemoteModuleTest {
   @Test
   public void disposingConnectionCreationCancelsPendingCapabilitiesRpc() {
     var reply = SettableFuture.<ServerCapabilities>create();
-    var connection = connectionFactory(reply).create().test().assertEmpty();
+    var connection = connectionFactory(channelFactory, reply).create().test().assertEmpty();
 
     connection.dispose();
 
     assertThat(reply.isCancelled()).isTrue();
+    assertThat(createdChannels.getFirst().isShutdown()).isTrue();
+  }
+
+  @Test
+  public void failedCapabilitiesCheckReleasesChannel() {
+    var reply = SettableFuture.<ServerCapabilities>create();
+    var connection = connectionFactory(channelFactory, reply).create().test().assertEmpty();
+
+    reply.setException(new IOException("unavailable"));
+
+    connection.assertError(RemoteExecutionCapabilitiesException.class);
+    assertThat(createdChannels.getFirst().isShutdown()).isTrue();
+  }
+
+  @Test
+  public void cancellationDuringNewChannelReleasesChannel() {
+    var subscriber = new TestObserver<>();
+    ChannelFactory cancelBeforeReturn =
+        (target, proxy, options, interceptors, serviceConfig) -> {
+          var channel =
+              channelFactory.newChannel(target, proxy, options, interceptors, serviceConfig);
+          subscriber.dispose();
+          return channel;
+        };
+
+    connectionFactory(cancelBeforeReturn, SettableFuture.create()).create().subscribe(subscriber);
+
+    subscriber.assertEmpty();
+    assertThat(createdChannels.getFirst().isShutdown()).isTrue();
   }
 
   @Test
   public void capabilitiesHandshakeRemainsInFlightAfterSubscriberReturns() throws Exception {
     var reply = SettableFuture.<ServerCapabilities>create();
-    var factory = connectionFactory(reply);
+    var factory = connectionFactory(channelFactory, reply);
     var trace =
         RemoteTrace.record(
             profiler -> {
@@ -338,6 +371,7 @@ public final class RemoteModuleTest {
                 reply.set(CACHE_ONLY_CAPS);
               }
               connection.assertComplete().assertNoErrors();
+              connection.values().getFirst().getChannel().shutdownNow();
             });
 
     assertThat(trace.laneOf("getAndVerifyServerCapabilities"))
