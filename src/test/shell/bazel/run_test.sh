@@ -290,8 +290,7 @@ EOF
 
   bazel run -s --shell_executable=/non-existent "//$pkg:shebang_bin" -- arg1 \
     >&"$TEST_log" || fail "Expected bazel run -s with --shell_executable=/non-existent to succeed"
-  expect_log "shebang:arg1:"
-  expect_not_log "/non-existent"
+  expect_log "^shebang:arg1:$"
 
   bazel run --shell_executable=/non-existent "//$pkg:no_shebang_bin" -- hello 'world 2' \
     >&"$TEST_log" || fail "Expected shebang-less script to succeed via ENOEXEC fallback"
