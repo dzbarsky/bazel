@@ -23,6 +23,10 @@ source "${CURRENT_DIR}/../integration_test_setup.sh" \
 JQ="$(rlocation "$JQ_RLOCATIONPATH")"
 [[ -x "$JQ" ]] || fail "jq not found at $JQ"
 
+# The shared-cache test needs the first server's Skyframe graph after a second
+# Bazel process fills the cache. Suite cleanup shuts the server down.
+add_to_bazelrc "startup --max_idle_secs=${TEST_TIMEOUT}"
+
 function set_up() {
   control_dir="$(mktemp -d "${TEST_TMPDIR}/cache-probe.XXXXXXXX")"
   manifest="${control_dir}/manifest.json"
