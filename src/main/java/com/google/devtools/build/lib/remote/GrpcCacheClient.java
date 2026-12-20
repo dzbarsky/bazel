@@ -598,7 +598,10 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
               public void onNext(ReadResponse readResponse) {
                 ByteString data = readResponse.getData();
                 try {
-                  if (compressed || data.isEmpty()) {
+                  if (out instanceof ZstdDecompressingOutputStream decoder) {
+                    // Let zstd read into its own buffer to avoid ByteString.writeTo's copy.
+                    decoder.writeFrom(data.newInput());
+                  } else if (data.isEmpty()) {
                     data.writeTo(out);
                   } else {
                     writeUncompressed(data, sizeLimitedOut);
