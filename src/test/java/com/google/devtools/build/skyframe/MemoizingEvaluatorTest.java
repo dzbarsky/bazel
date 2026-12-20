@@ -769,6 +769,44 @@ public abstract class MemoizingEvaluatorTest {
   }
 
   @Test
+  public void deleteDirtyPreservesPendingDeletionsAndStillTracksSurvivors() throws Exception {
+    SkyKey source = nonHermeticKey("source");
+    SkyKey stable = skyKey("stable");
+    SkyKey survivor = skyKey("survivor");
+    SkyKey explicit = skyKey("explicit");
+    var obsolete = ImmutableList.of(skyKey("w"), skyKey("x"), skyKey("y"), skyKey("z"));
+    var fixed = new StringValue("fixed");
+    tester.set(source, new StringValue("before"));
+    tester
+        .getOrCreate(stable)
+        .setBuilder((key, env) -> env.getValue(source) == null ? null : fixed);
+    tester.getOrCreate(survivor).addDependency(stable).setComputedValue(COPY);
+    tester.set(explicit, new StringValue("explicit"));
+    for (var key : obsolete) {
+      tester.getOrCreate(key).addDependency(source).setComputedValue(COPY);
+    }
+    var roots = ImmutableList.<SkyKey>builder().add(survivor, explicit).addAll(obsolete).build();
+    tester.eval(/* keepGoing= */ false, roots.toArray(SkyKey[]::new));
+
+    tester.set(source, new StringValue("after"));
+    tester.invalidate();
+    tester.eval(/* keepGoing= */ false, stable);
+    tester.evaluator.deleteKeys(ImmutableList.of(explicit));
+    tester.evaluator.deleteDirty(0, /* keepChangePrunableNodes= */ true);
+
+    tester.eval(/* keepGoing= */ false, new String[0]);
+    var keys = tester.evaluator.getValues().keySet();
+    assertThat(keys).contains(survivor);
+    assertThat(keys).doesNotContain(explicit);
+    assertThat(keys).containsNoneIn(obsolete);
+
+    // The next collection must still see the dirty node that pruning spared.
+    tester.evaluator.deleteDirty(0, /* keepChangePrunableNodes= */ false);
+    tester.eval(/* keepGoing= */ false, new String[0]);
+    assertThat(tester.evaluator.getValues()).doesNotContainKey(survivor);
+  }
+
+  @Test
   public void deleteDirtyKeepsChangePrunableChain() throws Exception {
     // d -> bPrime -> b -> a, and c -> b. Changing a so that b change-prunes and evaluating only c
     // leaves bPrime and d as unenqueued dirty orphans. bPrime is verifiable-clean because its dep b
