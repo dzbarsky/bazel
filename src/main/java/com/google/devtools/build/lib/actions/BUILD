@@ -377,6 +377,7 @@ java_library(
         "MapBasedActionGraph.java",
         "OutputPathOverlaps.java",
         "RichDataProducingAction.java",
+        "RunfilesInputOrder.java",
         "RunfilesTreeAction.java",
     ],
     visibility = [
@@ -410,6 +411,7 @@ java_library(
         ":action_environment",
         ":action_exceptions",
         ":action_graph",
+        ":action_input_map",
         ":action_input_prefetcher",
         ":action_lookup_data",
         ":action_lookup_key",
@@ -700,7 +702,10 @@ java_library(
 
 java_library(
     name = "runfiles_metadata",
-    srcs = ["RunfilesArtifactValue.java"],
+    srcs = [
+        "RunfilesArtifactValue.java",
+        "RunfilesFiles.java",
+    ],
     deps = [
         ":action_input",
         ":artifacts",
@@ -710,7 +715,6 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/skyframe:tree_artifact_value",
         "//src/main/java/com/google/devtools/build/lib/skyframe/serialization/autocodec",
         "//src/main/java/com/google/devtools/build/lib/util",
-        "//src/main/java/com/google/devtools/build/lib/util:hash_codes",
         "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
         "//third_party/java/guava:base",
         "//third_party/java/guava:collect",
