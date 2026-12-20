@@ -12,7 +12,8 @@ fi
 
 artifacts_dir="${1:-artifacts}"
 notes_file="${RELEASE_NOTES_FILE:-$(dirname "${BASH_SOURCE[0]}")/../release-notes/${RELEASE_TAG}.md}"
-release_body="Bazel binaries for Linux, macOS, and Windows. Use USE_BAZEL_VERSION=dzbarsky/${RELEASE_TAG} with Bazelisk."
+owner="${GITHUB_REPOSITORY%%/*}"
+release_body="Bazel binaries for Linux, macOS, and Windows. Use USE_BAZEL_VERSION=${owner}/${RELEASE_TAG} with Bazelisk."
 if [[ -f "${notes_file}" ]]; then
   test -s "${notes_file}"
   release_body+=$'\n\n'"$(cat "${notes_file}")"
