@@ -77,7 +77,17 @@ public final class BuildOptions implements Cloneable {
   public static Map<Label, Object> labelizeStarlarkOptions(Map<String, Object> starlarkOptions) {
     return starlarkOptions.entrySet().stream()
         .collect(
-            Collectors.toMap(e -> Label.parseCanonicalUnchecked(e.getKey()), Map.Entry::getValue));
+            Collectors.toMap(
+                e -> Label.parseCanonicalUnchecked(e.getKey()),
+                e -> canonicalizeStarlarkOption(e.getValue())));
+  }
+
+  /** Normalizes lists for configuration storage. Starlark values must already be immutable. */
+  public static Object canonicalizeStarlarkOption(Object value) {
+    // A CLI list arrives as a Java list. Store it the same way as a transition's list so
+    // restoring its value restores the configuration. Tuples also implement java.util.List
+    // but remain tuples when read in Starlark.
+    return value instanceof List<?> ? Starlark.fromJava(value, /* mutability= */ null) : value;
   }
 
   public static BuildOptions getDefaultBuildOptionsForFragments(
@@ -358,7 +368,7 @@ public final class BuildOptions implements Cloneable {
       for (FragmentOptions fragment : options.getNativeOptions()) {
         this.addFragmentOptions(fragment);
       }
-      this.addStarlarkOptions(options.getStarlarkOptions());
+      starlarkOptions.putAll(options.getStarlarkOptions());
       return this;
     }
 
@@ -397,14 +407,14 @@ public final class BuildOptions implements Cloneable {
      */
     @CanIgnoreReturnValue
     public Builder addStarlarkOptions(Map<Label, Object> options) {
-      starlarkOptions.putAll(options);
+      options.forEach(this::addStarlarkOption);
       return this;
     }
 
     /** Adds a Starlark option to the builder. Overrides previous instances of the same key. */
     @CanIgnoreReturnValue
     public Builder addStarlarkOption(Label key, Object value) {
-      starlarkOptions.put(key, value);
+      starlarkOptions.put(key, canonicalizeStarlarkOption(value));
       return this;
     }
 
