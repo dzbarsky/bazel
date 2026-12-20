@@ -148,8 +148,7 @@ public final class TopLevelStatusEvents {
    * <p>Some special actions e.g. the WorkspaceStatusAction should be excluded from the execution
    * time.
    */
-  public record SomeExecutionStartedEvent(boolean countedInExecutionTime)
-      implements TopLevelStatusEventWithType {
+  public record SomeExecutionStartedEvent(boolean countedInExecutionTime) implements Postable {
 
     public static SomeExecutionStartedEvent create() {
       return new SomeExecutionStartedEvent(/* countedInExecutionTime= */ true);
@@ -158,12 +157,6 @@ public final class TopLevelStatusEvents {
     public static SomeExecutionStartedEvent notCountedInExecutionTime() {
       return new SomeExecutionStartedEvent(/* countedInExecutionTime= */ false);
     }
-
-    @Override
-    public Type getType() {
-      return Type.SOME_EXECUTION_STARTED;
-    }
-
   }
 
   /** An event that marks the successful build of a top-level target, including tests. */
@@ -245,7 +238,6 @@ public final class TopLevelStatusEvents {
     TOP_LEVEL_TARGET_SKIPPED,
     TOP_LEVEL_ENTITY_ANALYSIS_CONCLUDED,
     TOP_LEVEL_TARGET_PENDING_EXECUTION,
-    SOME_EXECUTION_STARTED,
     TOP_LEVEL_TARGET_BUILT,
     TEST_ANALYZED,
     ASPECT_ANALYZED,
