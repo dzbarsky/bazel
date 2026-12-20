@@ -1933,7 +1933,8 @@ public final class FilesystemValueCheckerTest {
   }
 
   @Test
-  public void testRemoteAndLocalTreeArtifacts() throws Exception {
+  public void testRemoteAndLocalTreeArtifacts(@TestParameter boolean plantDirectory)
+      throws Exception {
     // Test that change to local tree files invalidates generating action.
     SkyKey actionKey = ActionLookupData.create(ACTION_LOOKUP_KEY, 0);
 
@@ -1975,7 +1976,11 @@ public final class FilesystemValueCheckerTest {
 
     // Create dir/foo on the local disk and test that it invalidates the associated sky key.
     TreeFileArtifact fooArtifact = TreeFileArtifact.createTreeOutput(treeArtifact, "foo");
-    FileSystemUtils.writeContentAsLatin1(fooArtifact.getPath(), "new-foo-content");
+    if (plantDirectory) {
+      fooArtifact.getPath().createDirectory();
+    } else {
+      FileSystemUtils.writeContentAsLatin1(fooArtifact.getPath(), "new-foo-content");
+    }
     assertThat(
             new FilesystemValueChecker(
                     /* tsgm= */ null,
@@ -1986,7 +1991,7 @@ public final class FilesystemValueCheckerTest {
                     evaluator.getValues(),
                     /* batchStatter= */ null,
                     ModifiedFileSet.EVERYTHING_MODIFIED,
-                    OutputChecker.TRUST_LOCAL_ONLY,
+                    OutputChecker.TRUST_ALL,
                     (ignored, ignored2) -> {}))
         .containsExactly(actionKey);
   }
