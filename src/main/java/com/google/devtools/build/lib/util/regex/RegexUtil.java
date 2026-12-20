@@ -22,6 +22,19 @@ import javax.annotation.Nullable;
 
 /** A utility class for regex-related operations. */
 public final class RegexUtil {
+  // If a regex pattern matches this pattern, it matches like a literal string after unescaping
+  // dots. Both `\` and `.` are disallowed unless they appear as `\.`.
+  // Possessive repetition lets the matcher consume long literals without recursing.
+  private static final Pattern LITERAL_PATTERN_WITH_DOT_UNESCAPED =
+      Pattern.compile("(?:[^\\[\\](){}^$|*+?.\\\\]|\\\\\\.)*+");
+
+  // If a regex matches this pattern, it matches on the suffix of a string. We need to rule out
+  // possessive and reluctant quantifiers, which are the only possible characters after the ".*"
+  // prefix that make it unsafe to drop.
+  // The anchors cannot consume any of the following literal ".*", so they never need to backtrack.
+  private static final Pattern EXTRACT_SUFFIX_MATCH =
+      Pattern.compile("(?:\\^|\\\\A)*+\\.\\*(?<suffix>(?:[^?+].*)?)");
+
   /**
    * Returns a {@link Predicate} that matches the input string (in internal encoding according to
    * {@link com.google.devtools.build.lib.util.StringEncoding}) against the regex pattern with the
@@ -82,56 +95,15 @@ public final class RegexUtil {
     return s -> compiled.find(internalToUnicode(s));
   }
 
-  // Recognize literals and escaped dots. A backslash can occur only as part of "\\.".
   static boolean isLiteralWithEscapedDots(String pattern) {
-    for (int i = 0; i < pattern.length(); i++) {
-      char c = pattern.charAt(i);
-      if (c == '\\') {
-        if (++i == pattern.length() || pattern.charAt(i) != '.') {
-          return false;
-        }
-      } else if ("[](){}^$|*+?.".indexOf(c) >= 0) {
-        return false;
-      }
-    }
-    return true;
+    return LITERAL_PATTERN_WITH_DOT_UNESCAPED.matcher(pattern).matches();
   }
 
   /** Returns the suffix after optional anchors and ".*", or null if this is not a suffix match. */
   @Nullable
   static String extractSuffix(String pattern) {
-    int start = 0;
-    while (start < pattern.length()) {
-      if (pattern.charAt(start) == '^') {
-        start++;
-      } else if (pattern.startsWith("\\A", start)) {
-        start += 2;
-      } else {
-        break;
-      }
-    }
-    if (!pattern.startsWith(".*", start)) {
-      return null;
-    }
-    start += 2;
-    if (start == pattern.length()) {
-      return "";
-    }
-    char first = pattern.charAt(start);
-    if (first == '?' || first == '+') {
-      return null;
-    }
-    // The original extractor's first suffix character was [^?+], followed by a non-DOTALL
-    // ".*". Keep its treatment of supplementary characters and all five line terminators.
-    for (int i = start + Character.charCount(pattern.codePointAt(start));
-        i < pattern.length();
-        i++) {
-      char c = pattern.charAt(i);
-      if (c == '\n' || c == '\r' || c == '\u0085' || c == '\u2028' || c == '\u2029') {
-        return null;
-      }
-    }
-    return pattern.substring(start);
+    var matcher = EXTRACT_SUFFIX_MATCH.matcher(pattern);
+    return matcher.matches() ? matcher.group("suffix") : null;
   }
 
   private static Predicate<String> asMatchingPredicate(Pattern pattern) {
