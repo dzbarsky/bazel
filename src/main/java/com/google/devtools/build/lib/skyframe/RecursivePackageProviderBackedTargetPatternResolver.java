@@ -121,6 +121,12 @@ public final class RecursivePackageProviderBackedTargetPatternResolver
       if (!isPackage(label.getPackageIdentifier())) {
         return null;
       }
+      // Wildcard checks usually miss. Avoid probing the filesystem and computing suggestions
+      // for a discarded error. Match the exact class because subclasses may override getTarget.
+      if (recursivePackageProvider.getClass()
+          == RecursivePackageProvider.PackageBackedRecursivePackageProvider.class) {
+        return getPackage(label.getPackageIdentifier()).getTargetOrNull(label.getName());
+      }
       return recursivePackageProvider.getTarget(eventHandler, label);
     } catch (NoSuchThingException e) {
       return null;
