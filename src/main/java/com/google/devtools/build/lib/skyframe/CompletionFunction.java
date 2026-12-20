@@ -15,7 +15,9 @@ package com.google.devtools.build.lib.skyframe;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
+import static java.util.stream.Collectors.toCollection;
 
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -69,6 +71,7 @@ import com.google.devtools.build.skyframe.SkyFunctionException;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.SkyframeLookupResult;
+import java.util.BitSet;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.function.Supplier;
@@ -195,10 +198,11 @@ public final class CompletionFunction<
 
     ActionExecutionException worstActionExecutionException = null;
     NestedSetBuilder<Cause> rootCausesBuilder = NestedSetBuilder.stableOrder();
-    Set<Artifact> builtArtifacts = new HashSet<>();
+    var builtIndices = new BitSet(allArtifacts.size());
     // Don't double-count files due to Skyframe restarts.
     FilesMetricConsumer currentConsumer = new FilesMetricConsumer();
-    for (Artifact input : allArtifacts) {
+    for (int i = 0; i < allArtifacts.size(); i++) {
+      Artifact input = allArtifacts.get(i);
       try {
         SkyValue artifactValue = deps.getValue(input);
         if (artifactValue == null) {
@@ -213,7 +217,7 @@ public final class CompletionFunction<
               value,
               key);
         } else {
-          builtArtifacts.add(input);
+          builtIndices.set(i);
           ActionInputMapHelper.addToMap(inputMap, input, artifactValue, currentConsumer);
           if (!allArtifactsAreImportant && importantArtifacts.contains(input)) {
             // Calling #addToMap a second time with `input` and `artifactValue` will perform no-op
@@ -250,7 +254,16 @@ public final class CompletionFunction<
     CompletionContext ctx = CompletionContext.create(importantInputMap, pathResolverFactory);
 
     NestedSet<Cause> rootCauses = rootCausesBuilder.build();
+    // Only failure reporting and rewinding need the set. Share it so failure events
+    // reflect any lost outputs removed by ActionRewindStrategy.
+    Supplier<Set<Artifact>> mutableBuiltArtifacts =
+        Suppliers.memoize(
+            () ->
+                builtIndices.stream()
+                    .mapToObj(allArtifacts::get)
+                    .collect(toCollection(HashSet::new)));
     if (!rootCauses.isEmpty()) {
+      Set<Artifact> builtArtifacts = mutableBuiltArtifacts.get();
       RewindPlanResult rewindPlanResult = null;
       if (!builtArtifacts.isEmpty()) {
         // In error bubbling, we may be interrupted by Skyframe. Ensure that the interrupt doesn't
@@ -269,7 +282,7 @@ public final class CompletionFunction<
                   rootCauses,
                   ctx,
                   artifactsToBuild,
-                  builtArtifacts,
+                  mutableBuiltArtifacts,
                   inputMap);
         } finally {
           if (interruptedDuringErrorBubbling) {
@@ -320,7 +333,7 @@ public final class CompletionFunction<
             rootCauses,
             ctx,
             artifactsToBuild,
-            builtArtifacts,
+            mutableBuiltArtifacts,
             inputMap);
     if (rewindPlanResult != null) {
       // Either initiates action rewinding to generate lost inputs or requests a Skyframe restart to
@@ -487,7 +500,7 @@ public final class CompletionFunction<
       NestedSet<Cause> rootCauses,
       CompletionContext ctx,
       ArtifactsToBuild artifactsToBuild,
-      Set<Artifact> builtArtifacts,
+      Supplier<Set<Artifact>> builtArtifacts,
       ActionInputMap inputMap)
       throws CompletionFunctionException, InterruptedException {
     var importantOutputHandler =
@@ -533,14 +546,14 @@ public final class CompletionFunction<
           ImmutableSet.copyOf(Artifact.keys(artifactsRelevantForRewinding)),
           lostOutputs.byDigest(),
           metadataProvider,
-          builtArtifacts,
+          builtArtifacts.get(),
           env);
     } catch (ActionRewindException | ImportantOutputException e) {
       LabelCause cause = new LabelCause(label, e.getDetailedExitCode());
       rootCauses = NestedSetBuilder.fromNestedSet(rootCauses).add(cause).build();
       env.getListener().handle(completor.getRootCauseError(key, value, cause, env));
       skyframeActionExecutor.recordExecutionError();
-      postFailedEvent(key, value, rootCauses, ctx, artifactsToBuild, builtArtifacts, env);
+      postFailedEvent(key, value, rootCauses, ctx, artifactsToBuild, builtArtifacts.get(), env);
       throw new CompletionFunctionException(
           new TopLevelOutputException(e.getMessage(), e.getDetailedExitCode()));
     }
