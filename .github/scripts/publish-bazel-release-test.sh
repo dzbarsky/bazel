@@ -16,7 +16,7 @@ import hashlib, json, os, pathlib, subprocess, sys
 args = sys.argv[1:]
 case = os.environ['MOCK_CASE']
 state = pathlib.Path(os.environ['MOCK_STATE'])
-repo = 'repos/dzbarsky/bazel'
+repo = 'repos/hermeticbuild/bazel'
 tag = os.environ['RELEASE_TAG']
 sha = os.environ['GITHUB_SHA']
 def fail():
@@ -70,7 +70,7 @@ elif method == 'POST' and endpoint == repo + '/releases':
     assert fields['draft'] == 'true'
     assert fields['target_commitish'] == sha
     assert fields['tag_name'] == tag
-    expected_body = f'Bazel binaries for Linux, macOS, and Windows. Use USE_BAZEL_VERSION=dzbarsky/{tag} with Bazelisk.'
+    expected_body = f'Bazel binaries for Linux, macOS, and Windows. Use USE_BAZEL_VERSION=hermeticbuild/{tag} with Bazelisk.'
     if case == 'release_notes':
         expected_body += '\n\n## Changes\n\n- Preserve `toolchain_type` aliases.'
     assert fields['body'] == expected_body, fields['body']
@@ -116,7 +116,7 @@ with tempfile.TemporaryDirectory(prefix='publication-test-', dir=root) as tempor
     (temporary / 'bin/gh').write_text(mock)
     (temporary / 'bin/gh').chmod(0o755)
     environment = dict(os.environ, PATH=str(temporary / 'bin') + os.pathsep + os.environ['PATH'],
-                       GITHUB_REPOSITORY='dzbarsky/bazel', GITHUB_SHA='1' * 40,
+                       GITHUB_REPOSITORY='hermeticbuild/bazel', GITHUB_SHA='1' * 40,
                        GITHUB_REF_NAME='release-10.0.0-pre.20261021.1rc1',
                        RELEASE_TAG='10.0.0-pre.20261021.1', GH_TOKEN='', GITHUB_TOKEN='')
     cases = ['success', 'release_notes', 'missing_notes', 'wrong_remote_body',

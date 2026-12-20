@@ -1,10 +1,10 @@
-# dzbarsky/bazel: master and rolling releases
+# hermeticbuild/bazel: master and rolling releases
 
-`master` in `dzbarsky/bazel` is the maintained fork: all custom Bazel patches
+`master` in `hermeticbuild/bazel` is the maintained fork: all custom Bazel patches
 must be present on top of a recent `bazelbuild/bazel:master`. Keep new fixes
 on the fork's `master`, then cut each release branch from that commit.
 The local remote names used here are `origin` for `bazelbuild/bazel` and
-`fork` for `dzbarsky/bazel`; check `git remote -v` before pushing.
+`fork` for `hermeticbuild/bazel`; check `git remote -v` before pushing.
 
 ## Updating master and keeping the patches
 
@@ -53,9 +53,9 @@ For example, the first release on 2026-10-21 is:
 - GitHub tag, release name, and compiled `--embed_label`:
   `10.0.0-pre.20261021.1`
 - Consumer `.bazelversion` or `USE_BAZEL_VERSION`:
-  `dzbarsky/10.0.0-pre.20261021.1`
+  `hermeticbuild/10.0.0-pre.20261021.1`
 - Bazelisk's fork URL:
-  `https://github.com/dzbarsky/bazel/releases/download/10.0.0-pre.20261021.1/bazel-10.0.0-pre.20261021.1-<os>-<arch>[.exe]`
+  `https://github.com/hermeticbuild/bazel/releases/download/10.0.0-pre.20261021.1/bazel-10.0.0-pre.20261021.1-<os>-<arch>[.exe]`
 
 `rc1` belongs only in the branch name, as in upstream rolling branches.
 Do not add a `dzbarsky` suffix to the version or stamp: `bazel_features`
