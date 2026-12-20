@@ -387,6 +387,17 @@ public class GlobCacheTest {
         .isEmpty();
   }
 
+  @Test
+  public void overlappingGlobs_countEachStatListingAndDirentOnce() throws Exception {
+    var both = cache.getGlobUnsortedAsync("foo/*.js", Globber.Operation.FILES);
+    var first = cache.getGlobUnsortedAsync("foo/first.*", Globber.Operation.FILES);
+
+    assertThat(both.get()).hasSize(2);
+    assertThat(first.get()).hasSize(1);
+    // Two stats (package root and foo), one listing (foo) and its two dirents.
+    assertThat(cache.getGlobFilesystemOperationCost()).isEqualTo(5L);
+  }
+
   private void assertEmpty(Collection<?> glob) {
     assertThat(glob).isEmpty();
   }
