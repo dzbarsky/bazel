@@ -4408,8 +4408,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
           filesystemValues = graph.collectDoneValues(keyFilter::applies);
         }
         batchDirtyResult =
-            fsvc.getDirtyKeys(
-                filesystemValues, new UnionDirtinessChecker(ImmutableList.copyOf(dirtinessCheckers)));
+            fsvc.getDirtyKeys(filesystemValues, new UnionDirtinessChecker(dirtinessCheckers));
       }
       if (externalDirtinessChecker != null) {
         recordingDiffer.invalidate(
