@@ -632,6 +632,25 @@ EOF
   || fail "Expected toplevel output bazel-bin/a/foo.txt to be downloaded"
 }
 
+function test_minimal_build_with_links_stages_readable_manifest() {
+  add_rules_shell MODULE.bazel
+  cat > BUILD <<'EOF'
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+sh_binary(name = "app", srcs = ["app.sh"], data = ["data.txt"])
+EOF
+  touch data.txt
+  echo '#!/bin/sh' > app.sh
+  chmod +x app.sh
+
+  bazel build --remote_executor="grpc://localhost:${worker_port}" \
+    --remote_download_minimal --file_write_strategy=remote \
+    --experimental_remotable_source_manifests --build_runfile_links \
+    //:app || fail "failed to build app"
+
+  local manifest="bazel-bin/app${EXE_EXT}.runfiles/MANIFEST"
+  grep -q '^_main/data[.]txt ' "$manifest" || fail "$manifest has no entry for data.txt"
+}
+
 function test_download_toplevel_test_rule() {
   # Test that using --remote_download_toplevel downloads test.log and test.xml
   # for a test or coverage command, but the test binary is only downloaded for
@@ -2385,17 +2404,24 @@ sh_binary(
 EOF
   cat > a/bin.sh <<'EOF'
 #!/bin/sh
+set -e
+grep -q '^_main/a/data[.]txt ' "$0.runfiles_manifest"
 cat a/data.txt
 EOF
   chmod +x a/bin.sh
 
-  bazel run \
-    --remote_executor=grpc://localhost:${worker_port} \
-    --remote_download_minimal \
-    --nobuild_runfile_manifests \
-    --experimental_remotable_source_manifests \
-    --enable_runfiles=yes \
-    //a:bin >& $TEST_log || fail "Failed to run //a:bin without build-time manifests"
+  local flags=(
+    "--remote_executor=grpc://localhost:${worker_port}"
+    --remote_download_minimal
+    --nobuild_runfile_manifests
+    --file_write_strategy=remote
+    --experimental_remotable_source_manifests
+    --experimental_merged_skyframe_analysis_execution
+    --enable_runfiles=yes
+  )
+  bazel build "${flags[@]}" --output_groups=+_runfiles_for_run_INTERNAL_ //a:bin \
+    || fail "failed to build the run-only manifest"
+  bazel run "${flags[@]}" //a:bin >& "$TEST_log" || fail "first run could not read its runfiles"
 
   expect_log "data-message"
 }
