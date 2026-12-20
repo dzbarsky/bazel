@@ -16,6 +16,7 @@ package com.google.devtools.build.lib.skyframe;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 
+import com.google.common.collect.ForwardingSet;
 import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -184,7 +185,7 @@ public final class CompletionFunction<
     ActionExecutionException worstActionExecutionException = null;
     ActionExecutionException firstCacheProbeMiss = null;
     NestedSetBuilder<Cause> rootCausesBuilder = NestedSetBuilder.stableOrder();
-    Set<Artifact> builtArtifacts = new HashSet<>();
+    Set<Artifact> builtArtifacts = new BuiltArtifacts(allArtifacts);
     // Don't double-count files due to Skyframe restarts.
     FilesMetricConsumer currentConsumer = new FilesMetricConsumer();
     for (Artifact input : allArtifacts) {
@@ -511,6 +512,39 @@ public final class CompletionFunction<
     @Override
     public boolean isCatastrophic() {
       return actionException != null && actionException.isCatastrophe();
+    }
+  }
+
+  /** The usual completion adds every output in order and never reads the set. */
+  private static final class BuiltArtifacts extends ForwardingSet<Artifact> {
+    private final ImmutableList<Artifact> outputs;
+    private int prefix;
+    @Nullable private Set<Artifact> built;
+
+    BuiltArtifacts(ImmutableList<Artifact> outputs) {
+      this.outputs = outputs;
+    }
+
+    @Override
+    public boolean add(Artifact artifact) {
+      // outputs comes from a flattened depset, so this artifact is new.
+      if (built == null && prefix < outputs.size() && outputs.get(prefix) == artifact) {
+        prefix++;
+        return true;
+      }
+      return delegate().add(artifact);
+    }
+
+    @Override
+    protected Set<Artifact> delegate() {
+      if (built == null) {
+        // Replay the same insertions so the output handler sees the same iteration order.
+        built = new HashSet<>();
+        for (int i = 0; i < prefix; i++) {
+          built.add(outputs.get(i));
+        }
+      }
+      return built;
     }
   }
 }
