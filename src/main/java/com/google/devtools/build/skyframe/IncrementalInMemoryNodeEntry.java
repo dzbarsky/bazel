@@ -445,7 +445,7 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
    * still present and was not changed more recently than {@link #lastEvaluatedVersion}.
    */
   @Nullable
-  final Iterable<SkyKey> lastBuildDepsIfChangePrunable() {
+  final synchronized Iterable<SkyKey> lastBuildDepsIfChangePrunable() {
     var localDirtyBuildingState = dirtyBuildingState;
     if (localDirtyBuildingState == null
         || !localDirtyBuildingState.isIncremental()
@@ -453,7 +453,7 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
       return null;
     }
     try {
-      return localDirtyBuildingState.getLastBuildDirectDeps().getAllElementsAsIterable();
+      return localDirtyBuildingState.getLastBuildDirectDepsAsIterable();
     } catch (InterruptedException e) {
       // An incremental dirty state returns its stored deps without blocking.
       throw new IllegalStateException(e);
@@ -559,7 +559,7 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
 
   /** {@link DirtyBuildingState} for a node on an incremental build. */
   private static class IncrementalBuildingState extends DirtyBuildingState {
-    // Keep saved deps compressed until they are inspected.
+    // Keep saved deps compressed until a caller needs their group boundaries.
     private Object lastBuildDirectDeps;
     private final SkyValue lastBuildValue;
 
@@ -587,6 +587,15 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
             GroupedDeps.decompress(GroupedDeps.castAsCompressed(lastBuildDirectDeps));
       }
       return (GroupedDeps) lastBuildDirectDeps;
+    }
+
+    @Override
+    final Iterable<SkyKey> getLastBuildDirectDepsAsIterable() {
+      // A GC scan can visit every dirty node. Leave its saved deps compressed.
+      Object deps = lastBuildDirectDeps;
+      return deps instanceof GroupedDeps grouped
+          ? grouped.getAllElementsAsIterable()
+          : GroupedDeps.compressedToIterable(GroupedDeps.castAsCompressed(deps));
     }
 
     @Override
