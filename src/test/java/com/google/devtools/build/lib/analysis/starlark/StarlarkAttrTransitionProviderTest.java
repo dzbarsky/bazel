@@ -64,6 +64,7 @@ import net.starlark.java.eval.EvalException;
 import net.starlark.java.eval.Starlark;
 import net.starlark.java.eval.StarlarkInt;
 import net.starlark.java.eval.StarlarkList;
+import net.starlark.java.eval.Tuple;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -3835,9 +3836,9 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
 
         def _t_impl(settings, attr):
             if "foo" in settings["//test/starlark:a"]:
-                return {"//test/starlark:b": ["bar"]}
+                return {"//test/starlark:alias_b": ("baz",)}
             else:
-                return {"//test/starlark:b": ["baz"]}
+                return {"//test/starlark:alias_b": ["baz"]}
 
         def _r_impl(ctx):
             pass
@@ -3849,7 +3850,7 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
         t = transition(
             implementation = _t_impl,
             inputs = ["//test/starlark:a"],
-            outputs = ["//test/starlark:b"],
+            outputs = ["//test/starlark:alias_b"],
         )
         r = rule(
             implementation = _r_impl,
@@ -3870,8 +3871,10 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
 
         s(
             name = "b",
-            build_setting_default = "",
+            build_setting_default = "baz",
         )
+
+        alias(name = "alias_b", actual = ":b")
 
         r(
             name = "c",
@@ -3885,6 +3888,14 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
         /* doAnalysis= */ true,
         new EventBus());
     assertNoEvents();
+    var root = getConfiguredTarget("//test/starlark:c");
+    var dep = getDirectPrerequisite(root, "//test/starlark:b");
+    assertThat(dep.getConfigurationKey()).isEqualTo(root.getConfigurationKey());
+
+    useConfiguration("--//test/starlark:a=foo", "--//test/starlark:b=custom");
+    root = getConfiguredTarget("//test/starlark:c");
+    dep = getDirectPrerequisite(root, "//test/starlark:b");
+    assertThat(getStarlarkOption(dep, "//test/starlark:b")).isInstanceOf(Tuple.class);
   }
 
   @Test

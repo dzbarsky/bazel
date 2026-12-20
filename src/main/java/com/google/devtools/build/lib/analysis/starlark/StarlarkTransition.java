@@ -14,7 +14,6 @@
 package com.google.devtools.build.lib.analysis.starlark;
 
 import com.google.common.base.Preconditions;
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
@@ -29,13 +28,13 @@ import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.LabelConstants;
 import com.google.devtools.build.lib.packages.Type;
 import com.google.devtools.build.lib.packages.Type.ConversionException;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Set;
+import net.starlark.java.eval.Starlark;
 
 /** A marker class for configuration transitions that are defined in Starlark. */
 public abstract class StarlarkTransition implements ConfigurationTransition {
@@ -272,16 +271,19 @@ public abstract class StarlarkTransition implements ConfigurationTransition {
                     + " in transition using a starlark list instead of single value '%s'",
                 setting, newValue));
       }
-      List<Object> convertedValue = new ArrayList<>();
       Type<?> type = details.buildSettingToType().get(setting);
       for (Object value : rawNewValueAsList) {
         try {
-          convertedValue.add(type.convert(value, maybeAliasSetting));
+          type.convert(value, maybeAliasSetting);
         } catch (ConversionException e) {
           throw new TransitionException(e);
         }
       }
-      return convertedValue.equals(ImmutableList.of(details.buildSettingToDefault().get(setting)));
+      // The default is already a list. Compare the values a rule would see so that, for
+      // example, a tuple stays distinct from a list with the same elements.
+      Object defaultValue = details.buildSettingToDefault().get(setting);
+      return Starlark.fromJava(newValue, /* mutability= */ null)
+          .equals(Starlark.fromJava(defaultValue, /* mutability= */ null));
     } else {
       // if this setting does not allow multiple settings
       Object convertedValue;
