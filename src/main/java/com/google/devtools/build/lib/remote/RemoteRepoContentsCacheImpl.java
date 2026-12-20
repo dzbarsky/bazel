@@ -69,7 +69,6 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.WorkerSkyKeyComputeState;
-import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.ExtensionRegistryLite;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -118,7 +117,6 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
   private static final String MARKER_FILE_PATH = ".recorded_inputs";
   private static final String REPO_DIRECTORY_PATH = "repo_contents";
   private static final int MAX_INLINE_RECORDED_INPUT_BYTES = 4096;
-
   private static final int MAX_INLINE_TERMINAL_TREE_BYTES = 4096;
   private static final boolean INLINE_TERMINAL_TREE =
       Boolean.getBoolean("bazel.repo_cache_inline_terminal_tree");
@@ -328,14 +326,10 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         markerFileContentFuture = immediateFuture(markerFile.getContents().toByteArray());
       }
       // A local action-cache lookup already read and parsed the tree to refresh its blobs.
+      // A remote hit can also include a digest-verified copy of the Tree.
       var repoDirectory = finalEntry.repoDirectory();
-      Tree tree = finalEntry.diskTree();
-      if (tree == null && INLINE_TERMINAL_TREE) {
-        tree =
-            readInlineTerminalTree(repoDirectory.getTreeDigest(), finalEntry.auxiliaryMetadata());
-      }
-      if (tree != null) {
-        repoDirectoryContentFuture = immediateFuture(tree);
+      if (finalEntry.tree() != null) {
+        repoDirectoryContentFuture = immediateFuture(finalEntry.tree());
       } else {
         repoDirectoryContentFuture =
             transformAsync(
@@ -400,30 +394,6 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     try (var span = profile(repoName, "Install cached repository")) {
       return remoteFs.injectRemoteRepo(repoName, repoContents, markerFileContent, env);
     }
-  }
-
-  @Nullable
-  private Tree readInlineTerminalTree(Digest digest, List<Any> metadata) {
-    if (digest.getSizeBytes() <= 0 || digest.getSizeBytes() > MAX_INLINE_TERMINAL_TREE_BYTES) {
-      return null;
-    }
-    for (var hint : metadata) {
-      if (!hint.getTypeUrl().equals(UploadManifest.INLINE_TREE_TYPE_URL)) {
-        continue;
-      }
-      ByteString bytes = hint.getValue();
-      if (bytes.size() != digest.getSizeBytes()
-          || !digest.equals(cache.digestUtil().compute(bytes))) {
-        continue;
-      }
-      try {
-        return Tree.parseFrom(bytes, ExtensionRegistryLite.getEmptyRegistry());
-      } catch (InvalidProtocolBufferException e) {
-        // The advisory copy is unavailable. Let the ordinary CAS read determine the result.
-        return null;
-      }
-    }
-    return null;
   }
 
   private static SilentCloseable profile(RepositoryName repo, String phase) {
@@ -588,14 +558,9 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
      *
      * @param repoDirectory the contents of the repository directory
      * @param markerFile the contents of the repository's marker file
-     * @param diskTree the tree parsed by the disk cache, if available
-     * @param auxiliaryMetadata any advisory repository metadata returned by the action cache
+     * @param tree the tree from the disk cache or inline metadata, if available
      */
-    record Final(
-        OutputDirectory repoDirectory,
-        OutputFile markerFile,
-        @Nullable Tree diskTree,
-        List<Any> auxiliaryMetadata)
+    record Final(OutputDirectory repoDirectory, OutputFile markerFile, @Nullable Tree tree)
         implements CacheEntry {}
 
     /**
@@ -689,11 +654,15 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     if (actionResult.getOutputFilesCount() == 1
         && actionResult.getOutputDirectoriesCount() == 1
         && actionResult.getOutputSymlinksCount() == 0) {
+      Tree tree = null;
+      if (cachedActionResult.cacheName().equals("disk")) {
+        tree = diskTree.get();
+      } else if (INLINE_TERMINAL_TREE && !cache.hasDiskCache()) {
+        // With a disk cache, the normal download also stores the Tree for offline hits.
+        tree = readInlineTree(actionResult);
+      }
       return new CacheEntry.Final(
-          actionResult.getOutputDirectories(0),
-          actionResult.getOutputFiles(0),
-          cachedActionResult.cacheName().equals("disk") ? diskTree.get() : null,
-          actionResult.getExecutionMetadata().getAuxiliaryMetadataList());
+          actionResult.getOutputDirectories(0), actionResult.getOutputFiles(0), tree);
     }
     if (!(actionResult.getOutputFilesCount() == 0
         && actionResult.getOutputDirectoriesCount() == 0
@@ -773,6 +742,31 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         cache.downloadBlob(context, actionResult.getStdoutDigest()),
         stdout -> StringUnsafe.newInstance(stdout, StringUnsafe.LATIN1),
         directExecutor());
+  }
+
+  @Nullable
+  private Tree readInlineTree(ActionResult result) {
+    Digest digest = result.getOutputDirectories(0).getTreeDigest();
+    if (digest.getSizeBytes() <= 0 || digest.getSizeBytes() > MAX_INLINE_TERMINAL_TREE_BYTES) {
+      return null;
+    }
+    for (var metadata : result.getExecutionMetadata().getAuxiliaryMetadataList()) {
+      if (!metadata.getTypeUrl().equals(UploadManifest.INLINE_TREE_TYPE_URL)) {
+        continue;
+      }
+      ByteString bytes = metadata.getValue();
+      if (bytes.size() != digest.getSizeBytes()
+          || !digest.equals(cache.digestUtil().compute(bytes))) {
+        continue;
+      }
+      try {
+        return Tree.parseFrom(bytes, ExtensionRegistryLite.getEmptyRegistry());
+      } catch (InvalidProtocolBufferException e) {
+        // Let the ordinary CAS read determine the result if the advisory copy can't be parsed.
+        return null;
+      }
+    }
+    return null;
   }
 
   private String maybeGetStackTrace(Exception e) {
