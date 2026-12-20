@@ -454,6 +454,25 @@ public final class HeaderDiscoveryTest {
                 NestedSetBuilder.emptySet(Order.STABLE_ORDER)));
   }
 
+  @Test
+  public void nestedHeaderUnderMappedTree_resolvesToTreeArtifact() throws Exception {
+    TreeArtifact tree = treeArtifact(derivedRoot.getRelative("tree"));
+
+    var inputs =
+        HeaderDiscovery.discoverInputsFromDependencies(
+            nonWindowsAction(),
+            sourceArtifact("compile.cc"),
+            /* shouldValidateInclusions= */ true,
+            ImmutableList.of(PathFragment.create("mapped/derived/tree/sub/header.h")),
+            /* permittedSystemIncludePrefixes= */ ImmutableList.of(),
+            NestedSetBuilder.create(Order.STABLE_ORDER, tree),
+            execRoot,
+            mock(ArtifactResolver.class),
+            PathFragment.create("mapped")::getRelative);
+
+    assertThat(inputs.toList()).containsExactly(tree);
+  }
+
   // Helpers
 
   private NestedSet<Artifact> discoverInputs(
