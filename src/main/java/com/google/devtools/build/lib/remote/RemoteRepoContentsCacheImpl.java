@@ -579,7 +579,10 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     while (!currentHashes.isEmpty()) {
       var nextHashes = ImmutableList.<String>builder();
       for (var hash : currentHashes) {
-        switch (fetchCacheEntry(env, context, repoName, hash)) {
+        // A final entry under the initial hash normally needs only the marker header,
+        // which fetchMarker can reconstruct. Keep requesting all other markers inline.
+        boolean inlineMarker = cache.hasDiskCache() || !hash.equals(predeclaredInputHash);
+        switch (fetchCacheEntry(env, context, repoName, hash, inlineMarker)) {
           case CacheEntry.Final finalEntry -> {
             return finalEntry;
           }
@@ -606,12 +609,11 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       SkyFunction.Environment env,
       RemoteActionExecutionContext context,
       RepositoryName repoName,
-      String inputHash)
+      String inputHash,
+      boolean inlineMarker)
       throws IOException, InterruptedException {
     var actionKey = new ActionKey(cache.digestUtil().compute(buildAction(inputHash)));
-    // The marker file is read right after and thus requested to be inlined. If the action result
-    // is an intermediate node, the full result will be contained in the stdout, which should thus
-    // also be inlined.
+    // Intermediate entries store their inputs in stdout, so always ask the server to inline it.
     var diskTree = new AtomicReference<Tree>();
     CombinedCache.CachedActionResult cachedActionResult;
     try (var span = profile(repoName, "Read cache action result")) {
@@ -620,7 +622,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
               context,
               actionKey,
               /* inlineOutErr= */ true,
-              ImmutableSet.of(MARKER_FILE_PATH),
+              inlineMarker ? ImmutableSet.of(MARKER_FILE_PATH) : ImmutableSet.of(),
               diskTree::set);
       WorkerSkyKeyComputeState.yieldForFuture(env, cachedActionResultFuture);
       cachedActionResult = getFromFuture(cachedActionResultFuture);
