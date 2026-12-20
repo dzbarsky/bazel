@@ -13,8 +13,8 @@
 // limitations under the License.
 package com.google.devtools.build.lib.actions;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.actions.Artifact.ConstantMetadataArtifact;
 import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
@@ -32,13 +32,12 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiFunction;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 
@@ -51,7 +50,7 @@ public class ArtifactFactory implements ArtifactResolver {
   private final PathFragment derivedPathPrefix;
 
   /** Cache of source artifacts. */
-  private final SourceArtifactCache sourceArtifactCache = new SourceArtifactCache();
+  private volatile SourceArtifactCache sourceArtifactCache = new SourceArtifactCache();
 
   private volatile UnaryOperator<PathFragment> execPathCanonicalizer = UnaryOperator.identity();
 
@@ -69,125 +68,75 @@ public class ArtifactFactory implements ArtifactResolver {
       }
     }
 
-    /**
-     * The main Path to source artifact cache. There will always be exactly one canonical artifact
-     * for a given source path.
-     *
-     * <p>Exact-case lookups use this {@link ConcurrentHashMap} directly in O(1) time without
-     * case-insensitive comparator overhead or skiplist node allocations.
-     */
     private final ConcurrentHashMap<PathFragment, Entry> pathToSourceArtifact =
         new ConcurrentHashMap<>();
 
-    private final Object caseInsensitiveIndexLock = new Object();
-
-    /**
-     * Secondary case-insensitive index, lazily initialized on the first case-insensitive lookup.
-     *
-     * <p>Published in two stages to guarantee linearizability with concurrent writers:
-     *
-     * <ol>
-     *   <li>Writers check {@link #caseInsensitiveIndexForWrites} after updating {@link
-     *       #pathToSourceArtifact}.
-     *   <li>Initializers publish {@link #caseInsensitiveIndexForWrites} before backfilling existing
-     *       keys from {@link #pathToSourceArtifact}, and only publish {@link
-     *       #caseInsensitiveIndexForReads} once the backfill is complete.
-     * </ol>
-     *
-     * <p>Values are either a single exact {@link PathFragment} or a {@link CopyOnWriteArrayList} of
-     * exact {@link PathFragment}s when multiple distinct casings share the same case-insensitive
-     * key. The primary {@link #pathToSourceArtifact} map remains the single source of truth for
-     * {@link Entry} instances and build-id validity.
-     */
-    @Nullable
-    private volatile ConcurrentSkipListMap<
-            PathFragment, Object /* PathFragment | CopyOnWriteArrayList<PathFragment> */>
-        caseInsensitiveIndexForWrites;
-
-    @Nullable
-    private volatile ConcurrentSkipListMap<
-            PathFragment, Object /* PathFragment | CopyOnWriteArrayList<PathFragment> */>
-        caseInsensitiveIndexForReads;
+    // Both references point to the same index. Writers add new paths as soon as construction
+    // begins. Readers wait until the index includes the paths already in pathToSourceArtifact.
+    @Nullable private volatile CaseInsensitiveIndex indexForWrites;
+    private final Supplier<CaseInsensitiveIndex> indexForReads =
+        Suppliers.memoize(this::initializeCaseInsensitiveIndex);
 
     /** Id of current build. Has to be increased every time before analysis starts. */
     private int buildId = -1;
 
-    @Nullable
-    private Entry getEntry(PathFragment execPath) {
-      return pathToSourceArtifact.get(execPath);
-    }
-
     private Entry computeEntry(
         PathFragment execPath, BiFunction<PathFragment, Entry, Entry> computeFunction) {
       Entry result = pathToSourceArtifact.compute(execPath, computeFunction);
-      if (result != null) {
-        ConcurrentSkipListMap<PathFragment, Object> index = caseInsensitiveIndexForWrites;
-        if (index != null) {
-          indexPath(index, result.artifact().getExecPath());
-        }
+      CaseInsensitiveIndex index = indexForWrites;
+      if (index != null) {
+        index.add(result.artifact().getExecPath());
       }
       return result;
     }
 
-    private ConcurrentSkipListMap<PathFragment, Object> getOrInitCaseInsensitiveIndex() {
-      ConcurrentSkipListMap<PathFragment, Object> index = caseInsensitiveIndexForReads;
-      if (index != null) {
-        return index;
-      }
-      synchronized (caseInsensitiveIndexLock) {
-        index = caseInsensitiveIndexForReads;
-        if (index != null) {
-          return index;
-        }
-        ConcurrentSkipListMap<PathFragment, Object> newIndex =
-            new ConcurrentSkipListMap<>(PathFragment::compareToIgnoringCase);
-        // Publish for writers before scanning pathToSourceArtifact so any concurrent insertion
-        // that misses the backfill scan will observe newIndex and index its own key.
-        caseInsensitiveIndexForWrites = newIndex;
-        for (PathFragment existingPath : pathToSourceArtifact.keySet()) {
-          indexPath(newIndex, existingPath);
-        }
-        caseInsensitiveIndexForReads = newIndex;
-        return newIndex;
-      }
+    private CaseInsensitiveIndex initializeCaseInsensitiveIndex() {
+      var index = new CaseInsensitiveIndex();
+      indexForWrites = index;
+      pathToSourceArtifact.keySet().forEach(index::add);
+      return index;
     }
 
-    @SuppressWarnings("unchecked")
-    private static void indexPath(
-        ConcurrentSkipListMap<PathFragment, Object> index, PathFragment execPath) {
-      Object previous = index.putIfAbsent(execPath, execPath);
-      if (previous == null || execPath.equals(previous)) {
-        return;
+    private static final class CaseInsensitiveIndex {
+      private final ConcurrentSkipListMap<PathFragment, PathFragment> firstSpellings =
+          new ConcurrentSkipListMap<>(PathFragment::compareToIgnoringCase);
+
+      // Only paths with more than one spelling need a list, keyed by the first spelling.
+      private final ConcurrentHashMap<PathFragment, ImmutableList<PathFragment>> collisions =
+          new ConcurrentHashMap<>();
+
+      void add(PathFragment path) {
+        PathFragment first = firstSpellings.putIfAbsent(path, path);
+        if (first == null || first.equals(path)) {
+          return;
+        }
+        collisions.compute(
+            first,
+            (key, paths) -> {
+              if (paths == null) {
+                return ImmutableList.of(first, path);
+              }
+              return paths.contains(path)
+                  ? paths
+                  : ImmutableList.<PathFragment>builder().addAll(paths).add(path).build();
+            });
       }
 
-      // Only paths with multiple spellings need a list.
-      index.computeIfPresent(
-          execPath,
-          (key, current) ->
-              switch (current) {
-                case PathFragment existingPath ->
-                    new CopyOnWriteArrayList<>(new PathFragment[] {existingPath, execPath});
-                case CopyOnWriteArrayList<?> rawPaths -> {
-                  var paths = (CopyOnWriteArrayList<PathFragment>) rawPaths;
-                  paths.addIfAbsent(execPath);
-                  yield paths;
-                }
-                default ->
-                    throw new IllegalStateException(
-                        "Unexpected index object type: %s, value: %s"
-                            .formatted(current.getClass(), current));
-              });
-    }
-
-    boolean hasCaseInsensitiveIndex() {
-      return caseInsensitiveIndexForReads != null;
+      ImmutableList<PathFragment> spellings(PathFragment path) {
+        PathFragment first = firstSpellings.get(path);
+        if (first == null) {
+          return ImmutableList.of();
+        }
+        var paths = collisions.get(first);
+        return paths == null ? ImmutableList.of(first) : paths;
+      }
     }
 
     /** Returns artifact if it present in the cache, otherwise null. */
     @Nullable
     @ThreadSafe
     SourceArtifact getArtifact(PathFragment execPath) {
-      Entry cacheEntry = getEntry(execPath);
+      Entry cacheEntry = pathToSourceArtifact.get(execPath);
       return cacheEntry == null ? null : cacheEntry.artifact();
     }
 
@@ -201,39 +150,8 @@ public class ArtifactFactory implements ArtifactResolver {
     @Nullable
     @ThreadSafe
     SourceArtifact getArtifactIfValid(PathFragment execPath) {
-      Entry cacheEntry = getEntry(execPath);
+      Entry cacheEntry = pathToSourceArtifact.get(execPath);
       return (cacheEntry == null || cacheEntry.isInvalid(buildId)) ? null : cacheEntry.artifact();
-    }
-
-    /**
-     * Returns all entries with case-insensitively equivalent exec paths. The returned list contains
-     * the raw cache entries, which may or may not be valid for the current build.
-     */
-    @SuppressWarnings("unchecked")
-    @ThreadSafe
-    private ImmutableList<Entry> getEntriesWithAsciiCaseInsensitivePath(PathFragment execPath) {
-      Object indexObject = getOrInitCaseInsensitiveIndex().get(execPath);
-      return switch (indexObject) {
-        case null -> ImmutableList.of();
-        case PathFragment exactPath -> {
-          Entry entry = pathToSourceArtifact.get(exactPath);
-          yield entry == null ? ImmutableList.of() : ImmutableList.of(entry);
-        }
-        case CopyOnWriteArrayList<?> exactPaths -> {
-          var entries = ImmutableList.<Entry>builderWithExpectedSize(exactPaths.size());
-          for (PathFragment exactPath : (CopyOnWriteArrayList<PathFragment>) exactPaths) {
-            Entry entry = pathToSourceArtifact.get(exactPath);
-            if (entry != null) {
-              entries.add(entry);
-            }
-          }
-          yield entries.build();
-        }
-        default ->
-            throw new IllegalStateException(
-                "Unexpected index object type: %s, value: %s"
-                    .formatted(indexObject.getClass(), indexObject));
-      };
     }
 
     /**
@@ -247,7 +165,8 @@ public class ArtifactFactory implements ArtifactResolver {
     @ThreadSafe
     private ImmutableList<SourceArtifact> getValidArtifactsWithAsciiCaseInsensitivePath(
         PathFragment execPath) {
-      return getEntriesWithAsciiCaseInsensitivePath(execPath).stream()
+      return indexForReads.get().spellings(execPath).stream()
+          .map(pathToSourceArtifact::get)
           .filter(entry -> !entry.isInvalid(buildId))
           .map(Entry::artifact)
           .collect(ImmutableList.toImmutableList());
@@ -262,22 +181,14 @@ public class ArtifactFactory implements ArtifactResolver {
     @ThreadSafe
     ImmutableList<SourceArtifact> getAllArtifactsWithAsciiCaseInsensitivePath(
         PathFragment execPath) {
-      return getEntriesWithAsciiCaseInsensitivePath(execPath).stream()
+      return indexForReads.get().spellings(execPath).stream()
+          .map(pathToSourceArtifact::get)
           .map(Entry::artifact)
           .collect(ImmutableList.toImmutableList());
     }
 
     void newBuild() {
       buildId++;
-    }
-
-    void clear() {
-      synchronized (caseInsensitiveIndexLock) {
-        caseInsensitiveIndexForReads = null;
-        caseInsensitiveIndexForWrites = null;
-        pathToSourceArtifact.clear();
-        buildId = -1;
-      }
     }
   }
 
@@ -298,12 +209,7 @@ public class ArtifactFactory implements ArtifactResolver {
   /** Clear the cache. */
   public synchronized void clear() {
     packageRoots = null;
-    sourceArtifactCache.clear();
-  }
-
-  @VisibleForTesting
-  boolean hasCaseInsensitiveIndex() {
-    return sourceArtifactCache.hasCaseInsensitiveIndex();
+    sourceArtifactCache = new SourceArtifactCache();
   }
 
   /**
@@ -625,8 +531,7 @@ public class ArtifactFactory implements ArtifactResolver {
   public Map<PathFragment, SourceArtifact> resolveSourceArtifacts(
       Iterable<PathFragment> execPaths, PackageRootResolver resolver)
       throws PackageRootResolver.PackageRootException, InterruptedException {
-    Map<PathFragment, SourceArtifact> result =
-        execPaths instanceof Collection<?> c ? HashMap.newHashMap(c.size()) : new HashMap<>();
+    Map<PathFragment, SourceArtifact> result = new HashMap<>();
     ArrayList<PathFragment> unresolvedPaths = new ArrayList<>();
 
     for (PathFragment execPath : execPaths) {
