@@ -24,17 +24,47 @@ import com.google.devtools.build.lib.server.FailureDetails;
 import com.google.devtools.build.lib.testutil.TestUtils;
 import com.google.devtools.build.lib.vfs.DelegatingSyscallCache;
 import com.google.devtools.build.lib.vfs.Dirent;
+import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.PathTransformingDelegateFileSystem;
 import com.google.testing.junit.testparameterinjector.TestParameter;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.io.IOException;
 import java.util.Collection;
+import javax.annotation.Nullable;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
 /** TargetPatternEvaluator tests that inject filesystem errors. */
 @RunWith(TestParameterInjector.class)
 public class TargetPatternEvaluatorIOTest extends AbstractTargetPatternEvaluatorTest {
+  @Nullable private PathFragment forbiddenPath;
+
+  @Override
+  protected FileSystem createFileSystem() {
+    return new PathTransformingDelegateFileSystem(super.createFileSystem()) {
+      @Override
+      protected PathFragment toDelegatePath(PathFragment path) {
+        if (path.equals(forbiddenPath)) {
+          throw new AssertionError("Unexpected filesystem lookup for " + path);
+        }
+        return path;
+      }
+    };
+  }
+
+  @Test
+  public void wildcardConflictCheckDoesNotStatMissingTarget() throws Exception {
+    scratch.file("pkg/BUILD", "filegroup(name = 'files')");
+    scratch.file("literal/BUILD", "filegroup(name = 'all')", "filegroup(name = 'other')");
+    forbiddenPath = scratch.resolve("pkg/all").asFragment();
+
+    assertThat(parseListKeepGoing("//pkg:all", "//literal:all").getFirst())
+        .containsExactlyElementsIn(labels("//pkg:files", "//literal:all"));
+    assertContainsEvent("The target pattern '//literal:all' is ambiguous");
+  }
+
   /**
    * Tests that a child with an inconsistent stat (first a directory, then not) is handled properly.
    * Even keep-going mode aborts eagerly in the face of inconsistent stats.
