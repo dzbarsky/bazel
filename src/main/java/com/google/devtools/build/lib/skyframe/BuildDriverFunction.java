@@ -75,7 +75,7 @@ import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.SkyframeLookupResult;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -118,6 +118,8 @@ public class BuildDriverFunction implements SkyFunction {
   // whereas in this situation the state determines the behavior of the SkyFunction.
   private Map<BuildDriverKey, Set<TopLevelStatusEvents.Type>> keyToPostedEvents =
       new ConcurrentHashMap<>();
+
+  private volatile boolean executionStarted;
 
   public BuildDriverFunction(
       Supplier<IncrementalArtifactConflictFinder> incrementalArtifactConflictFinder,
@@ -166,7 +168,8 @@ public class BuildDriverFunction implements SkyFunction {
     PrecomputedValue.BUILD_ID.get(env);
 
     Set<TopLevelStatusEvents.Type> postedEventsTypes =
-        keyToPostedEvents.computeIfAbsent(buildDriverKey, (unused) -> new HashSet<>());
+        keyToPostedEvents.computeIfAbsent(
+            buildDriverKey, unused -> EnumSet.noneOf(TopLevelStatusEvents.Type.class));
     // Why SkyValue and not ActionLookupValue? The evaluation of some ActionLookupKey can result in
     // classes that don't implement ActionLookupValue
     // (e.g. ConfiguredTargetKey -> NonRuleConfiguredTargetValue).
@@ -367,7 +370,7 @@ public class BuildDriverFunction implements SkyFunction {
           env,
           TopLevelEntityAnalysisConcludedEvent.create(buildDriverKey, /* succeeded= */ true));
 
-      postEventIfNecessary(postedEventsTypes, env, SomeExecutionStartedEvent.create());
+      postExecutionStartedIfNecessary(env);
       // Request the execution of the collected aspects.
       declareDependenciesAndCheckValues(
           env, Iterables.concat(Artifact.keys(artifactsToBuild.build()), aspectCompletionKeys));
@@ -501,11 +504,25 @@ public class BuildDriverFunction implements SkyFunction {
   public void resetStates() {
     checkedForConflicts = Sets.newConcurrentHashSet();
     keyToPostedEvents = new ConcurrentHashMap<>();
+    executionStarted = false;
   }
 
   private void removeStatesForKey(BuildDriverKey key) {
     checkedForConflicts.remove(key);
     keyToPostedEvents.remove(key);
+  }
+
+  private void postExecutionStartedIfNecessary(Environment env) {
+    if (executionStarted) {
+      return;
+    }
+    synchronized (this) {
+      if (!executionStarted) {
+        // Start subscribers' execution timers before any target requests execution.
+        env.getListener().post(SomeExecutionStartedEvent.create());
+        executionStarted = true;
+      }
+    }
   }
 
   private static void postEventIfNecessary(
@@ -610,7 +627,7 @@ public class BuildDriverFunction implements SkyFunction {
         buildDriverKey.isExtraActionTopLevelOnly());
     ImmutableSet.Builder<SkyKey> keysToRequest =
         ImmutableSet.<SkyKey>builder().addAll(Artifact.keys(artifactsToBuild.build()));
-    postEventIfNecessary(postedEventsTypes, env, SomeExecutionStartedEvent.create());
+    postExecutionStartedIfNecessary(env);
 
     boolean targetIsTest = isTest(testType);
     SkyKey targetCompletionKey =
