@@ -346,8 +346,11 @@ public final class StandaloneTestStrategyTest extends BuildViewTestCase {
             createTempOutErr(tmpDirRoot), inputMetadataFor(testRunnerAction), spawnStrategy);
 
     // Match the executor, which prepares declared outputs before the test strategy.
-    ActionOutputDirectoryHelper.createForTesting()
-        .createOutputDirectories(testRunnerAction.getOutputs());
+    var directories = ActionOutputDirectoryHelper.createForTesting();
+    var outputs = testRunnerAction.getOutputs();
+    if (directories.createOutputParentDirectories(outputs)) {
+      directories.createTreeArtifactDirectories(outputs);
+    }
 
     // actual StandaloneTestStrategy execution
     ImmutableList<SpawnResult> spawnResults =
