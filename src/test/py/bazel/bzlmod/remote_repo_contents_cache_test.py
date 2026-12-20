@@ -54,28 +54,16 @@ class RemoteRepoContentsCacheTest(
         ],
     )
 
-  def testEvictedMarkerWithoutRecordedInputs(self):
-    # Allow the worker to serve action results that reference evicted blobs.
-    self.StopRemoteWorker()
-    self._worker_port = self.StartRemoteWorker(
-        ['--noaction_cache_integrity_check']
+  def testRemoteHitAvailableOffline(self):
+    self._create_repo_without_recorded_inputs()
+    self.ScratchFile(
+        '.bazelrc',
+        ['startup --host_jvm_args=-Dbazel.repo_cache_inline_terminal_tree=true'],
+        mode='a',
     )
-    self.ScratchFile('.bazelrc', self.BazelrcLines())
-    self._create_repo_without_recorded_inputs()
-    self.RunBazel(['build', '@my_repo//:haha'])
-    external, name = os.path.split(self.RepoDir('my_repo'))
-    with open(os.path.join(external, f'@{name}.marker'), 'rb') as f:
-      self.DeleteCasEntry(f.read())
-
-    self.RunBazel(['clean', '--expunge'])
-    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
-    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
-
-  def testMarkerAvailableOfflineAfterRemoteHit(self):
-    self._create_repo_without_recorded_inputs()
     # HTTP returns the stored ActionResult without inlining the marker.
     self.StopRemoteWorker()
-    self.StartRemoteWorker([f'--http_listen_port={self._worker_port}'])
+    self._worker_port = self.StartRemoteWorker(http=True)
     build = [
         'build',
         '--repo_contents_cache=',
@@ -4034,6 +4022,23 @@ class RemoteRepoContentsCacheTest(
 
   def testRunWithSourceDirectoryInRunfiles(self):
     self.doTestRunWithSourceDirectoryInRunfiles(evict=False)
+
+  def testEvictedMarkerWithoutRecordedInputs(self):
+    # Allow the worker to serve action results that reference evicted blobs.
+    self.StopRemoteWorker()
+    self._worker_port = self.StartRemoteWorker(
+        ['--noaction_cache_integrity_check']
+    )
+    self.ScratchFile('.bazelrc', self.BazelrcLines())
+    self._create_repo_without_recorded_inputs()
+    self.RunBazel(['build', '@my_repo//:haha'])
+    external, name = os.path.split(self.RepoDir('my_repo'))
+    with open(os.path.join(external, f'@{name}.marker'), 'rb') as f:
+      self.DeleteCasEntry(f.read())
+
+    self.RunBazel(['clean', '--expunge'])
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
 
   def testRunWithEvictedSourceDirectoryInRunfiles(self):
     self.doTestRunWithSourceDirectoryInRunfiles(evict=True)
