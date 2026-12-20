@@ -155,27 +155,18 @@ public class ArtifactFactory implements ArtifactResolver {
     @SuppressWarnings("unchecked")
     private static void indexPath(
         ConcurrentSkipListMap<PathFragment, Object> index, PathFragment execPath) {
-      // Fast path: avoid compute() overhead when this exact path is already indexed.
-      Object existing = index.get(execPath);
-      if (existing instanceof PathFragment existingPath) {
-        if (existingPath.equals(execPath)) {
-          return;
-        }
-      } else if (existing instanceof CopyOnWriteArrayList<?> existingPaths) {
-        if (existingPaths.contains(execPath)) {
-          return;
-        }
+      Object previous = index.putIfAbsent(execPath, execPath);
+      if (previous == null || execPath.equals(previous)) {
+        return;
       }
 
-      index.compute(
+      // Only paths with multiple spellings need a list.
+      index.computeIfPresent(
           execPath,
           (key, current) ->
               switch (current) {
-                case null -> execPath;
                 case PathFragment existingPath ->
-                    existingPath.equals(execPath)
-                        ? existingPath
-                        : new CopyOnWriteArrayList<>(new PathFragment[] {existingPath, execPath});
+                    new CopyOnWriteArrayList<>(new PathFragment[] {existingPath, execPath});
                 case CopyOnWriteArrayList<?> rawPaths -> {
                   var paths = (CopyOnWriteArrayList<PathFragment>) rawPaths;
                   paths.addIfAbsent(execPath);
