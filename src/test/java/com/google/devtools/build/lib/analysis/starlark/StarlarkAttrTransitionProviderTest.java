@@ -3825,7 +3825,7 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
   }
 
   @Test
-  public void testTransitionPreservesAllowMultipleDefault() throws Exception {
+  public void testTransitionPreservesListDefaults() throws Exception {
     scratch.file(
         "test/starlark/rules.bzl",
         """
@@ -3835,10 +3835,11 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
             return [P(value = ctx.build_setting_value)]
 
         def _t_impl(settings, attr):
-            if "foo" in settings["//test/starlark:a"]:
-                return {"//test/starlark:alias_b": ("baz",)}
-            else:
-                return {"//test/starlark:alias_b": ["baz"]}
+            value = ("baz",) if "foo" in settings["//test/starlark:a"] else ["baz"]
+            return {
+                "//test/starlark:alias_b": value,
+                "//test/starlark:items": value,
+            }
 
         def _r_impl(ctx):
             pass
@@ -3847,10 +3848,14 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
             implementation = _s_impl,
             build_setting = config.string(allow_multiple = True, flag = True),
         )
+        string_list = rule(
+            implementation = _s_impl,
+            build_setting = config.string_list(flag = True),
+        )
         t = transition(
             implementation = _t_impl,
             inputs = ["//test/starlark:a"],
-            outputs = ["//test/starlark:alias_b"],
+            outputs = ["//test/starlark:alias_b", "//test/starlark:items"],
         )
         r = rule(
             implementation = _r_impl,
@@ -3862,7 +3867,7 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
     scratch.file(
         "test/starlark/BUILD",
         """
-        load(":rules.bzl", "r", "s")
+        load(":rules.bzl", "r", "s", "string_list")
 
         s(
             name = "a",
@@ -3872,6 +3877,11 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
         s(
             name = "b",
             build_setting_default = "baz",
+        )
+
+        string_list(
+            name = "items",
+            build_setting_default = ["baz"],
         )
 
         alias(name = "alias_b", actual = ":b")
@@ -3892,10 +3902,16 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
     var dep = getDirectPrerequisite(root, "//test/starlark:b");
     assertThat(dep.getConfigurationKey()).isEqualTo(root.getConfigurationKey());
 
-    useConfiguration("--//test/starlark:a=foo", "--//test/starlark:b=custom");
-    root = getConfiguredTarget("//test/starlark:c");
-    dep = getDirectPrerequisite(root, "//test/starlark:b");
-    assertThat(getStarlarkOption(dep, "//test/starlark:b")).isInstanceOf(Tuple.class);
+    for (String incoming : ImmutableList.of("custom", "baz")) {
+      useConfiguration(
+          "--//test/starlark:a=foo",
+          "--//test/starlark:b=" + incoming,
+          "--//test/starlark:items=" + incoming);
+      root = getConfiguredTarget("//test/starlark:c");
+      dep = getDirectPrerequisite(root, "//test/starlark:b");
+      assertThat(getStarlarkOption(dep, "//test/starlark:b")).isInstanceOf(Tuple.class);
+      assertThat(getStarlarkOption(dep, "//test/starlark:items")).isInstanceOf(Tuple.class);
+    }
   }
 
   @Test

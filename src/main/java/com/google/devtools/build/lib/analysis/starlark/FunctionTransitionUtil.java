@@ -690,7 +690,7 @@ public final class FunctionTransitionUtil {
                 optionKey, Starlark.type(optionValue));
           }
         }
-        if (!Objects.equals(oldValue, optionValue)) {
+        if (!StarlarkTransition.sameSettingValue(oldValue, optionValue)) {
           changedStarlarkOptions.put(optionKey, optionValue);
         }
       } else {

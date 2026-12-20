@@ -28,6 +28,7 @@ import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.LabelConstants;
 import com.google.devtools.build.lib.packages.Type;
 import com.google.devtools.build.lib.packages.Type.ConversionException;
+import com.google.devtools.build.lib.packages.Types;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -262,39 +263,40 @@ public abstract class StarlarkTransition implements ConfigurationTransition {
         setting,
         options.getStarlarkOptions().keySet());
     boolean allowsMultiple = details.buildSettingIsAllowsMultiple().contains(setting);
-    if (allowsMultiple) {
-      // if this setting allows multiple settings
-      if (!(newValue instanceof List<?> rawNewValueAsList)) {
-        throw new TransitionException(
-            String.format(
-                "'%s' allows multiple values and must be set"
-                    + " in transition using a starlark list instead of single value '%s'",
-                setting, newValue));
-      }
-      Type<?> type = details.buildSettingToType().get(setting);
-      for (Object value : rawNewValueAsList) {
-        try {
+    Type<?> type = details.buildSettingToType().get(setting);
+    Object defaultValue = details.buildSettingToDefault().get(setting);
+    try {
+      if (allowsMultiple) {
+        if (!(newValue instanceof List<?> rawNewValueAsList)) {
+          throw new TransitionException(
+              String.format(
+                  "'%s' allows multiple values and must be set"
+                      + " in transition using a starlark list instead of single value '%s'",
+                  setting, newValue));
+        }
+        for (Object value : rawNewValueAsList) {
           type.convert(value, maybeAliasSetting);
-        } catch (ConversionException e) {
-          throw new TransitionException(e);
+        }
+      } else {
+        Object converted = type.convert(newValue, maybeAliasSetting);
+        if (type != Types.STRING_LIST) {
+          return converted.equals(defaultValue);
         }
       }
-      // The default is already a list. Compare the values a rule would see so that, for
-      // example, a tuple stays distinct from a list with the same elements.
-      Object defaultValue = details.buildSettingToDefault().get(setting);
-      return Starlark.fromJava(newValue, /* mutability= */ null)
-          .equals(Starlark.fromJava(defaultValue, /* mutability= */ null));
-    } else {
-      // if this setting does not allow multiple settings
-      Object convertedValue;
-      try {
-        convertedValue =
-            details.buildSettingToType().get(setting).convert(newValue, maybeAliasSetting);
-      } catch (ConversionException e) {
-        throw new TransitionException(e);
-      }
-      return convertedValue.equals(details.buildSettingToDefault().get(setting));
+    } catch (ConversionException e) {
+      throw new TransitionException(e);
     }
+    return sameSettingValue(newValue, defaultValue);
+  }
+
+  static boolean sameSettingValue(Object first, Object second) {
+    // Defaults and CLI flags can be Java lists. Java List.equals also matches a tuple,
+    // whose type a rule can distinguish from that of a list.
+    if (first != second && first instanceof List<?> && second instanceof List<?>) {
+      return Starlark.fromJava(first, /* mutability= */ null)
+          .equals(Starlark.fromJava(second, /* mutability= */ null));
+    }
+    return Objects.equals(first, second);
   }
 
   /**
