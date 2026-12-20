@@ -356,31 +356,12 @@ public final class Actions {
       comparing(Artifact::getExecPath, PathFragment.HIERARCHICAL_COMPARATOR);
 
   /**
-   * Check whether two artifacts are a runfiles tree - runfiles output manifest pair.
-   *
-   * <p>This is necessary because these are exempt from the "path of one artifact cannot be a prefix
-   * of another" rule. This is like this for historical reasons.
-   */
-  public static boolean isRunfilesArtifactPair(Artifact runfilesTree, Artifact runfilesManifest) {
-    if (!runfilesTree.isRunfilesTree()) {
-      // The outside artifact is not a runfiles tree. No go.
-      return false;
-    }
-
-    // Now check whether the path of the inner artifact matches the expected path of a runfiles
-    // output manifest.
-    return runfilesManifest
-        .getExecPathString()
-        .equals(runfilesTree.getExecPath().getRelative("MANIFEST").getPathString());
-  }
-
-  /**
    * Finds Artifact prefix conflicts between generated artifacts. An artifact prefix conflict
    * happens if one action generates an artifact whose path is a strict prefix of another artifact's
    * path. Those two artifacts cannot exist simultaneously in the output tree.
    *
    * @param actionGraph the {@link ActionGraph} to query for artifact conflicts
-   * @param artifacts all generated artifacts in the build
+   * @param artifacts generated artifacts, excluding manifests inside declared runfiles trees
    * @return An immutable map between actions that generated the conflicting artifacts and their
    *     associated {@link ActionConflictException}
    */
@@ -415,9 +396,7 @@ public final class Actions {
         PathFragment pathJ = artifactJ.getExecPath();
         // Check length first so that we only detect strict prefix conflicts. Equal exec paths are
         // possible from shared actions.
-        if (pathJ.getPathStringLength() > pathI.getPathStringLength()
-            && pathJ.startsWith(pathI)
-            && !isRunfilesArtifactPair(artifactI, artifactJ)) {
+        if (pathJ.getPathStringLength() > pathI.getPathStringLength() && pathJ.startsWith(pathI)) {
           ActionAnalysisMetadata actionI =
               Preconditions.checkNotNull(actionGraph.getGeneratingAction(artifactI), artifactI);
           ActionAnalysisMetadata actionJ =
