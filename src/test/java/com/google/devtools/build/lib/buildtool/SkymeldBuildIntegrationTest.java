@@ -29,6 +29,7 @@ import com.google.devtools.build.lib.analysis.AnalysisPhaseCompleteEvent;
 import com.google.devtools.build.lib.analysis.ViewCreationFailedException;
 import com.google.devtools.build.lib.buildtool.util.BuildIntegrationTestCase;
 import com.google.devtools.build.lib.skyframe.SkymeldModule;
+import com.google.devtools.build.lib.skyframe.TopLevelStatusEvents.SomeExecutionStartedEvent;
 import com.google.devtools.build.lib.skyframe.TopLevelStatusEvents.TopLevelEntityAnalysisConcludedEvent;
 import com.google.devtools.build.lib.util.io.RecordingOutErr;
 import com.google.devtools.build.lib.vfs.Path;
@@ -45,6 +46,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
@@ -394,7 +396,7 @@ public class SkymeldBuildIntegrationTest extends BuildIntegrationTestCase {
   }
 
   @Test
-  public void sequentialBuilds_multipleTargets_noNullPointerException(
+  public void sequentialBuilds_multipleTargets_recordsExecutionStartForEachSkymeldBuild(
       @TestParameter boolean mergedAnalysisExecution) throws Exception {
     addOptions("--experimental_merged_skyframe_analysis_execution=" + mergedAnalysisExecution);
     write("hello/x.txt", "x");
@@ -415,8 +417,12 @@ public class SkymeldBuildIntegrationTest extends BuildIntegrationTestCase {
         )
         """);
 
+    int startsPerBuild = mergedAnalysisExecution ? 1 : 0;
     buildTarget("//hello:target1", "//hello:target2");
+    assertThat(eventsSubscriber.countedExecutionStarts.get()).isEqualTo(startsPerBuild);
+
     buildTarget("//hello:target1", "//hello:target2");
+    assertThat(eventsSubscriber.countedExecutionStarts.get()).isEqualTo(2 * startsPerBuild);
   }
 
   @Test
@@ -1148,7 +1154,16 @@ public class SkymeldBuildIntegrationTest extends BuildIntegrationTestCase {
     private final List<AnalysisPhaseCompleteEvent> analysisPhaseCompleteEvents =
         Collections.synchronizedList(new ArrayList<>());
 
+    private final AtomicInteger countedExecutionStarts = new AtomicInteger();
+
     EventsSubscriber() {}
+
+    @Subscribe
+    void recordExecutionStart(SomeExecutionStartedEvent event) {
+      if (event.countedInExecutionTime()) {
+        countedExecutionStarts.incrementAndGet();
+      }
+    }
 
     @Subscribe
     void recordTopLevelEntityAnalysisConcludedEvent(TopLevelEntityAnalysisConcludedEvent event) {
