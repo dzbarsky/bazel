@@ -113,20 +113,16 @@ public final class ArtifactConflictFinderTest {
   }
 
   @Test
-  public void runfilesManifestPreservesSortedConflictOrder() throws Exception {
+  public void ordinaryOutputNamedManifestConflictsWithRunfilesTree() throws Exception {
     var runfiles = ActionsTestUtil.createRunfilesArtifact(root, "out/tool.runfiles");
     var tree = action(ImmutableSet.of(runfiles));
     var manifest = action("tool.runfiles/MANIFEST");
+    var sibling = action("tool.runfiles/after");
 
-    var before = action("tool.runfiles/0-before");
-    assertThat(check(tree, manifest, before).conflicts().keySet()).containsExactly(tree, before);
-
-    // The permitted MANIFEST sorts between the tree and "after". Its exemption affects
-    // which neighbors the sorted scan compares, even though it cannot be a conflict itself.
-    var after = action("tool.runfiles/after");
-    var sorted = check(/* paddingCount= */ 0, tree, manifest, after);
-    assertThat(check(tree, manifest, after).conflicts().keySet())
-        .containsExactlyElementsIn(sorted.conflicts().keySet());
+    assertThat(check(/* paddingCount= */ 0, tree, manifest, sibling).conflicts().keySet())
+        .containsExactly(tree, manifest, sibling);
+    assertThat(check(tree, manifest, sibling).conflicts().keySet())
+        .containsExactly(tree, manifest, sibling);
   }
 
   @Test
