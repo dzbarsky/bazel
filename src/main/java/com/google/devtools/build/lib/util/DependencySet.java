@@ -55,6 +55,15 @@ import javax.annotation.Nullable;
  */
 public final class DependencySet {
 
+  // These bytes need individual handling in the parser's switch.
+  private static final boolean[] IS_SYNTAX_BYTE = new boolean[256];
+
+  static {
+    for (char c : " \n\r:$\\".toCharArray()) {
+      IS_SYNTAX_BYTE[c] = true;
+    }
+  }
+
   /**
    * The dependent files that this DependencySet embodies, in the order in which they were added.
    * Relative paths are relative to {@link #root}.
@@ -151,6 +160,10 @@ public final class DependencySet {
     boolean sawTarget = false;
     for (int r = 0; r < n; ) {
       final byte c = content[r++];
+      if (!IS_SYNTAX_BYTE[Byte.toUnsignedInt(c)]) {
+        content[w++] = c;
+        continue;
+      }
       switch (c) {
         case ' ':
           // If we haven't yet seen the colon delimiting the target name,
