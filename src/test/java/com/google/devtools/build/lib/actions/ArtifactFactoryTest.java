@@ -32,9 +32,13 @@ import com.google.devtools.build.lib.testutil.Scratch;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.stream.IntStream;
 import org.junit.Before;
 import org.junit.Test;
@@ -617,6 +621,37 @@ public class ArtifactFactoryTest {
     ImmutableList<Artifact.SourceArtifact> result =
         artifactFactory.resolveSourceArtifactsAsciiCaseInsensitively(path, MAIN);
     assertThat(result).containsExactly(newArtifact);
+  }
+
+  @Test
+  public void firstCaseInsensitiveLookup_racingWithInsertsFindsAllSpellings() throws Exception {
+    artifactFactory.noteAnalysisStarting();
+    PathFragment path = PathFragment.create("foo/file.h");
+    var existing = artifactFactory.getSourceArtifact(path, clientRoot);
+    var names = ImmutableList.of("FILE.h", "File.h", "file.H");
+    var start = new CyclicBarrier(names.size() + 1);
+    try (var executor = Executors.newFixedThreadPool(names.size())) {
+      var inserts = new ArrayList<Future<Artifact.SourceArtifact>>();
+      for (String name : names) {
+        inserts.add(
+            executor.submit(
+                () -> {
+                  start.await();
+                  return artifactFactory.getSourceArtifact(
+                      PathFragment.create("foo/" + name), clientRoot);
+                }));
+      }
+      start.await();
+      assertThat(artifactFactory.resolveSourceArtifactsAsciiCaseInsensitively(path, MAIN))
+          .contains(existing);
+
+      var expected = ImmutableList.<Artifact.SourceArtifact>builder().add(existing);
+      for (var insert : inserts) {
+        expected.add(insert.get());
+      }
+      assertThat(artifactFactory.resolveSourceArtifactsAsciiCaseInsensitively(path, MAIN))
+          .containsExactlyElementsIn(expected.build());
+    }
   }
 
   private static class MockPackageRootResolver implements PackageRootResolver {
