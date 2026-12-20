@@ -186,9 +186,19 @@ public interface StarlarkConfigApi extends StarlarkValue {
             doc =
                 "The name of the exec group whose execution platform this transition will use. If"
                     + " not provided, this exec transition will use the target's default execution"
-                    + " platform.")
+                    + " platform."),
+        @Param(
+            name = "prefer_target_configuration",
+            named = true,
+            positional = false,
+            defaultValue = "False",
+            doc =
+                "Keep the incoming configuration when its target platform is the selected"
+                    + " execution platform. Use for tools that can run with the caller's build"
+                    + " options, including compilation mode, features and instrumentation. When"
+                    + " the platform labels differ, apply the normal execution transition.")
       })
-  ExecTransitionFactoryApi exec(Object execGroupUnchecked);
+  ExecTransitionFactoryApi exec(Object execGroupUnchecked, boolean preferTargetConfiguration);
 
   @StarlarkMethod(
       name = "target",

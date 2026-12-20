@@ -1045,4 +1045,53 @@ public class StarlarkExecGroupTest extends BuildViewTestCase {
     assertThat(action4.getExecutionPlatform().label())
         .isEqualTo(Label.parseCanonicalUnchecked("//test:macos_arm64"));
   }
+
+  @Test
+  public void preferTargetConfiguration_usesSelectedExecutionPlatform() throws Exception {
+    createToolchainsAndPlatforms();
+    scratch.file(
+        "test/rules.bzl",
+        """
+        leaf = rule(implementation = lambda ctx: [])
+
+        parent = rule(
+            implementation = lambda ctx: [],
+            toolchains = ["//rule:toolchain_type_1"],
+            exec_groups = {"cross": exec_group(toolchains = ["//rule:toolchain_type_2"])},
+            attrs = {
+                "standard": attr.label(cfg = config.exec()),
+                "reuse": attr.label(cfg = config.exec(prefer_target_configuration = True)),
+                "cross": attr.label(cfg = config.exec(
+                    exec_group = "cross",
+                    prefer_target_configuration = True,
+                )),
+            },
+        )
+        """);
+    scratch.file(
+        "test/BUILD",
+        """
+        load(":rules.bzl", "leaf", "parent")
+
+        leaf(name = "ordinary")
+        leaf(name = "same_platform")
+        leaf(name = "cross_platform")
+        parent(
+            name = "generator",
+            standard = ":ordinary",
+            reuse = ":same_platform",
+            cross = ":cross_platform",
+        )
+        """);
+
+    ConfiguredTarget generator = getConfiguredTarget("//test:generator");
+    var usual = getConfiguration(getDirectPrerequisite(generator, "//test:ordinary"));
+    var same = getConfiguration(getDirectPrerequisite(generator, "//test:same_platform"));
+    var cross = getConfiguration(getDirectPrerequisite(generator, "//test:cross_platform"));
+    assertThat(usual.isExecConfiguration()).isTrue();
+    assertThat(same).isEqualTo(getConfiguration(generator));
+    assertThat(cross.isExecConfiguration()).isTrue();
+    assertThat(cross.getFragment(PlatformConfiguration.class).getTargetPlatform())
+        .isEqualTo(Label.parseCanonicalUnchecked("//platform:platform_2"));
+  }
 }

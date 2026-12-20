@@ -34,7 +34,6 @@ import com.google.devtools.build.lib.events.EventHandler;
 import com.google.devtools.build.lib.packages.AttributeTransitionData;
 import com.google.devtools.build.lib.rules.config.FeatureFlagValue;
 import com.google.devtools.build.lib.starlarkbuildapi.config.StarlarkConfigApi.ExecTransitionFactoryApi;
-import com.google.devtools.build.lib.util.Pair;
 import java.util.Map;
 import javax.annotation.Nullable;
 
@@ -53,13 +52,30 @@ public class ExecutionTransitionFactory
 
   /** Returns a new {@link ExecutionTransitionFactory} for the default {@link DeclaredExecGroup}. */
   public static ExecutionTransitionFactory createFactory() {
-    return new ExecutionTransitionFactory(DEFAULT_EXEC_GROUP_NAME);
+    return createFactory(DEFAULT_EXEC_GROUP_NAME);
   }
 
-  /** Returns a new {@link ExecutionTransitionFactory} for the given {@link DeclaredExecGroup}. */
+  /** Returns an execution transition for the given exec group. */
   public static ExecutionTransitionFactory createFactory(String execGroup) {
-    return new ExecutionTransitionFactory(execGroup);
+    return createFactory(execGroup, /* preferTargetConfiguration= */ false);
   }
+
+  /**
+   * Creates a transition for the given exec group, or the default exec group if null.
+   *
+   * @param preferTargetConfiguration skip the transition if the incoming target platform is the
+   *     selected execution platform
+   */
+  public static ExecutionTransitionFactory createFactory(
+      @Nullable String execGroup, boolean preferTargetConfiguration) {
+    return new ExecutionTransitionFactory(
+        execGroup == null ? DEFAULT_EXEC_GROUP_NAME : execGroup, preferTargetConfiguration);
+  }
+
+  private record ExecTransitionKey(
+      @Nullable Label platform,
+      TransitionFactory<AttributeTransitionData> provider,
+      boolean preferTargetConfiguration) {}
 
   /**
    * Guarantees we don't duplicate instances of the same transition.
@@ -67,11 +83,10 @@ public class ExecutionTransitionFactory
    * <p>Bazel's Starlark logic also maintains a distinct instance for each Starlark transition.
    * While that makes this cache seem unnecessary, it still has value. The exec transition uniquely
    * takes an extra parameter: the execution platform label. This is provided by toolchain
-   * resolution - the transition can't read it from input build options. So we need to cache on
-   * {@code label, provider} pairs.
+   * resolution - the transition can't read it from input build options. Cache the transition for
+   * each (execution platform, provider, reuse policy).
    */
-  private static final Cache<
-          Pair<Label, TransitionFactory<AttributeTransitionData>>, PatchTransition>
+  private static final Cache<ExecTransitionKey, PatchTransition>
       transitionInstanceCache = Caffeine.newBuilder().weakValues().build();
 
   @Override
@@ -106,11 +121,14 @@ public class ExecutionTransitionFactory
 
     return transitionInstanceCache.get(
         // A Starlark transition keeps the same instance unless we modify its .bzl file.
-        Pair.of(data.executionPlatform(), starlarkExecTransitionProvider),
+        new ExecTransitionKey(
+            data.executionPlatform(), starlarkExecTransitionProvider, preferTargetConfiguration),
         key -> {
           // Exec transitions cannot read target attributes. Strip them only on a cache miss.
-          var execData = new AttributeTransitionData(/* attributes= */ null, key.first, key.second);
-          return new ExecTransitionFinalizer(key.first, key.second.create(execData));
+          var execData =
+              new AttributeTransitionData(/* attributes= */ null, key.platform(), key.provider());
+          return new ExecTransitionFinalizer(
+              key.platform(), key.provider().create(execData), key.preferTargetConfiguration());
         });
   }
 
@@ -124,15 +142,19 @@ public class ExecutionTransitionFactory
     if (transition instanceof ExecTransitionFinalizer finalizer
         && finalizer.mainTransition instanceof StarlarkTransition mainTransition) {
       return new ExecTransitionFinalizer(
-          finalizer.executionPlatform, mainTransition.withAdditionalScopeDetails(scopeDetails));
+          finalizer.executionPlatform,
+          mainTransition.withAdditionalScopeDetails(scopeDetails),
+          finalizer.preferTargetConfiguration);
     }
     return transition;
   }
 
   private final String execGroup;
+  private final boolean preferTargetConfiguration;
 
-  private ExecutionTransitionFactory(String execGroup) {
+  private ExecutionTransitionFactory(String execGroup, boolean preferTargetConfiguration) {
     this.execGroup = execGroup;
+    this.preferTargetConfiguration = preferTargetConfiguration;
   }
 
   @Override
@@ -162,11 +184,15 @@ public class ExecutionTransitionFactory
     @Nullable private final Label executionPlatform;
 
     private final ConfigurationTransition mainTransition;
+    private final boolean preferTargetConfiguration;
 
     ExecTransitionFinalizer(
-        @Nullable Label executionPlatform, ConfigurationTransition mainTransition) {
+        @Nullable Label executionPlatform,
+        ConfigurationTransition mainTransition,
+        boolean preferTargetConfiguration) {
       this.executionPlatform = executionPlatform;
       this.mainTransition = mainTransition;
+      this.preferTargetConfiguration = preferTargetConfiguration;
     }
 
     @Override
@@ -199,6 +225,13 @@ public class ExecutionTransitionFactory
       if (executionPlatform == null) {
         // No execution platform is known, so don't change anything.
         return options.underlying();
+      }
+
+      if (preferTargetConfiguration) {
+        PlatformOptions target = options.get(PlatformOptions.class);
+        if (target != null && executionPlatform.equals(target.computeTargetPlatform())) {
+          return options.underlying();
+        }
       }
 
       Map.Entry<String, BuildOptions> splitOptions =

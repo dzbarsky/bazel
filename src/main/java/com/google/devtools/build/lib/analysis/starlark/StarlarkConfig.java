@@ -66,10 +66,11 @@ public class StarlarkConfig implements StarlarkConfigApi {
   }
 
   @Override
-  public ExecutionTransitionFactory exec(Object execGroupUnchecked) {
-    return execGroupUnchecked == Starlark.NONE
-        ? ExecutionTransitionFactory.createFactory()
-        : ExecutionTransitionFactory.createFactory((String) execGroupUnchecked);
+  public ExecutionTransitionFactory exec(
+      Object execGroupUnchecked, boolean preferTargetConfiguration) {
+    return ExecutionTransitionFactory.createFactory(
+        execGroupUnchecked == Starlark.NONE ? null : (String) execGroupUnchecked,
+        preferTargetConfiguration);
   }
 
   @Override

@@ -632,4 +632,22 @@ public final class StarlarkTransitionCompositionTest extends BuildViewTestCase {
         simple(name = "dep")
         """);
   }
+
+  @Test
+  public void preferTargetConfiguration_keepsTargetScopedFlagsAfterComposition() throws Exception {
+    writeRuleWithStarlarkFlagAndAttributeTransition(
+        "target", "set_flag.and_then(config.exec(prefer_target_configuration = True))");
+    scratch.file("worker/BUILD", "platform(name = 'worker')");
+    useConfiguration(
+        "--platforms=//worker:worker",
+        "--extra_execution_platforms=//worker:worker",
+        "--incompatible_exclude_starlark_flags_from_exec_config",
+        "--//test:flag=custom");
+
+    ConfiguredTarget dep = getDirectPrerequisite(getConfiguredTarget("//test:test"), "//test:dep");
+
+    assertThat(getConfiguration(dep).isExecConfiguration()).isFalse();
+    assertThat(getConfiguration(dep).getOptions().getStarlarkOptions())
+        .containsExactly(Label.parseCanonicalUnchecked("//test:flag"), "flag_set");
+  }
 }
