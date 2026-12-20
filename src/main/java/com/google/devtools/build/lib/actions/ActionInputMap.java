@@ -36,6 +36,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.BiConsumer;
+import java.util.function.ToIntFunction;
 import javax.annotation.Nullable;
 
 /**
@@ -49,13 +50,12 @@ import javax.annotation.Nullable;
  *
  * <p>This class is thread-compatible.
  */
-public final class ActionInputMap
-    implements InputMetadataProvider, RunfilesArtifactValue.FileIndex {
+public final class ActionInputMap implements InputMetadataProvider, RunfilesFiles.FileIndex {
 
   // Stored metadata can itself be null.
   private static final Object ABSENT = new Object();
   private int size;
-  @Nullable private RunfilesArtifactValue.FileIndex sharedRunfiles;
+  @Nullable private RunfilesFiles.FileIndex sharedRunfiles;
 
   /**
    * The hash buckets. Values are indexes into the four arrays. The number of buckets is always the
@@ -129,9 +129,17 @@ public final class ActionInputMap
     return true;
   }
 
-  private static RunfilesArtifactValue.FileIndex indexFiles(RunfilesArtifactValue runfiles) {
-    ActionInputMap index = new ActionInputMap(runfiles.fileCount());
-    runfiles.forEachFile(index::put);
+  @Override
+  @Nullable
+  public ToIntFunction<Artifact> positionsIfUnique(int fileCount) {
+    return sharedRunfiles == null && size == fileCount
+        ? file -> getIndex(file, file.getExecPath())
+        : null;
+  }
+
+  static RunfilesFiles.FileIndex indexFiles(RunfilesFiles files) {
+    ActionInputMap index = new ActionInputMap(files.size);
+    files.forEach(index::put);
     return index;
   }
 
