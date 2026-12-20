@@ -245,6 +245,9 @@ public final class CacheProbeCompletionTest extends FoundationTestCase {
         .thenReturn(new FinishedEvent());
     CompletionFunction<ConfiguredObjectValue, SkyValue, TargetCompletionKey> completion =
         new CompletionFunction<>(
+            keyToLookUp -> {
+              throw new AssertionError("Unexpected indirect artifact: " + keyToLookUp);
+            },
             unused -> ArtifactPathResolver.IDENTITY,
             completor,
             mock(SkyframeActionExecutor.class),

@@ -134,6 +134,30 @@ public class KeepGoingTest extends BuildIntegrationTestCase {
    ********************************************************************/
 
   @Test
+  public void noKeepGoing_knownMissingSourceInNewGroup_abortsBeforeUnrelatedAction()
+      throws Exception {
+    write(
+        "foo/BUILD",
+        """
+        exports_files(["missing"])
+        filegroup(name = "bad", srcs = ["missing"])
+        filegroup(name = "shared", srcs = glob(["data/*"]) + ["missing"])
+        genrule(name = "producer", outs = ["out"], cmd = "touch $@")
+        filegroup(name = "root", srcs = [":shared", ":producer"])
+        """);
+    // Enough files for completion to request the shared sources as a batch.
+    for (int i = 0; i < 128; i++) {
+      write("foo/data/" + i, "data");
+    }
+    addOptions("--nokeep_going");
+
+    assertThrows(BuildFailedException.class, () -> buildTarget("//foo:bad"));
+    assertThrows(BuildFailedException.class, () -> buildTarget("//foo:root"));
+    events.assertContainsError("//foo:root: missing input file '//foo:missing'");
+    assertOneBuilt("//foo:producer", false);
+  }
+
+  @Test
   public void testKeepGoingAfterCFails() throws Exception {
     // C fails due to error (logged).
     // B fails due to failed prereqs (logged).

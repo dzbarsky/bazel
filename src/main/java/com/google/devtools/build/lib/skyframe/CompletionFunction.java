@@ -24,6 +24,7 @@ import com.google.common.collect.Iterables;
 import com.google.devtools.build.lib.actions.ActionExecutionException;
 import com.google.devtools.build.lib.actions.ActionInputMap;
 import com.google.devtools.build.lib.actions.Artifact;
+import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
 import com.google.devtools.build.lib.actions.CompletionContext;
 import com.google.devtools.build.lib.actions.CompletionContext.PathResolverFactory;
 import com.google.devtools.build.lib.actions.EventReportingArtifacts;
@@ -45,14 +46,17 @@ import com.google.devtools.build.lib.bugreport.BugReporter;
 import com.google.devtools.build.lib.causes.Cause;
 import com.google.devtools.build.lib.causes.LabelCause;
 import com.google.devtools.build.lib.cmdline.Label;
+import com.google.devtools.build.lib.collect.nestedset.ArtifactNestedSetKey.SourceBatch;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
+import com.google.devtools.build.lib.collect.nestedset.SourceArtifactBatches;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.ExtendedEventHandler.Postable;
 import com.google.devtools.build.lib.profiler.GoogleAutoProfilerUtils;
 import com.google.devtools.build.lib.profiler.ProfilerTask;
 import com.google.devtools.build.lib.skyframe.ArtifactFunction.MissingArtifactValue;
 import com.google.devtools.build.lib.skyframe.ArtifactFunction.SourceArtifactException;
+import com.google.devtools.build.lib.skyframe.ArtifactNestedSetFunction.ArtifactNestedSetEvalException;
 import com.google.devtools.build.lib.skyframe.MetadataConsumerForMetrics.FilesMetricConsumer;
 import com.google.devtools.build.lib.skyframe.rewinding.ActionRewindException;
 import com.google.devtools.build.lib.skyframe.rewinding.ActionRewindStrategy;
@@ -124,6 +128,14 @@ public final class CompletionFunction<
         throws InterruptedException;
   }
 
+  /** Looks up an already evaluated source artifact. Sources cannot be rewound. */
+  @FunctionalInterface
+  interface SourceArtifactLookup {
+    @Nullable
+    SkyValue get(SourceArtifact source) throws InterruptedException;
+  }
+
+  private final SourceArtifactLookup sourceArtifactLookup;
   private final PathResolverFactory pathResolverFactory;
   private final Completor<ValueT, ResultT, KeyT> completor;
   private final SkyframeActionExecutor skyframeActionExecutor;
@@ -132,12 +144,14 @@ public final class CompletionFunction<
   private final BugReporter bugReporter;
 
   CompletionFunction(
+      SourceArtifactLookup sourceArtifactLookup,
       PathResolverFactory pathResolverFactory,
       Completor<ValueT, ResultT, KeyT> completor,
       SkyframeActionExecutor skyframeActionExecutor,
       FilesMetricConsumer topLevelArtifactsMetric,
       ActionRewindStrategy actionRewindStrategy,
       BugReporter bugReporter) {
+    this.sourceArtifactLookup = checkNotNull(sourceArtifactLookup);
     this.pathResolverFactory = checkNotNull(pathResolverFactory);
     this.completor = checkNotNull(completor);
     this.skyframeActionExecutor = checkNotNull(skyframeActionExecutor);
@@ -160,8 +174,11 @@ public final class CompletionFunction<
     ValueT value = valueAndArtifactsToBuild.first;
     ArtifactsToBuild artifactsToBuild = valueAndArtifactsToBuild.second;
 
-    ImmutableList<Artifact> allArtifacts = artifactsToBuild.getAllArtifacts().toList();
-    SkyframeLookupResult inputDeps = env.getValuesAndExceptions(Artifact.keys(allArtifacts));
+    OutputDeps deps = OutputDeps.request(artifactsToBuild, env, sourceArtifactLookup);
+    if (deps == null) {
+      return null;
+    }
+    ImmutableList<Artifact> allArtifacts = deps.artifacts();
 
     boolean allArtifactsAreImportant = artifactsToBuild.areAllOutputGroupsImportant();
 
@@ -189,9 +206,7 @@ public final class CompletionFunction<
     FilesMetricConsumer currentConsumer = new FilesMetricConsumer();
     for (Artifact input : allArtifacts) {
       try {
-        SkyValue artifactValue =
-            inputDeps.getOrThrow(
-                Artifact.key(input), ActionExecutionException.class, SourceArtifactException.class);
+        SkyValue artifactValue = deps.getValue(input, sourceArtifactLookup);
         if (artifactValue == null) {
           continue;
         }
@@ -349,6 +364,91 @@ public final class CompletionFunction<
     topLevelArtifactsMetric.mergeIn(currentConsumer);
 
     return completor.getResult();
+  }
+
+  /**
+   * The artifacts whose metadata completion needs and the dependencies it registered to get them.
+   * Sharing the scheduling dependencies does not skip individual artifacts during validation,
+   * lost-output recovery, metrics collection, or BEP reporting.
+   */
+  private record OutputDeps(
+      ImmutableList<Artifact> artifacts, SkyframeLookupResult lookup, boolean groupedSources) {
+    @Nullable
+    private static OutputDeps request(
+        ArtifactsToBuild outputs, Environment env, SourceArtifactLookup evaluatedSources)
+        throws InterruptedException {
+      var all = outputs.getAllArtifacts();
+      var artifacts = all.toList();
+      var sources =
+          env.inErrorBubbling()
+              ? ImmutableList.<SkyKey>of()
+              : SourceArtifactBatches.partition(all, artifacts);
+      if (!sources.isEmpty()) {
+        var keys = Iterables.concat(sources, producerKeys(artifacts));
+        var lookup = env.getValuesAndExceptions(keys);
+        if (!needsIndividualRequests(sources, lookup, env, evaluatedSources)) {
+          return env.valuesMissing() ? null : new OutputDeps(artifacts, lookup, true);
+        }
+        // Preserve diagnostics and partially built output groups even when evaluation
+        // stops on the first error.
+      }
+      return new OutputDeps(artifacts, env.getValuesAndExceptions(Artifact.keys(artifacts)), false);
+    }
+
+    private static ImmutableSet<SkyKey> producerKeys(ImmutableList<Artifact> artifacts) {
+      // An action may be rewound without invalidating its other consumers. Preserve direct
+      // producer edges so even a completion Skyframe verifies clean observes the new version.
+      var producers = ImmutableSet.<SkyKey>builder();
+      for (var artifact : artifacts) {
+        if (!artifact.isSourceArtifact()) {
+          producers.add(Artifact.key(artifact));
+        }
+      }
+      return producers.build();
+    }
+
+    @Nullable
+    private SkyValue getValue(Artifact artifact, SourceArtifactLookup sources)
+        throws InterruptedException, ActionExecutionException, SourceArtifactException {
+      if (groupedSources && artifact instanceof SourceArtifact source) {
+        return checkNotNull(sources.get(source), source);
+      }
+      return lookup.getOrThrow(
+          Artifact.key(artifact), ActionExecutionException.class, SourceArtifactException.class);
+    }
+
+    private static boolean needsIndividualRequests(
+        Iterable<SkyKey> sourceRequests,
+        SkyframeLookupResult deps,
+        Environment env,
+        SourceArtifactLookup evaluatedSources)
+        throws InterruptedException {
+      boolean missingFile = false;
+      for (SkyKey dep : sourceRequests) {
+        try {
+          SkyValue result =
+              deps.getOrThrow(
+                  dep, SourceArtifactException.class, ArtifactNestedSetEvalException.class);
+          if (result instanceof MissingArtifactValue
+              || result == ArtifactNestedSetValue.SOME_MISSING) {
+            missingFile = true;
+          } else if (result == null
+              && dep instanceof SourceBatch batch
+              && batch.anyMatch(
+                  source -> evaluatedSources.get(source) instanceof MissingArtifactValue)) {
+            // The batch is new, but a previous target has already requested a missing file.
+            // Report it without waiting for unrelated producers in this batch of deps.
+            return true;
+          }
+        } catch (SourceArtifactException | ArtifactNestedSetEvalException e) {
+          // A failed source group doesn't promise that all its members were evaluated.
+          return true;
+        }
+      }
+      // A missing file is a value. If it is already known, completion can report it
+      // before scheduling the remaining dependencies in a fail-fast build.
+      return missingFile && env.valuesMissing();
+    }
   }
 
   private void postFailedEvent(
