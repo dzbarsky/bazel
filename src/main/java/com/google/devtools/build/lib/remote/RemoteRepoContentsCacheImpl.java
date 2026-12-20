@@ -309,8 +309,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     ListenableFuture<byte[]> markerFileContentFuture;
     ListenableFuture<Tree> repoDirectoryContentFuture;
     try (var span = profile(repoName, "Read cache marker and Tree")) {
-      markerFileContentFuture =
-          fetchMarker(context, finalEntry.markerFile(), predeclaredInputHash);
+      markerFileContentFuture = fetchMarker(context, finalEntry.markerFile(), predeclaredInputHash);
       // A local action-cache lookup already read and parsed the tree to refresh its blobs.
       var repoDirectory = finalEntry.repoDirectory();
       if (finalEntry.diskTree() != null) {
@@ -719,8 +718,9 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     }
     var digest = marker.getDigest();
     // With no recorded inputs, DigestWriter writes only the predeclared hash and a newline.
-    if (digest.getSizeBytes() == predeclaredInputHash.length() + 1) {
-      byte[] emptyMarker = getInternalStringBytes(predeclaredInputHash + '\n');
+    // With a disk cache, use the normal download so it also stores the marker for offline hits.
+    if (!cache.hasDiskCache() && digest.getSizeBytes() == predeclaredInputHash.length() + 1) {
+      byte[] emptyMarker = getInternalStringBytes(DigestWriter.markerHeader(predeclaredInputHash));
       if (digest.equals(cache.digestUtil().compute(emptyMarker))) {
         return immediateFuture(emptyMarker);
       }

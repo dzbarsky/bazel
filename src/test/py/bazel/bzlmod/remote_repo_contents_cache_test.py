@@ -33,7 +33,7 @@ class RemoteRepoContentsCacheTest(
     remote_repo_contents_cache_test_base.RemoteRepoContentsCacheTestBase
 ):
 
-  def testCachedAfterCleanExpunge(self):
+  def _create_repo_without_recorded_inputs(self, extra_files=()):
     self.ScratchFile(
         'MODULE.bazel',
         [
@@ -47,13 +47,38 @@ class RemoteRepoContentsCacheTest(
         [
             'def _repo_impl(rctx):',
             '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
-            '  rctx.file("._.", "cached contents")',
+            *(f'  rctx.file("{f}", "cached contents")' for f in extra_files),
             '  print("JUST FETCHED")',
             '  return rctx.repo_metadata(reproducible=True)',
             'repo = repository_rule(_repo_impl)',
         ],
     )
 
+  def testMarkerAvailableOfflineAfterRemoteHit(self):
+    self._create_repo_without_recorded_inputs()
+    # HTTP returns the stored ActionResult without inlining the marker.
+    self.StopRemoteWorker()
+    self.StartRemoteWorker([f'--http_listen_port={self._worker_port}'])
+    build = [
+        'build',
+        '--repo_contents_cache=',
+        f'--remote_cache=http://localhost:{self._worker_port}',
+        '@my_repo//:haha',
+    ]
+    self.RunBazel(build)
+
+    self.RunBazel(['clean', '--expunge'])
+    disk_cache = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+    build.append('--disk_cache=' + disk_cache)
+    _, _, stderr = self.RunBazel(build)
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
+    self.RunBazel(['clean', '--expunge'])
+    _, _, stderr = self.RunBazel(build + ['--remote_cache='])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
+  def testCachedAfterCleanExpunge(self):
+    self._create_repo_without_recorded_inputs(extra_files=['._.'])
     repo_dir = self.RepoDir('my_repo')
 
     # First fetch: not cached
