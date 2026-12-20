@@ -140,6 +140,8 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
   private final Queue<byte[]> writeBuffers =
       new ArrayBlockingQueue<>(Runtime.getRuntime().availableProcessors());
 
+  @Nullable private volatile ListenableFuture<String> cachedAuthority;
+
   private final AtomicBoolean closed = new AtomicBoolean();
 
   @Override
@@ -422,7 +424,16 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
 
   @Override
   public ListenableFuture<String> getAuthority() {
-    return channel.withChannelFuture(ch -> Futures.immediateFuture(ch.authority()));
+    var cached = cachedAuthority;
+    if (cached != null) {
+      return cached;
+    }
+    return channel.withChannelFuture(
+        ch -> {
+          var authority = Futures.immediateFuture(ch.authority());
+          cachedAuthority = authority;
+          return authority;
+        });
   }
 
   @Override
