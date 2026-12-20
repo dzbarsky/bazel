@@ -18,12 +18,14 @@ import static com.google.common.truth.Truth.assertWithMessage;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.devtools.build.lib.clock.BlazeClock;
 import com.google.devtools.build.lib.testutil.TestThread;
 import com.google.devtools.build.lib.testutil.TestThread.TestRunnable;
 import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
+import com.google.devtools.build.lib.vfs.Dirent;
 import com.google.devtools.build.lib.vfs.FileAccessException;
 import com.google.devtools.build.lib.vfs.FileSymlinkLoopException;
 import com.google.devtools.build.lib.vfs.FileSystem;
@@ -68,6 +70,56 @@ public final class InMemoryFileSystemTest extends SymlinkAwareFileSystemTest {
     try (OutputStream out = path.getOutputStream()) {
       out.write(data.getBytes(Charset.defaultCharset()));
     }
+  }
+
+  @Test
+  public void snapshot_materializesOnlyOpenedFiles() throws Exception {
+    var fs = (InMemoryFileSystem) testFS;
+    var file = new FileSystemSnapshot.RegularFile(new byte[] {1}, 42, false);
+    var nested = new FileSystemSnapshot.Directory(ImmutableMap.of("cold", file, "open", file));
+    var tree =
+        new FileSystemSnapshot.Directory(
+            ImmutableMap.of(
+                "dir",
+                nested,
+                "link",
+                new FileSystemSnapshot.Symlink(PathFragment.create("dir/open"))));
+    var files = new AtomicInteger();
+    InMemoryFileSystem.FileFactory factory =
+        (entry, clock, time) -> {
+          files.incrementAndGet();
+          return new InMemoryFileInfo(clock);
+        };
+    var first = fs.getPath("/first");
+    var second = fs.getPath("/second");
+    fs.installDirectory(first.asFragment(), tree, factory);
+    fs.installDirectory(second.asFragment(), tree, factory);
+
+    assertThat(first.readdir(Symlinks.NOFOLLOW))
+        .containsExactly(
+            new Dirent("dir", Dirent.Type.DIRECTORY), new Dirent("link", Dirent.Type.SYMLINK));
+    var dir = first.getChild("dir");
+    assertThat(dir.stat().getSize()).isEqualTo(2);
+    assertThat(dir.getChild("absent").exists()).isFalse();
+    assertThat(dir.readdir(Symlinks.NOFOLLOW))
+        .containsExactly(
+            new Dirent("open", Dirent.Type.FILE), new Dirent("cold", Dirent.Type.FILE));
+    assertThat(files.get()).isEqualTo(0);
+
+    var id = first.getChild("link").stat().getNodeId();
+    var renamed = dir.getChild("renamed");
+    dir.getChild("open").renameTo(renamed);
+    assertThat(renamed.stat().getNodeId()).isEqualTo(id);
+    assertThat(first.getChild("link").exists()).isFalse();
+    assertThat(files.get()).isEqualTo(1);
+
+    assertThat(second.getChild("link").stat().getNodeId()).isNotEqualTo(id);
+    assertThat(files.get()).isEqualTo(2);
+    fs.discardTree(first.asFragment());
+    fs.discardTree(second.asFragment());
+    assertThat(first.exists()).isFalse();
+    assertThat(second.exists()).isFalse();
+    assertThat(files.get()).isEqualTo(2);
   }
 
   @Test

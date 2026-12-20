@@ -953,21 +953,6 @@ public class RemoteActionFileSystem extends FileSystem {
       setRemoteMetadata(path, metadata, /* createParents= */ true);
     }
 
-    /** Inserts a read-only repository file whose parent already exists. */
-    protected void injectFileInExistingDirectory(
-        PathFragment path, FileArtifactValue metadata, int permissions) throws IOException {
-      checkArgument(metadata.isRemote(), "metadata is not remote: %s", metadata);
-      chmod(setRemoteMetadata(path, metadata, /* createParents= */ false), permissions);
-    }
-
-    final RemoteInMemoryFileInfo newRemoteFile(FileArtifactValue metadata, int permissions) {
-      checkArgument(metadata.isRemote(), "metadata is not remote: %s", metadata);
-      var file = new RemoteInMemoryFileInfo(clock);
-      file.set(metadata);
-      chmod(file, permissions);
-      return file;
-    }
-
     private RemoteInMemoryFileInfo setRemoteMetadata(
         PathFragment path, FileArtifactValue metadata, boolean createParents) throws IOException {
       InMemoryContentInfo node = getOrCreateWritableInode(path, createParents);
@@ -986,6 +971,12 @@ public class RemoteActionFileSystem extends FileSystem {
 
     RemoteInMemoryFileInfo(Clock clock) {
       super(clock);
+    }
+
+    RemoteInMemoryFileInfo(
+        Clock clock, int permissions, long creationTimeNanos, FileArtifactValue metadata) {
+      super(clock, permissions, creationTimeNanos);
+      this.metadata = metadata;
     }
 
     private void set(FileArtifactValue metadata) {

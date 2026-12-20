@@ -30,6 +30,7 @@ import build.bazel.remote.execution.v2.SymlinkNode;
 import build.bazel.remote.execution.v2.Tree;
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.actions.ActionInput;
+import com.google.devtools.build.lib.actions.FileStatusWithMetadata;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.ExtendedEventHandler.FetchProgress;
 import com.google.devtools.build.lib.events.Reporter;
@@ -37,8 +38,8 @@ import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.InMemoryCacheClient;
 import com.google.devtools.build.lib.rules.repository.RepositoryDirectoryValue;
-import com.google.devtools.build.lib.vfs.DetailedIOException;
 import com.google.devtools.build.lib.util.OS;
+import com.google.devtools.build.lib.vfs.DetailedIOException;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.PathFragment;
@@ -49,6 +50,7 @@ import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyKey;
 import java.io.IOException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import org.junit.Test;
@@ -606,6 +608,86 @@ public final class RemoteExternalOverlayFileSystemTest {
               .contains("invalid remote repo tree node name: " + name);
         }
       }
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void injectRemoteRepo_sameDirectoryDigestHasIndependentLeasesAndPermissions()
+      throws Exception {
+    var digests = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var directory =
+        Directory.newBuilder()
+            .addFiles(
+                FileNode.newBuilder()
+                    .setName("script")
+                    .setIsExecutable(true)
+                    .setDigest(digests.compute("script".getBytes(UTF_8))))
+            .build();
+    var child = DirectoryNode.newBuilder().setDigest(digests.compute(directory));
+    var tree =
+        Tree.newBuilder()
+            .setRoot(
+                Directory.newBuilder()
+                    .addDirectories(child.setName("a"))
+                    .addDirectories(child.setName("b")))
+            .addChildren(directory)
+            .build();
+
+    var overlay = newOverlay(digests);
+    try {
+      assertThat(overlay.injectRemoteRepo(RepositoryName.create("repo"), tree, "marker", env))
+          .isTrue();
+      var repo = overlay.getPath("/output/external/repo");
+      var a = repo.getRelative("a/script");
+      var lease = Instant.parse("2035-01-01T00:00:00Z");
+      ((FileStatusWithMetadata) a.stat()).getMetadata().setExpirationTime(lease);
+      a.setExecutable(false);
+
+      var b = repo.getRelative("b/script");
+      assertThat(b.isExecutable()).isTrue();
+      assertThat(((FileStatusWithMetadata) b.stat()).getMetadata().getExpirationTime())
+          .isNotEqualTo(lease);
+      assertThat(a.isExecutable()).isFalse();
+      assertThat(((FileStatusWithMetadata) a.stat()).getMetadata().getExpirationTime())
+          .isEqualTo(lease);
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void injectRemoteRepo_validatesLinkAtEachMountPoint() throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var shared =
+        Directory.newBuilder()
+            .addSymlinks(SymlinkNode.newBuilder().setName("unused").setTarget("../../file"))
+            .build();
+    var deep =
+        Directory.newBuilder()
+            .addDirectories(
+                DirectoryNode.newBuilder().setName("nested").setDigest(digestUtil.compute(shared)))
+            .build();
+    var root =
+        Directory.newBuilder()
+            .addDirectories(
+                DirectoryNode.newBuilder().setName("deep").setDigest(digestUtil.compute(deep)))
+            .addDirectories(
+                DirectoryNode.newBuilder()
+                    .setName("shallow")
+                    .setDigest(digestUtil.compute(shared)));
+    var tree = Tree.newBuilder().setRoot(root).addChildren(deep).addChildren(shared).build();
+    var overlay = newOverlay(digestUtil);
+    try {
+      // deep/nested/unused resolves inside the repo. shallow/unused escapes.
+      var error =
+          assertThrows(
+              IOException.class,
+              () -> overlay.injectRemoteRepo(RepositoryName.create("repo"), tree, "marker", env));
+      assertThat(error)
+          .hasMessageThat()
+          .contains("symlink target /output/external/file is outside");
     } finally {
       overlay.afterCommand();
     }
