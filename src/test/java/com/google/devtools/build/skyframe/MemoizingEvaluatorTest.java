@@ -737,6 +737,50 @@ public abstract class MemoizingEvaluatorTest {
   }
 
   @Test
+  public void findChangePrunableNodes_resumesThroughPrivateAndSharedDeps() throws Exception {
+    SkyKey source = nonHermeticKey("source");
+    SkyKey stable = skyKey("stable");
+    SkyKey shared = skyKey("shared");
+    var fixed = new StringValue("fixed");
+    tester.set(source, new StringValue("before"));
+    tester
+        .getOrCreate(stable)
+        .setBuilder((key, env) -> env.getValue(source) == null ? null : fixed);
+    tester.getOrCreate(shared).addDependency(stable).setComputedValue(COPY);
+
+    var candidates = ImmutableSet.<SkyKey>builder();
+    var expected = ImmutableSet.<SkyKey>builder().add(shared);
+    // Each parent waits for its private first dep, then for shared. Keeping shared releases
+    // several batches of parents. Only those whose last dep hasn't changed can be kept.
+    for (int i = 0; i < 257; i++) {
+      SkyKey parent = skyKey("parent" + i);
+      SkyKey first = skyKey("first" + i);
+      SkyKey last = i % 2 == 0 ? stable : source;
+      tester.getOrCreate(first).addDependency(stable).setComputedValue(COPY);
+      tester
+          .getOrCreate(parent)
+          .addDependency(first)
+          .addDependency(shared)
+          .addDependency(last)
+          .setComputedValue(CONCATENATE);
+      candidates.add(parent, first);
+      expected.add(first);
+      if (last == stable) {
+        expected.add(parent);
+      }
+    }
+    var keys = candidates.add(shared).build();
+    tester.eval(/* keepGoing= */ false, keys.toArray(SkyKey[]::new));
+    tester.set(source, new StringValue("after"));
+    tester.invalidate();
+    tester.eval(/* keepGoing= */ false, stable);
+
+    var finder = new ChangePrunableNodesFinder(tester.evaluator.getInMemoryGraph(), keys);
+    // Scan in the specified order so each parent reaches both deps while they're unresolved.
+    assertThat(finder.find(/* parallelism= */ 1)).containsExactlyElementsIn(expected.build());
+  }
+
+  @Test
   public void deleteDirtyDeletesChangePrunableNodeIfNotKeeping() throws Exception {
     // Same setup as deleteDirtyKeepsChangePrunableNode, but without keepChangePrunableNodes, the
     // dirty node d is deleted even though change pruning would verify it clean.
