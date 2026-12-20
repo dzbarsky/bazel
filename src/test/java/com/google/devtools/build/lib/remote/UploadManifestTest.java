@@ -219,6 +219,28 @@ public class UploadManifestTest {
   }
 
   @Test
+  public void inlineSingleOutputTree_copiesCasBytesOnlyWithinLimit() throws Exception {
+    Path dir = execRoot.getRelative("dir");
+    dir.createDirectory();
+    FileSystemUtils.writeContentAsLatin1(dir.getRelative("file"), "contents");
+    var result = ActionResult.newBuilder();
+    var manifest =
+        new UploadManifest(
+            digestUtil, remotePathResolver, result, /* allowAbsoluteSymlinks= */ false);
+    manifest.addFiles(ImmutableList.of(dir));
+    Digest digest = result.getOutputDirectories(0).getTreeDigest();
+    int size = Math.toIntExact(digest.getSizeBytes());
+
+    manifest.inlineSingleOutputTree(size - 1);
+    assertThat(result.getExecutionMetadata().getAuxiliaryMetadataList()).isEmpty();
+
+    manifest.inlineSingleOutputTree(size);
+    var hint = result.getExecutionMetadata().getAuxiliaryMetadata(0);
+    assertThat(digestUtil.compute(hint.getValue())).isEqualTo(digest);
+    assertThat(hint.unpack(Tree.class)).isEqualTo(manifest.getDirectoryTree(digest));
+  }
+
+  @Test
   public void actionResult_absoluteDirectorySymlinkAsDirectory() throws Exception {
     ActionResult.Builder result = ActionResult.newBuilder();
     Path dir = execRoot.getRelative("dir");
