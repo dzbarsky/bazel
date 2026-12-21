@@ -45,6 +45,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import net.starlark.java.eval.StarlarkSemantics;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -119,10 +120,47 @@ public final class StreamedProtoOutputFormatterTest extends PackageLoadingTestCa
         ImmutableList.of(
             ruleA,
             ruleB,
+            getTarget("//pkg:BUILD"),
             getTarget("//pkg:files"),
             getTarget("//pkg:input.txt"),
             getTarget("//pkg:out.txt"),
             getTarget("//pkg:group"));
+  }
+
+  @Test
+  public void subincludesRespectLoadOrderAndLabelPrinter() throws Exception {
+    scratch.file("defs/BUILD");
+    scratch.file("defs/a.bzl", "a = 1");
+    scratch.file("defs/b.bzl", "b = 2");
+    scratch.file("defs/c.bzl", "c = 3");
+    scratch.file(
+        "abc/BUILD",
+        "load('//defs:a.bzl', 'a')",
+        "load('//defs:b.bzl', 'b')",
+        "load('//defs:c.bzl', 'c')");
+    scratch.file(
+        "bac/BUILD",
+        "load('//defs:b.bzl', 'b')",
+        "load('//defs:a.bzl', 'a')",
+        "load('//defs:c.bzl', 'c')");
+    Target abc = getTarget("//abc:BUILD");
+    Target bac = getTarget("//bac:BUILD");
+    var formatter = new StreamedProtoOutputFormatter();
+    var legacy = LabelPrinter.legacy();
+    var consistent =
+        options("--consistent_labels").getLabelPrinterLegacy(StarlarkSemantics.DEFAULT);
+
+    assertThat(formatter.toTargetProtoBuffer(abc, legacy).getSourceFile().getSubincludeList())
+        .containsExactly("//defs:a.bzl", "//defs:b.bzl", "//defs:c.bzl")
+        .inOrder();
+    var reordered = formatter.toTargetProtoBuffer(bac, legacy);
+    assertThat(reordered.getSourceFile().getSubincludeList())
+        .containsExactly("//defs:b.bzl", "//defs:a.bzl", "//defs:c.bzl")
+        .inOrder();
+    assertThat(formatter.toTargetProtoBuffer(bac, legacy)).isEqualTo(reordered);
+    assertThat(formatter.toTargetProtoBuffer(bac, consistent).getSourceFile().getSubincludeList())
+        .containsExactly("@@//defs:b.bzl", "@@//defs:a.bzl", "@@//defs:c.bzl")
+        .inOrder();
   }
 
   @Test
