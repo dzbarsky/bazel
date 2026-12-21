@@ -586,7 +586,8 @@ public final class MerkleTreeComputer {
     var blobs =
         blobPolicy == BlobPolicy.DISCARD
             ? null
-            : new TreeMap<FileArtifactValue, Object>(MerkleTree.Uploadable.BLOB_ORDER);
+            : new TreeMap<FileArtifactValue, Object>(
+                MerkleTree.Uploadable.FILE_ARTIFACT_VALUE_COMPARATOR);
     byte[][] discardScratch = blobPolicy == BlobPolicy.DISCARD ? new byte[1][] : null;
     Deque<Directory.Builder> directoryStack = new ArrayDeque<>();
     directoryStack.push(Directory.newBuilder());

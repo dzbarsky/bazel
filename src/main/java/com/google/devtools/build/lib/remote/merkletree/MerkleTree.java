@@ -14,7 +14,7 @@
 package com.google.devtools.build.lib.remote.merkletree;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
-import static java.util.Comparator.comparingLong;
+import static java.util.Comparator.comparing;
 
 import build.bazel.remote.execution.v2.Digest;
 import com.google.common.annotations.VisibleForTesting;
@@ -93,15 +93,14 @@ public sealed interface MerkleTree {
    * uploaded, it's crucial to keep the memory footprint of this class as low as possible.
    */
   final class Uploadable implements MerkleTree {
-    // Files reuse their existing metadata. Keying directory blobs the same way lets the map
-    // compare binary hashes without allocating a hex Digest for each mixed comparison.
-    // Check size first to skip most hash comparisons, visiting larger blobs first on upload.
-    static final Comparator<FileArtifactValue> BLOB_ORDER =
-        comparingLong(FileArtifactValue::getSize)
-            .reversed()
-            .thenComparing(FileArtifactValue::getDigest, UnsignedBytes.lexicographicalComparator());
+    // Keying every blob by binary digest and size lets ordinary files reuse their metadata.
+    // Unsigned byte order matches the lexicographic order of the lowercase hex digests.
+    static final Comparator<FileArtifactValue> FILE_ARTIFACT_VALUE_COMPARATOR =
+        comparing(FileArtifactValue::getDigest, UnsignedBytes.lexicographicalComparator())
+            .thenComparingLong(FileArtifactValue::getSize);
+
     private final RootOnly.BlobsUploaded root;
-    private final ImmutableSortedMap<FileArtifactValue, /* byte[] | ActionInput */ Object> blobs;
+    private final ImmutableSortedMap<FileArtifactValue, Object> blobs;
 
     Uploadable(RootOnly.BlobsUploaded root, SortedMap<FileArtifactValue, Object> blobs) {
       this.root = root;

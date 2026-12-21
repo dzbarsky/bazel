@@ -802,6 +802,7 @@ public class MerkleTreeComputerTest {
     assertThat(outputs.getFiles(0).getDigest()).isEqualTo(directory);
     assertThat(outputs.getDirectories(0).getDigest()).isEqualTo(directory);
     assertThat(tree.blobs()).containsEntry(directory, copy);
+    assertThat(tree.allDigests()).isInStrictOrder(DigestUtil.DIGEST_COMPARATOR);
   }
 
   private static FileArtifactValue remoteFile(Digest digest) {
