@@ -106,6 +106,26 @@ public final class SkyframeTransitiveTargetCounterTest {
   }
 
   @Test
+  public void count_wideSharedGroups_countsEachDependencyForBothRoots() throws Exception {
+    int n = 257;
+    var leaves = ImmutableList.<SkyKey>builderWithExpectedSize(n);
+    for (int i = 0; i < n; i++) {
+      var leaf = configuredTargetKey("//pkg:leaf_" + i);
+      addDoneNode(graph, leaf, ruleValue(/* actionCount= */ 2));
+      leaves.add(leaf);
+    }
+    var keys = leaves.build();
+    var groups = ImmutableList.of(keys.subList(0, 62), keys.subList(62, n));
+    var first = configuredTargetKey("//pkg:first");
+    var second = configuredTargetKey("//pkg:second");
+    addDoneNodeWithDepGroups(graph, first, ruleValue(/* actionCount= */ 3), groups);
+    addDoneNodeWithDepGroups(graph, second, ruleValue(/* actionCount= */ 5), groups);
+
+    assertThat(SkyframeTransitiveTargetCounter.count(graph, ImmutableSet.of(first, second)))
+        .containsExactly(first, new Counts(n + 1, n * 2 + 3), second, new Counts(n + 1, n * 2 + 5));
+  }
+
+  @Test
   public void count_diamondDag_countsSharedDependencyOnce() throws Exception {
     // root (1 action) -> {left (2 actions), right (3 actions)} -> leaf (5 actions).
     // Also attach non-configurable and non-ActionLookupKey Skyframe deps to verify they are

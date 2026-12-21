@@ -255,11 +255,11 @@ public class GroupedDeps implements Iterable<List<SkyKey>> {
       case SINGLETON:
         return 1;
       case MULTIPLE:
-        Object[] arr = (Object[]) compressed;
+        List<?> contents = elementsWithGroupSizes(compressed);
         int size = 0;
         int i = 0;
-        while (i < arr.length) {
-          Object obj = arr[i++];
+        while (i < contents.size()) {
+          Object obj = contents.get(i++);
           if (obj instanceof SkyKey) {
             size++;
           } else {
@@ -271,6 +271,12 @@ public class GroupedDeps implements Iterable<List<SkyKey>> {
         return size;
     }
     throw new AssertionError(compressed);
+  }
+
+  private static List<?> elementsWithGroupSizes(@Compressed Object compressed) {
+    return compressed instanceof SharedDepPages<?> pages
+        ? pages
+        : Arrays.asList((Object[]) compressed);
   }
 
   private enum CompressionCase {
@@ -286,7 +292,8 @@ public class GroupedDeps implements Iterable<List<SkyKey>> {
     if (compressed instanceof SkyKey) {
       return CompressionCase.SINGLETON;
     }
-    checkArgument(compressed.getClass().isArray(), compressed);
+    checkArgument(
+        compressed instanceof Object[] || compressed instanceof SharedDepPages<?>, compressed);
     return CompressionCase.MULTIPLE;
   }
 
@@ -301,7 +308,7 @@ public class GroupedDeps implements Iterable<List<SkyKey>> {
       case SINGLETON:
         return ImmutableList.of((SkyKey) compressed);
       case MULTIPLE:
-        List<Object> elements = Arrays.asList((Object[]) compressed);
+        List<?> elements = elementsWithGroupSizes(compressed);
         return () -> new UngroupedIterator(elements, elements.size());
     }
     throw new AssertionError(compressed);
@@ -313,7 +320,11 @@ public class GroupedDeps implements Iterable<List<SkyKey>> {
    * <p>This method should only be used when it is not possible to enforce the type via annotations.
    */
   public static @Compressed Object castAsCompressed(Object obj) {
-    checkArgument(obj == EMPTY_COMPRESSED || obj instanceof SkyKey || obj.getClass().isArray());
+    checkArgument(
+        obj == EMPTY_COMPRESSED
+            || obj instanceof SkyKey
+            || obj instanceof Object[]
+            || obj instanceof SharedDepPages<?>);
     return (@Compressed Object) obj;
   }
 
@@ -355,6 +366,20 @@ public class GroupedDeps implements Iterable<List<SkyKey>> {
     }
   }
 
+  /** Keeps large dependency lists paged while they are stored in the graph. */
+  @Compressed
+  Object compressForNode() {
+    return elements.size() >= SharedDepPages.MIN_ELEMENTS
+        ? new SharedDepPages<>(elements)
+        : compress();
+  }
+
+  static @Compressed Object toFlatCompressed(@Compressed Object compressed) {
+    return compressed instanceof SharedDepPages<?> pages
+        ? castAsCompressed(pages.toArray())
+        : compressed;
+  }
+
   public ImmutableSet<SkyKey> toSet() {
     ImmutableSet.Builder<SkyKey> builder = ImmutableSet.builderWithExpectedSize(size);
     for (Object obj : elements) {
@@ -374,24 +399,29 @@ public class GroupedDeps implements Iterable<List<SkyKey>> {
         return new GroupedDeps(1, Lists.newArrayList(compressed));
       case MULTIPLE:
         // Count the size and reconstruct groupIndices.
-        Object[] arr = (Object[]) compressed;
+        List<?> contents = elementsWithGroupSizes(compressed);
+        ArrayList<Object> elements = new ArrayList<>(contents.size());
         int size = 0;
         ArrayList<Integer> groupIndices = newSmallArrayList();
         int i = 0;
-        while (i < arr.length) {
+        while (i < contents.size()) {
           if (i > 0) {
             groupIndices.add(i);
           }
-          Object obj = arr[i++];
+          Object obj = contents.get(i++);
+          elements.add(obj);
           if (obj instanceof SkyKey) {
             size++;
           } else {
             int groupSize = (int) obj;
             size += groupSize;
-            i += groupSize;
+            int end = i + groupSize;
+            while (i < end) {
+              elements.add(contents.get(i++));
+            }
           }
         }
-        return new GroupedDeps(size, Lists.newArrayList(arr), groupIndices);
+        return new GroupedDeps(size, elements, groupIndices);
     }
     throw new AssertionError(compressed);
   }
@@ -448,11 +478,11 @@ public class GroupedDeps implements Iterable<List<SkyKey>> {
 
   /** An iterator that loops through every element in each group. */
   private static final class UngroupedIterator implements Iterator<SkyKey> {
-    private final List<Object> elements;
+    private final List<?> elements;
     private final int expectedSize;
     private int i = 0;
 
-    private UngroupedIterator(List<Object> elements, int expectedSize) {
+    private UngroupedIterator(List<?> elements, int expectedSize) {
       this.elements = elements;
       this.expectedSize = expectedSize;
       advanceIfSizeMarker();

@@ -51,11 +51,12 @@ import javax.annotation.Nullable;
  *   <li>0 rdeps: empty {@link ImmutableList}
  *   <li>1 rdep: bare {@link SkyKey}
  *   <li>2-4 rdeps: {@code SkyKey[]} (no nulls)
- *   <li>5+ rdeps: an {@link ArrayList}
+ *   <li>5+ rdeps: an {@link ArrayList}, switching to {@link SharedDepPages} at {@link
+ *       SharedDepPages#MIN_ELEMENTS}
  * </ul>
  *
- * This strategy saves memory in the common case of few reverse deps while still supporting constant
- * time additions for nodes with many rdeps by dynamically switching to an {@link ArrayList}.
+ * This strategy saves memory in the common case of few reverse deps while still supporting
+ * amortized constant-time additions for high-fanout nodes.
  */
 abstract class ReverseDepsUtility {
 
@@ -134,7 +135,11 @@ abstract class ReverseDepsUtility {
       newList.add(newReverseDep);
       entry.setReverseDepsForReverseDepsUtil(newList);
     } else {
-      ((List<SkyKey>) raw).add(newReverseDep);
+      var list = (List<SkyKey>) raw;
+      list.add(newReverseDep);
+      if (newSize == SharedDepPages.MIN_ELEMENTS) {
+        entry.setReverseDepsForReverseDepsUtil(new SharedDepPages<>(list));
+      }
     }
   }
 
@@ -386,7 +391,11 @@ abstract class ReverseDepsUtility {
     } else if (reverseDeps.size() <= 4) {
       entry.setReverseDepsForReverseDepsUtil(reverseDeps.toArray(SkyKey[]::new));
     } else {
-      entry.setReverseDepsForReverseDepsUtil(new ArrayList<>(reverseDeps));
+      List<SkyKey> storage =
+          reverseDeps.size() >= SharedDepPages.MIN_ELEMENTS
+              ? new SharedDepPages<>(reverseDeps)
+              : new ArrayList<>(reverseDeps);
+      entry.setReverseDepsForReverseDepsUtil(storage);
     }
   }
 

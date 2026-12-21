@@ -114,16 +114,21 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
 
   @Override
   public final Iterable<SkyKey> getDirectDeps() {
-    return GroupedDeps.compressedToIterable(getCompressedDirectDepsForDoneEntry());
+    return GroupedDeps.compressedToIterable(getSavedDeps());
   }
 
   @Override
   public final boolean hasAtLeastOneDep() {
-    return !GroupedDeps.isEmpty(getCompressedDirectDepsForDoneEntry());
+    return !GroupedDeps.isEmpty(getSavedDeps());
   }
 
   @Override
-  public final synchronized @GroupedDeps.Compressed Object getCompressedDirectDepsForDoneEntry() {
+  public final @GroupedDeps.Compressed Object getCompressedDirectDepsForDoneEntry() {
+    // The transitive target counter traverses these arrays directly.
+    return GroupedDeps.toFlatCompressed(getSavedDeps());
+  }
+
+  private synchronized @GroupedDeps.Compressed Object getSavedDeps() {
     checkState(isDone(), "no deps until done. NodeEntry: %s", this);
     checkNotNull(directDeps, "deps can't be null: %s", this);
     return GroupedDeps.castAsCompressed(directDeps);
@@ -140,7 +145,7 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
 
   protected final synchronized Set<SkyKey> setStateFinishedAndReturnReverseDepsToSignal() {
     Set<SkyKey> reverseDepsToSignal = ReverseDepsUtility.consolidateDataAndReturnNewElements(this);
-    directDeps = getTemporaryDirectDeps().compress();
+    directDeps = getTemporaryDirectDeps().compressForNode();
     markDone();
     return reverseDepsToSignal;
   }
@@ -378,7 +383,7 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
         }
         return null; // Rewinding errors is no-op.
       }
-      @GroupedDeps.Compressed Object directDeps = getCompressedDirectDepsForDoneEntry();
+      @GroupedDeps.Compressed Object directDeps = getSavedDeps();
       checkState(
           dirtyType != DirtyType.DIRTY || !GroupedDeps.isEmpty(directDeps),
           "%s is being marked dirty but has no children that could have dirtied it",
@@ -551,9 +556,7 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
   protected synchronized MoreObjects.ToStringHelper toStringHelper() {
     return super.toStringHelper()
         .add("version", version)
-        .add(
-            "directDeps",
-            isDone() ? GroupedDeps.decompress(getCompressedDirectDepsForDoneEntry()) : directDeps)
+        .add("directDeps", isDone() ? GroupedDeps.decompress(getSavedDeps()) : directDeps)
         .add("reverseDeps", ReverseDepsUtility.toString(this));
   }
 

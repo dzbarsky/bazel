@@ -13,6 +13,7 @@ SKYFRAME_OBJECT_SRCS = [
     "AbstractSkyKey.java",
     "FunctionHermeticity.java",
     "GroupedDeps.java",
+    "SharedDepPages.java",
     "IntVersion.java",
     "NotComparableSkyValue.java",
     "SkyframeLookupResult.java",
