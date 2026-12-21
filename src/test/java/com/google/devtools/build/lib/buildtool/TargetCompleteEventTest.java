@@ -211,16 +211,11 @@ public final class TargetCompleteEventTest extends BuildIntegrationTestCase {
       write("foo/data/" + i, "data");
     }
     write("foo/direct", "direct");
-    File bep = tmpFolder.newFile();
-    addOptions(
-        "--experimental_build_event_output_group_mode=default=named_set_of_files_only",
-        "--build_event_binary_file=" + bep.getAbsolutePath(),
-        "--bes_upload_mode=WAIT_FOR_UPLOAD_COMPLETE");
+    addOptions("--experimental_build_event_output_group_mode=default=named_set_of_files_only");
 
     for (String contents : ImmutableList.of("initial", "updated file")) {
       write("foo/data/0", contents);
-      buildTarget("//foo:root");
-      afterBuildCommand();
+      File bep = buildTargetAndCaptureBEP("//foo:root");
       var source = findOutputFileInBEPStream(bep, "data/0");
       assertThat(source).isNotNull();
       assertDigest(contents + "\n", BaseEncoding.base16().lowerCase().decode(source.getDigest()));
@@ -452,7 +447,8 @@ public final class TargetCompleteEventTest extends BuildIntegrationTestCase {
   }
 
   private File buildTargetAndCaptureBEP(String target) throws Exception {
-    File bep = tmpFolder.newFile();
+    // Keep the event file at the same path across incremental builds in this test.
+    File bep = new File(tmpFolder.getRoot(), "events.bin");
     // We use WAIT_FOR_UPLOAD_COMPLETE because it's the easiest way to force the BES module to
     // wait until the BEP binary file has been written.
     addOptions(
