@@ -1882,14 +1882,19 @@ public class Package extends Packageoid {
 
     @Nullable
     private ImmutableList<Label> getOrComputeTransitivelyLoadedStarlarkFilesInternal() {
-      if (transitiveLoads != null) {
-        return transitiveLoads;
-      } else if (directLoads != null) {
-        return computeTransitiveLoads(directLoads, extraLoads);
-      } else {
-        // Declarations not fully initialized.
-        return null;
+      ImmutableList<Label> shared = getSharedTransitiveLoads();
+      if (shared != null || directLoads == null) {
+        return shared; // Null if declarations are not fully initialized.
       }
+      return computeTransitiveLoads(directLoads, extraLoads);
+    }
+
+    @Nullable
+    private ImmutableList<Label> getSharedTransitiveLoads() {
+      if (directLoads != null && directLoads.size() == 1 && extraLoads.isEmpty()) {
+        return BazelModuleContext.of(directLoads.getFirst()).getOrComputeTransitiveLoads();
+      }
+      return transitiveLoads;
     }
 
     /**
@@ -1902,8 +1907,9 @@ public class Package extends Packageoid {
      * (i.e. after {@link TargetDefinitionContext#finishBuild} has been called).
      */
     public int countTransitivelyLoadedStarlarkFiles() {
-      if (transitiveLoads != null) {
-        return transitiveLoads.size();
+      ImmutableList<Label> shared = getSharedTransitiveLoads();
+      if (shared != null) {
+        return shared.size();
       }
       Set<Label> loads = new HashSet<>();
       visitLoadGraph(loads::add);

@@ -19,6 +19,8 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import java.lang.ref.WeakReference;
+import java.util.LinkedHashSet;
 import javax.annotation.Nullable;
 import net.starlark.java.eval.EvalException;
 import net.starlark.java.eval.Module;
@@ -69,6 +71,24 @@ public abstract class BazelModuleContext {
    * including {@code @_builtins} .bzl files). See {@link #visitLoadGraphRecursively}.
    */
   public abstract ImmutableList<Module> loads();
+
+  // Many packages can share a root. Keep the result weak so overlapping roots don't
+  // retain a quadratic number of label references. Concurrent misses may recompute it.
+  @Nullable private transient volatile WeakReference<ImmutableList<Label>> transitiveLoads;
+
+  /** Returns this module's label and its transitive loads in first-visit order. */
+  public final ImmutableList<Label> getOrComputeTransitiveLoads() {
+    var ref = transitiveLoads;
+    ImmutableList<Label> result = ref == null ? null : ref.get();
+    if (result == null) {
+      var seen = new LinkedHashSet<Label>();
+      seen.add(label());
+      visitLoadGraphRecursively(loads(), seen::add);
+      result = ImmutableList.copyOf(seen);
+      transitiveLoads = new WeakReference<>(result);
+    }
+    return result;
+  }
 
   /**
    * Consumes labels of loaded Starlark files during a call to {@link #visitLoadGraphRecursively}.
