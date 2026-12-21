@@ -263,6 +263,7 @@ public final class TargetPatternPhaseValue implements SkyValue {
     @Nullable private final TestFilter testFilter;
     private final boolean keepGoing;
     private final boolean targetsAreLabels;
+    private final int hashCode;
 
     private TargetPatternPhaseKey(
         ImmutableList<String> targetPatterns,
@@ -290,6 +291,19 @@ public final class TargetPatternPhaseValue implements SkyValue {
       if (buildTestsOnly || determineTests) {
         Preconditions.checkNotNull(testFilter);
       }
+      // Avoid rehashing the full pattern list as Skyframe visits each dependency.
+      this.hashCode =
+          Objects.hash(
+              targetPatterns,
+              offset,
+              compileOneDependency,
+              buildTestsOnly,
+              determineTests,
+              buildManualTests,
+              expandTestSuites,
+              testFilter,
+              keepGoing,
+              targetsAreLabels);
     }
 
     @Override
@@ -360,17 +374,7 @@ public final class TargetPatternPhaseValue implements SkyValue {
 
     @Override
     public int hashCode() {
-      return Objects.hash(
-          targetPatterns,
-          offset,
-          compileOneDependency,
-          buildTestsOnly,
-          determineTests,
-          buildManualTests,
-          expandTestSuites,
-          testFilter,
-          keepGoing,
-          targetsAreLabels);
+      return hashCode;
     }
 
     @Override
