@@ -47,6 +47,19 @@ public final class SharedDepPagesTest {
   }
 
   @Test
+  public void pagesWithMatchingSampleKeys_stillCompareEveryReference() {
+    var a = new SharedDepPages<>(KEYS);
+    var copy = new ArrayList<>(KEYS);
+    var equalKey = new Key(1);
+    copy.set(1, equalKey);
+    var b = new SharedDepPages<>(copy);
+
+    assertThat(a).containsExactlyElementsIn(b).inOrder();
+    assertThat(a.get(1)).isSameInstanceAs(KEYS.get(1));
+    assertThat(b.get(1)).isSameInstanceAs(equalKey);
+  }
+
+  @Test
   public void overlappingGroups_preserveBoundariesOrderAndKeyIdentity() {
     var expected = group(KEYS);
     var saved = expected.compressForNode();

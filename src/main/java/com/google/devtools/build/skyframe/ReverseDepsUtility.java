@@ -51,8 +51,9 @@ import javax.annotation.Nullable;
  *   <li>0 rdeps: empty {@link ImmutableList}
  *   <li>1 rdep: bare {@link SkyKey}
  *   <li>2-4 rdeps: {@code SkyKey[]} (no nulls)
- *   <li>5+ rdeps: an {@link ArrayList}, switching to {@link SharedDepPages} at {@link
- *       SharedDepPages#MIN_ELEMENTS}
+ *   <li>5+ rdeps: an {@link ArrayList} or {@link SharedDepPages}. Growing lists switch to pages at
+ *       {@link SharedDepPages#MIN_ELEMENTS}. Consolidation recompacts lists with few shared pages
+ *       into a single array.
  * </ul>
  *
  * This strategy saves memory in the common case of few reverse deps while still supporting
@@ -392,7 +393,7 @@ abstract class ReverseDepsUtility {
       entry.setReverseDepsForReverseDepsUtil(reverseDeps.toArray(SkyKey[]::new));
     } else {
       List<SkyKey> storage =
-          reverseDeps.size() >= SharedDepPages.MIN_ELEMENTS
+          SharedDepPages.worthPaging(reverseDeps)
               ? new SharedDepPages<>(reverseDeps)
               : new ArrayList<>(reverseDeps);
       entry.setReverseDepsForReverseDepsUtil(storage);

@@ -369,9 +369,7 @@ public class GroupedDeps implements Iterable<List<SkyKey>> {
   /** Keeps large dependency lists paged while they are stored in the graph. */
   @Compressed
   Object compressForNode() {
-    return elements.size() >= SharedDepPages.MIN_ELEMENTS
-        ? new SharedDepPages<>(elements)
-        : compress();
+    return SharedDepPages.worthPaging(elements) ? new SharedDepPages<>(elements) : compress();
   }
 
   static @Compressed Object toFlatCompressed(@Compressed Object compressed) {

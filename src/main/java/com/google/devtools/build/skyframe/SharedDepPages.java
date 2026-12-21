@@ -19,6 +19,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Objects;
 import java.util.RandomAccess;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
@@ -37,6 +38,32 @@ final class SharedDepPages<E> extends AbstractList<E> implements RandomAccess {
   // The cache owns neither keys nor pages. Collisions and races only cost sharing.
   private static final AtomicReferenceArray<WeakReference<Object[]>> RECENT_PAGES =
       new AtomicReferenceArray<>(1 << 16);
+
+  private static final AtomicIntegerArray RECENT_SAMPLES = new AtomicIntegerArray(1 << 16);
+
+  /**
+   * Use flat storage if most pages look unique. Fingerprint collisions can cost memory, but sharing
+   * still requires identical references throughout a page.
+   */
+  static boolean worthPaging(Collection<?> deps) {
+    if (deps.size() < MIN_ELEMENTS) {
+      return false;
+    }
+    int pageCount = deps.size() / PAGE_SIZE;
+    int needed = Math.ceilDiv(pageCount, 2);
+    var it = deps.iterator();
+    for (int p = 0; p < pageCount; p++) {
+      int hash = 1;
+      for (int i = 0; i < PAGE_SIZE; i++) {
+        hash = 31 * hash + System.identityHashCode(it.next());
+      }
+      int slot = (hash ^ (hash >>> 16)) & (RECENT_SAMPLES.length() - 1);
+      if (RECENT_SAMPLES.getAndSet(slot, hash) == hash && --needed == 0) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   private Object[][] pages;
   private int size;
