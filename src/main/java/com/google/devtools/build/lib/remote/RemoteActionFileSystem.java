@@ -950,34 +950,13 @@ public class RemoteActionFileSystem extends FileSystem {
 
     protected void injectFile(PathFragment path, FileArtifactValue metadata) throws IOException {
       checkArgument(metadata.isRemote(), "metadata is not remote: %s", metadata);
-      setRemoteMetadata(path, metadata, /* createParents= */ true);
-    }
-
-    /** Inserts a read-only repository file whose parent already exists. */
-    protected void injectFileInExistingDirectory(
-        PathFragment path, FileArtifactValue metadata, int permissions) throws IOException {
-      checkArgument(metadata.isRemote(), "metadata is not remote: %s", metadata);
-      chmod(setRemoteMetadata(path, metadata, /* createParents= */ false), permissions);
-    }
-
-    final RemoteInMemoryFileInfo newRemoteFile(FileArtifactValue metadata, int permissions) {
-      checkArgument(metadata.isRemote(), "metadata is not remote: %s", metadata);
-      var file = new RemoteInMemoryFileInfo(clock);
-      file.set(metadata);
-      chmod(file, permissions);
-      return file;
-    }
-
-    private RemoteInMemoryFileInfo setRemoteMetadata(
-        PathFragment path, FileArtifactValue metadata, boolean createParents) throws IOException {
-      InMemoryContentInfo node = getOrCreateWritableInode(path, createParents);
+      InMemoryContentInfo node = getOrCreateWritableInode(path, /* createParents= */ true);
       // If a node already exists but is not a regular file, throw an error.
       if (!(node instanceof RemoteInMemoryFileInfo remoteInMemoryFileInfo)) {
         throw new IOException("Could not inject into " + node);
       }
 
       remoteInMemoryFileInfo.set(metadata);
-      return remoteInMemoryFileInfo;
     }
   }
 
@@ -986,6 +965,12 @@ public class RemoteActionFileSystem extends FileSystem {
 
     RemoteInMemoryFileInfo(Clock clock) {
       super(clock);
+    }
+
+    RemoteInMemoryFileInfo(
+        Clock clock, int permissions, long creationTimeNanos, FileArtifactValue metadata) {
+      super(clock, permissions, creationTimeNanos);
+      this.metadata = metadata;
     }
 
     private void set(FileArtifactValue metadata) {
