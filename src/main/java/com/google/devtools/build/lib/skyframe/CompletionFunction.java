@@ -172,12 +172,13 @@ public final class CompletionFunction<
     ArtifactsToBuild artifactsToBuild = valueAndArtifactsToBuild.second;
 
     NestedSet<Artifact> outputs = artifactsToBuild.getAllArtifacts();
-    ImmutableList<Artifact> allArtifacts = outputs.toList();
-    OutputDeps deps = requestOutputs(outputs, allArtifacts, env);
+    var flattened = Suppliers.memoize(outputs::toList);
+    OutputDeps deps = requestOutputs(outputs, flattened, env);
     if (deps == null) {
       return null;
     }
 
+    var allArtifacts = flattened.get();
     boolean allArtifactsAreImportant = artifactsToBuild.areAllOutputGroupsImportant();
 
     ActionInputMap inputMap = new ActionInputMap(allArtifacts.size());
@@ -351,25 +352,15 @@ public final class CompletionFunction<
 
   @Nullable
   private OutputDeps requestOutputs(
-      NestedSet<Artifact> outputs, ImmutableList<Artifact> artifacts, Environment env)
+      NestedSet<Artifact> outputs, Supplier<ImmutableList<Artifact>> artifacts, Environment env)
       throws InterruptedException {
     if (env.inErrorBubbling()) {
-      return OutputDeps.requestDirectly(artifacts, env);
+      return OutputDeps.requestDirectly(artifacts.get(), env);
     }
-    var sources = SourceArtifactBatches.partition(outputs, artifacts);
-    if (sources.isEmpty()) {
-      return OutputDeps.requestDirectly(artifacts, env);
+    var keys = env.getState(() -> OutputRequests.create(outputs, artifacts.get())).keys();
+    if (keys.isEmpty()) {
+      return OutputDeps.requestDirectly(artifacts.get(), env);
     }
-
-    // Rewinding a generating action need not dirty all its consumers. Request producers
-    // directly so Skyframe checks their versions when verifying this completion clean.
-    var producers = ImmutableSet.<SkyKey>builder();
-    for (Artifact artifact : artifacts) {
-      if (!artifact.isSourceArtifact()) {
-        producers.add(Artifact.key(artifact));
-      }
-    }
-    var keys = Iterables.concat(sources, producers.build());
     var lookup = env.getValuesAndExceptions(keys);
     boolean pendingBatch = false;
     for (SkyKey key : keys) {
@@ -382,21 +373,21 @@ public final class CompletionFunction<
                 ArtifactNestedSetEvalException.class);
         if (value instanceof MissingArtifactValue
             || value == ArtifactNestedSetValue.SOME_MISSING) {
-          return OutputDeps.requestDirectly(artifacts, env);
+          return OutputDeps.requestDirectly(artifacts.get(), env);
         }
         pendingBatch |= value == null && key instanceof ArtifactNestedSetKey;
       } catch (ActionExecutionException
           | SourceArtifactException
           | ArtifactNestedSetEvalException e) {
         // Request every artifact for diagnostics and to report partially built output groups.
-        return OutputDeps.requestDirectly(artifacts, env);
+        return OutputDeps.requestDirectly(artifacts.get(), env);
       }
     }
     MemoizingEvaluator sourceEvaluator = evaluator.get();
-    if (pendingBatch && hasKnownSourceError(artifacts, sourceEvaluator)) {
+    if (pendingBatch && hasKnownSourceError(artifacts.get(), sourceEvaluator)) {
       // A direct request reports the error before Skyframe schedules any pending producers
       // under --nokeep_going, even if the batch containing the source has never been evaluated.
-      return OutputDeps.requestDirectly(artifacts, env);
+      return OutputDeps.requestDirectly(artifacts.get(), env);
     }
     return env.valuesMissing() ? null : new OutputDeps(lookup, sourceEvaluator);
   }
@@ -416,6 +407,35 @@ public final class CompletionFunction<
       }
     }
     return false;
+  }
+
+  /**
+   * Keep only the dependency keys across Skyframe restarts. The flattened output list can be much
+   * larger than the keys when many files share a source batch or a generating action.
+   */
+  private record OutputRequests(ImmutableList<SkyKey> keys)
+      implements Environment.SkyKeyComputeState {
+    static OutputRequests create(NestedSet<Artifact> outputs, ImmutableList<Artifact> artifacts) {
+      var sources = SourceArtifactBatches.partition(outputs, artifacts);
+      if (sources.isEmpty()) {
+        return new OutputRequests(ImmutableList.of());
+      }
+
+      // Rewinding a generating action need not dirty all its consumers. Request producers
+      // directly so Skyframe checks their versions when verifying this completion clean.
+      var producers = ImmutableSet.<SkyKey>builder();
+      for (Artifact artifact : artifacts) {
+        if (!artifact.isSourceArtifact()) {
+          producers.add(Artifact.key(artifact));
+        }
+      }
+      var generated = producers.build();
+      return new OutputRequests(
+          ImmutableList.<SkyKey>builderWithExpectedSize(sources.size() + generated.size())
+              .addAll(sources)
+              .addAll(generated)
+              .build());
+    }
   }
 
   private record OutputDeps(SkyframeLookupResult lookup, @Nullable MemoizingEvaluator sources) {

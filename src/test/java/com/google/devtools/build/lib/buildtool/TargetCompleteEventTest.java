@@ -228,6 +228,30 @@ public final class TargetCompleteEventTest extends BuildIntegrationTestCase {
   }
 
   @Test
+  public void incrementalBuildReplacesSourceAndProducerInSharedGroup() throws Exception {
+    for (int i = 0; i < 128; i++) {
+      write("foo/data/" + i, "data");
+    }
+    addOptions("--experimental_build_event_output_group_mode=default=named_set_of_files_only");
+
+    for (String stem : ImmutableList.of("first", "second")) {
+      write("foo/" + stem + ".in", stem);
+      write(
+          "foo/BUILD",
+          """
+          stem = "%s"
+          genrule(name = stem, outs = [stem + ".out"], cmd = "touch $@")
+          filegroup(name = "shared", srcs = glob(["data/*"]) + [stem + ".in"])
+          filegroup(name = "root", srcs = [":shared", ":" + stem])
+          """
+              .formatted(stem));
+      File bep = buildTargetAndCaptureBEP("//foo:root");
+      assertThat(findOutputFileInBEPStream(bep, stem + ".in")).isNotNull();
+      assertThat(findOutputFileInBEPStream(bep, stem + ".out")).isNotNull();
+    }
+  }
+
+  @Test
   public void outputFile() throws Exception {
     write("foo/BUILD", "genrule(name = 'foobin', outs = ['out.txt'], cmd = 'echo -n Hello > $@')");
 
