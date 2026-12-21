@@ -134,6 +134,37 @@ public final class ResolvedTargets<T> {
       return this;
     }
 
+    /**
+     * Moves the selected members of {@code excluded} to the filtered targets in selection order.
+     */
+    @CanIgnoreReturnValue
+    public Builder<T> filterOut(ImmutableSet<T> excluded) {
+      T match = null;
+      for (T candidate : excluded) {
+        if (!targets.contains(candidate)) {
+          continue;
+        }
+        if (match == null) {
+          match = candidate;
+          continue;
+        }
+        // With at least two matches, traverse the selection to preserve its order.
+        var selected = targets.iterator();
+        while (selected.hasNext()) {
+          T target = selected.next();
+          if (excluded.contains(target)) {
+            selected.remove();
+            filteredTargets.add(target);
+          }
+        }
+        return this;
+      }
+      if (match != null) {
+        remove(match);
+      }
+      return this;
+    }
+
     @CanIgnoreReturnValue
     public Builder<T> filter(Predicate<T> predicate) {
       Set<T> oldTargets = targets;
