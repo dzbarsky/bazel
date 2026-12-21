@@ -43,7 +43,6 @@ import java.util.Collection;
 import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
 import javax.annotation.Nullable;
 
 /**
@@ -464,11 +463,7 @@ public class InMemoryFileSystem extends FileSystem {
 
   @Override
   public void chmod(PathFragment path, int permissions) throws IOException {
-    chmod(inodeStat(path, true), permissions);
-  }
-
-  /** Changes permissions on an already resolved inode. */
-  protected final void chmod(InMemoryContentInfo inode, int permissions) {
+    InMemoryContentInfo inode = inodeStat(path, true);
     if (inode.isDirectory()) {
       synchronized (this) {
         directory = null;
@@ -540,14 +535,12 @@ public class InMemoryFileSystem extends FileSystem {
 
   @Override
   public boolean createDirectory(PathFragment path) throws IOException {
-    return createDirectory(path, /* expectedChildCount= */ 0);
+    return createDirectory(path, /* root= */ null);
   }
 
-  /**
-   * Like {@link #createDirectory(PathFragment)}, but if the directory is created, presizes its
-   * entry map for that number of children.
-   */
-  public boolean createDirectory(PathFragment path, int expectedChildCount) throws IOException {
+  // A supplied subtree must never merge with or overwrite an existing directory.
+  private boolean createDirectory(PathFragment path, @Nullable InMemoryDirectoryInfo root)
+      throws IOException {
     if (isRootDirectory(path)) {
       throw Errno.EACCES.exception(path);
     }
@@ -559,12 +552,12 @@ public class InMemoryFileSystem extends FileSystem {
       InMemoryDirectoryInfo parent = getDirectory(parentDir);
       InMemoryContentInfo child = parent.getChild(name);
       if (child != null) { // already exists
-        if (!child.isDirectory()) {
+        if (root != null || !child.isDirectory()) {
           throw Errno.EEXIST.exception(path);
         }
         return false;
       }
-      error = insert(parent, name, new InMemoryDirectoryInfo(clock, expectedChildCount));
+      error = insert(parent, name, root != null ? root : new InMemoryDirectoryInfo(clock));
     }
     if (error != null) {
       throw error.exception(path);
@@ -572,25 +565,23 @@ public class InMemoryFileSystem extends FileSystem {
     return true;
   }
 
+  sealed interface DirectoryEntry permits InMemoryContentInfo, FileSystemSnapshot {}
+
+  @FunctionalInterface
+  protected interface FileFactory {
+    /** Called under the filesystem monitor. Returns a fresh inode with the given creation time. */
+    FileInfo create(FileSystemSnapshot.RegularFile file, Clock clock, long mountTimeNanos);
+  }
+
   /**
-   * Adds ordinary files to a newly created directory, walking the parent path just once. The
-   * caller must still validate repository paths before constructing the entries. An existing
-   * entry must never be overwritten or followed through a symlink by this operation.
+   * Mounts a snapshot at an absent path, instantiating descendants as they are looked up or
+   * modified. The caller must validate child names and symlink targets before mounting.
    */
-  protected final synchronized void insertFiles(
-      PathFragment directory, Map<String, ? extends FileInfo> files) throws IOException {
-    InMemoryDirectoryInfo parent = getDirectory(directory);
-    if (!parent.isExecutable() || !parent.isWritable()) {
-      throw Errno.EACCES.exception(directory);
-    }
-    for (var entry : files.entrySet()) {
-      String name = entry.getKey();
-      PathFragment child = directory.getChild(name);
-      if (parent.getChild(name) != null) {
-        throw Errno.EEXIST.exception(child);
-      }
-      parent.addChild(name, entry.getValue());
-    }
+  protected final void installDirectory(
+      PathFragment path, FileSystemSnapshot.Directory tree, FileFactory files) throws IOException {
+    var mount =
+        new InMemoryDirectoryInfo.Mount(clock, clock.currentTimeMillis() * 1_000_000, files);
+    createDirectory(path, new InMemoryDirectoryInfo(tree, mount));
   }
 
   @Override
@@ -647,7 +638,7 @@ public class InMemoryFileSystem extends FileSystem {
       throw Errno.EACCES.exception(path);
     }
 
-    return new ArrayList<>(dirInfo.getAllChildren());
+    return new ArrayList<>(dirInfo.getAllChildren().keySet());
   }
 
   @Override
@@ -661,16 +652,22 @@ public class InMemoryFileSystem extends FileSystem {
         throw Errno.EACCES.exception(path);
       }
       // The entries already carry their types; avoid walking from the root for each child.
-      Collection<String> children = dirInfo.getAllChildren();
+      var children = dirInfo.getAllChildren();
       List<Dirent> result = new ArrayList<>(children.size());
-      for (String child : children) {
+      for (var entry : children.entrySet()) {
+        String child = entry.getKey();
         if (child.equals(".") || child.equals("..")) {
           continue;
         }
         if (!dirInfo.isExecutable()) {
           throw Errno.EACCES.exception(path.getChild(child));
         }
-        result.add(new Dirent(child, direntFromStat(dirInfo.getChild(child))));
+        var type =
+            switch (entry.getValue()) {
+              case InMemoryContentInfo inode -> direntFromStat(inode);
+              case FileSystemSnapshot stored -> stored.type();
+            };
+        result.add(new Dirent(child, type));
       }
       return result;
     }
@@ -678,6 +675,18 @@ public class InMemoryFileSystem extends FileSystem {
 
   @Override
   public boolean delete(PathFragment path) throws IOException {
+    return unlinkChild(path, /* requireEmpty= */ true);
+  }
+
+  /**
+   * Drops a subtree owned by this filesystem. Does not visit its descendants. Callers must own the
+   * subtree, since descendants need not be readable or writable.
+   */
+  protected final void discardTree(PathFragment path) throws IOException {
+    unlinkChild(path, /* requireEmpty= */ false);
+  }
+
+  private boolean unlinkChild(PathFragment path, boolean requireEmpty) throws IOException {
     if (isRootDirectory(path)) {
       throw Errno.EBUSY.exception(path);
     }
@@ -689,7 +698,7 @@ public class InMemoryFileSystem extends FileSystem {
           if (child == null) {
             return false;
           }
-          if (child.isDirectory() && child.getSize() > 0) {
+          if (requireEmpty && child.isDirectory() && child.getSize() > 0) {
             throw Errno.ENOTEMPTY.exception(path);
           }
           unlink(parent, baseNameOrWindowsDrive(path), path);

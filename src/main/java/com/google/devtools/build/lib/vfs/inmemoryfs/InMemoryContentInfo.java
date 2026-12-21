@@ -31,7 +31,8 @@ import javax.annotation.concurrent.GuardedBy;
  * Subclasses must preserve this property.
  */
 @ThreadSafe
-public abstract non-sealed class InMemoryContentInfo implements FileStatus, InodeOrErrno {
+public abstract non-sealed class InMemoryContentInfo
+    implements FileStatus, InodeOrErrno, InMemoryFileSystem.DirectoryEntry {
 
   protected final Clock clock;
 
@@ -51,12 +52,17 @@ public abstract non-sealed class InMemoryContentInfo implements FileStatus, Inod
 
   // Path traversal reads this word for every component. Writers still hold the inode lock
   // across read-modify-write operations and changes to the timestamp.
-  private volatile int permissions = 0644;
+  private volatile int permissions;
 
   protected InMemoryContentInfo(Clock clock) {
+    this(clock, 0644, clock.currentTimeMillis() * 1_000_000);
+  }
+
+  protected InMemoryContentInfo(Clock clock, int permissions, long creationTimeNanos) {
     this.clock = checkNotNull(clock, "clock");
-    // When we create the file, it is modified.
-    markModificationTime();
+    this.permissions = permissions;
+    this.lastModifiedTimeNanos = creationTimeNanos;
+    this.lastChangeTimeNanos = creationTimeNanos;
   }
 
   /**
