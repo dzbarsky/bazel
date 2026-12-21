@@ -3534,7 +3534,13 @@ public class RewindingTestsHelper {
         genrule(name = "gen", outs = ["lost.out"], cmd = "echo lost > $@")
         genrule(name = "consumer", srcs = [":gen"], outs = ["copied"], cmd = "cp $< $@")
         filegroup(name = "shared", srcs = [":gen"] + glob(["data/*"]))
-        filegroup(name = "root", srcs = [":shared", "marker"])
+        genrule(
+            name = "reader",
+            srcs = [":shared", "marker"],
+            outs = ["observed"],
+            cmd = "cp $(@D)/lost.out $@",
+        )
+        filegroup(name = "root", srcs = [":shared", "marker", ":reader"])
         """);
     Path target = testCase.write("foo/target", "same bytes");
     Path alias = target.getParentDirectory().getChild("alias");
@@ -3585,6 +3591,8 @@ public class RewindingTestsHelper {
     assertThat(lost.getPath().getFileSize()).isEqualTo(3L);
     assertThat(event.getCompletionContext().getFileArtifactValue(lost).getDigest())
         .isEqualTo(lost.getPath().getDigest());
+    Path observed = lost.getPath().getParentDirectory().getChild("observed");
+    assertThat(observed.getDigest()).isEqualTo(lost.getPath().getDigest());
   }
 
   public final void runTopLevelOutputRewound_regularFile() throws Exception {
