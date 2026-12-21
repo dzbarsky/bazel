@@ -48,7 +48,7 @@ final class InMemoryDirectoryInfo extends InMemoryContentInfo {
 
   InMemoryDirectoryInfo(Clock clock) {
     super(clock);
-    directoryContent = new HashMap<>();
+    directoryContent = HashMap.newHashMap(0);
     mount = null;
     setExecutable(true);
   }
