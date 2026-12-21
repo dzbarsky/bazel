@@ -17,6 +17,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
 import com.google.common.collect.ImmutableList;
@@ -401,6 +402,68 @@ public class RemoteOutputCheckerTest {
     assertThat(checker.getTreeChildrenToDownload(tree.getExecPath(), treeValue))
         .containsExactly(remote1, remote2);
     assertConsistentWithShouldDownloadOutput(checker, tree, treeValue);
+  }
+
+  @Test
+  public void treeDownloads_recheckRequestsAfterSkippingTree() {
+    var tree = ActionsTestUtil.createTreeArtifactWithGeneratingAction(execRoot, "reports");
+    var xml = TreeFileArtifact.createTreeOutput(tree, "shard/test.xml");
+    var data = TreeFileArtifact.createTreeOutput(tree, "data");
+    var treeValue =
+        spy(
+            TreeArtifactValue.newBuilder(tree)
+                .putChild(xml, REMOTE_METADATA)
+                .putChild(data, REMOTE_METADATA)
+                .build());
+
+    remoteOutputChecker.addOutputToDownload(
+        ActionsTestUtil.createArtifact(execRoot, "reports-old"));
+    assertThat(remoteOutputChecker.getTreeChildrenToDownload(tree.getExecPath(), treeValue))
+        .isEmpty();
+    verify(treeValue, never()).getChildValues();
+
+    remoteOutputChecker.addOutputToDownload(
+        ActionsTestUtil.createArtifact(execRoot, "reports/shard/test.xml"));
+    assertThat(remoteOutputChecker.getTreeChildrenToDownload(tree.getExecPath(), treeValue))
+        .containsExactly(xml);
+  }
+
+  @Test
+  public void treeDownloads_cachedTestReport() {
+    var checker =
+        new RemoteOutputChecker(
+            "test",
+            RemoteOutputsMode.MINIMAL,
+            ImmutableList.of(),
+            /* lastRemoteOutputChecker= */ null,
+            /* downloadCachedTestLogs= */ false,
+            /* downloadCachedTestXml= */ true);
+    var tree = ActionsTestUtil.createTreeArtifactWithGeneratingAction(execRoot, "reports");
+    var xml = TreeFileArtifact.createTreeOutput(tree, "shard/test.xml");
+    var treeValue = TreeArtifactValue.newBuilder(tree).putChild(xml, REMOTE_METADATA).build();
+    assertThat(checker.getTreeChildrenToDownload(tree.getExecPath(), treeValue)).isEmpty();
+
+    checker.addTestOutput(ActionsTestUtil.createArtifact(execRoot, "reports/shard/test.xml"));
+    assertThat(checker.getTreeChildrenToDownload(tree.getExecPath(), treeValue))
+        .containsExactly(xml);
+  }
+
+  @Test
+  public void treeDownloads_allMode() {
+    var checker = new RemoteOutputChecker("build", RemoteOutputsMode.ALL, ImmutableList.of());
+    var tree = ActionsTestUtil.createTreeArtifactWithGeneratingAction(execRoot, "tree");
+    var remote = TreeFileArtifact.createTreeOutput(tree, "remote");
+    var skipped = TreeFileArtifact.createTreeOutput(tree, "skipped");
+    var treeValue =
+        TreeArtifactValue.newBuilder(tree)
+            .putChild(remote, REMOTE_METADATA)
+            .putChild(skipped, REMOTE_METADATA)
+            .putChild(TreeFileArtifact.createTreeOutput(tree, "local"), LOCAL_METADATA)
+            .build();
+
+    checker.skipDownload(skipped.getExecPath());
+    assertThat(checker.getTreeChildrenToDownload(tree.getExecPath(), treeValue))
+        .containsExactly(remote);
   }
 
   @Test

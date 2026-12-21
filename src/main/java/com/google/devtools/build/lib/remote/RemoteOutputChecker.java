@@ -439,6 +439,14 @@ public class RemoteOutputChecker implements OutputChecker {
     boolean treeMatchesPattern = treeMatchesPattern(treeExecPath);
     ImmutableSet<TreeFileArtifact> childrenMatchingPattern =
         treeMatchesPattern ? ImmutableSet.of() : getTreeChildrenMatchingPattern(treeValue);
+    // Check the current requests before enumerating a tree shared by many targets' runfiles.
+    // Skymeld can add requests between target completions.
+    if (!treeMatchesPattern
+        && childrenMatchingPattern.isEmpty()
+        && !mayHaveRequestedChild(treeExecPath)) {
+      return ImmutableList.of();
+    }
+
     var childrenToDownload = ImmutableList.<TreeFileArtifact>builder();
     for (var entry : treeValue.getChildValues().entrySet()) {
       TreeFileArtifact child = entry.getKey();
@@ -452,6 +460,13 @@ public class RemoteOutputChecker implements OutputChecker {
       }
     }
     return childrenToDownload.build();
+  }
+
+  private boolean mayHaveRequestedChild(PathFragment tree) {
+    return outputsMode == RemoteOutputsMode.ALL
+        || pathsToDownload.contains(tree)
+        || pathsToDownload.hasDescendant(tree)
+        || ((downloadCachedTestLogs || downloadCachedTestXml) && testOutputs.hasDescendant(tree));
   }
 
   private boolean isRequestedForDownload(PathFragment execPath) {
