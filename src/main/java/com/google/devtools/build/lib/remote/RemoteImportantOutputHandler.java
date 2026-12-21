@@ -69,7 +69,7 @@ public final class RemoteImportantOutputHandler implements ImportantOutputHandle
   }
 
   @Override
-  public boolean requiresHiddenOutputMetadata() {
+  public boolean processesRunfilesWithOutputs() {
     // We want to process top-level runfiles in processOutputsAndGetLostArtifacts.
     return true;
   }

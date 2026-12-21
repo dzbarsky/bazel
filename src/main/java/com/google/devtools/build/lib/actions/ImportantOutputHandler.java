@@ -35,15 +35,13 @@ public interface ImportantOutputHandler extends ActionContext {
   Duration LOG_THRESHOLD = Duration.ofMillis(100);
 
   /**
-   * Whether this handler requires metadata of top-level {@linkplain
-   * com.google.devtools.build.lib.analysis.OutputGroupInfo#HIDDEN_OUTPUT_GROUP_PREFIX hidden output
-   * groups} in {@link #processOutputsAndGetLostArtifacts}. Notably, this includes top-level
-   * runfiles trees.
+   * Whether {@link #processOutputsAndGetLostArtifacts} also processes top-level runfiles.
    *
-   * <p>If {@code false}, top-level runfiles may be handled in {@link
-   * #processRunfilesAndGetLostArtifacts}.
+   * <p>If true, the provider includes runfiles trees and their contents even when the trees
+   * belong to a hidden output group. Other hidden sources need not be present. If false,
+   * runfiles may be handled in {@link #processRunfilesAndGetLostArtifacts}.
    */
-  default boolean requiresHiddenOutputMetadata() {
+  default boolean processesRunfilesWithOutputs() {
     return false;
   }
 
@@ -56,11 +54,8 @@ public interface ImportantOutputHandler extends ActionContext {
    * @param importantOutputs top-level outputs, excluding {@linkplain
    *     com.google.devtools.build.lib.analysis.OutputGroupInfo#HIDDEN_OUTPUT_GROUP_PREFIX hidden
    *     output groups}
-   * @param metadataProvider provides metadata for artifacts in {@code importantOutputs} and their
-   *     expansions; if {@link #requiresHiddenOutputMetadata}, additionally provides metadata for
-   *     artifacts in {@linkplain
-   *     com.google.devtools.build.lib.analysis.OutputGroupInfo#HIDDEN_OUTPUT_GROUP_PREFIX hidden
-   *     output groups} and their expansions
+   * @param metadataProvider provides metadata for important outputs and their expansions, plus
+   *     runfiles trees and their contents when {@link #processesRunfilesWithOutputs} returns true
    * @return any artifacts that need to be regenerated via action rewinding
    * @throws ImportantOutputException for an issue processing the outputs, not including lost
    *     outputs which are reported in the returned {@link LostArtifacts}

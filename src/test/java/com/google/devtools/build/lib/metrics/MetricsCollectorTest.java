@@ -592,6 +592,27 @@ public class MetricsCollectorTest extends BuildIntegrationTestCase {
   }
 
   @Test
+  public void topLevelMetricsIncludeSourceRunfilesOnce() throws Exception {
+    write(
+        "pkg/BUILD",
+        """
+        filegroup(
+            name = "top",
+            srcs = ["visible"],
+            data = ["visible", "hidden"],
+        )
+        """);
+    write("pkg/visible", "v");
+    write("pkg/hidden", "hidden");
+
+    buildTarget("//pkg:top");
+
+    var metrics = buildMetricsEventListener.event.getBuildMetrics().getArtifactMetrics();
+    assertThat(metrics.getTopLevelArtifacts())
+        .isEqualTo(ArtifactMetrics.FilesMetric.newBuilder().setCount(2).setSizeInBytes(9).build());
+  }
+
+  @Test
   public void treeArtifactAndTopLevelMetrics() throws Exception {
     write(
         "foo/tree_artifact_rule.bzl",

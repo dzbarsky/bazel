@@ -29,6 +29,7 @@ import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.CompletionContext;
 import com.google.devtools.build.lib.actions.CompletionContext.PathResolverFactory;
 import com.google.devtools.build.lib.actions.EventReportingArtifacts;
+import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.ImportantOutputHandler;
 import com.google.devtools.build.lib.actions.ImportantOutputHandler.ImportantOutputException;
 import com.google.devtools.build.lib.actions.ImportantOutputHandler.LostArtifacts;
@@ -64,6 +65,7 @@ import com.google.devtools.build.lib.skyframe.rewinding.ActionRewindStrategy;
 import com.google.devtools.build.lib.skyframe.rewinding.ActionRewindStrategy.RewindPlanResult;
 import com.google.devtools.build.lib.util.DetailedExitCode;
 import com.google.devtools.build.lib.util.Pair;
+import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
 import com.google.devtools.build.skyframe.NodeEntry;
 import com.google.devtools.build.skyframe.SkyFunction;
@@ -180,21 +182,15 @@ public final class CompletionFunction<
 
     boolean allArtifactsAreImportant = artifactsToBuild.areAllOutputGroupsImportant();
 
-    ActionInputMap inputMap = new ActionInputMap(allArtifacts.size());
-    // Prepare an ActionInputMap for important artifacts separately, to be used by BEP events. The
-    // _validation output group can contain orders of magnitude more unimportant artifacts than
-    // there are important artifacts, and BEP events will retain the ActionInputMap until the
-    // event is delivered to transports. If the BEP events reference *all* artifacts it can increase
-    // heap high-watermark by multiple GB.
-    ActionInputMap importantInputMap;
-    ImmutableCollection<Artifact> importantArtifacts;
-    if (allArtifactsAreImportant) {
-      importantArtifacts = allArtifacts;
-      importantInputMap = inputMap;
-    } else {
-      importantArtifacts = artifactsToBuild.getImportantArtifacts().toSet();
-      importantInputMap = new ActionInputMap(importantArtifacts.size());
-    }
+    ImmutableCollection<Artifact> importantArtifacts =
+        allArtifactsAreImportant ? allArtifacts : artifactsToBuild.getImportantArtifacts().toSet();
+    SourceSelection sources =
+        allArtifactsAreImportant ? null : selectSources(allArtifacts, importantArtifacts);
+    var inputMap =
+        new ActionInputMap(sources == null ? allArtifacts.size() : sources.expectedSize());
+    // Keep hidden outputs out of the map that BEP events retain.
+    var importantInputMap =
+        allArtifactsAreImportant ? inputMap : new ActionInputMap(importantArtifacts.size());
 
     ActionExecutionException worstActionExecutionException = null;
     NestedSetBuilder<Cause> rootCausesBuilder = NestedSetBuilder.stableOrder();
@@ -218,6 +214,10 @@ public final class CompletionFunction<
               key);
         } else {
           builtIndices.set(i);
+          if (sources != null && sources.omit(input)) {
+            currentConsumer.accumulate((FileArtifactValue) artifactValue);
+            continue;
+          }
           ActionInputMapHelper.addToMap(inputMap, input, artifactValue, currentConsumer);
           if (!allArtifactsAreImportant && importantArtifacts.contains(input)) {
             // Calling #addToMap a second time with `input` and `artifactValue` will perform no-op
@@ -347,6 +347,60 @@ public final class CompletionFunction<
     topLevelArtifactsMetric.mergeIn(currentConsumer);
 
     return completor.getResult();
+  }
+
+  @Nullable
+  private static SourceSelection selectSources(
+      ImmutableList<Artifact> outputs, ImmutableCollection<Artifact> important) {
+    if (outputs.size() == important.size()) {
+      return null;
+    }
+
+    // Preserve insertion order for sources that could shadow another output or conflict
+    // with a tree. The first component of the output root also covers archived trees.
+    PathFragment prefix = null;
+    int generated = 0;
+    for (Artifact output : outputs) {
+      if (output.isSourceArtifact()) {
+        continue;
+      }
+      PathFragment root = output.getRoot().getExecPath();
+      if (root.isEmpty() || output.isRunfilesTree()) {
+        return null;
+      }
+      if (prefix == null) {
+        prefix = root.subFragment(0, 1);
+      } else if (!root.startsWith(prefix)) {
+        return null;
+      }
+      generated++;
+    }
+    if (generated == outputs.size()) {
+      return null;
+    }
+
+    var paths = ImmutableSet.<PathFragment>builder();
+    for (Artifact output : important) {
+      if (output.isSourceArtifact()) {
+        paths.add(output.getExecPath());
+      }
+    }
+    return new SourceSelection(prefix, paths.build(), generated);
+  }
+
+  private record SourceSelection(
+      @Nullable PathFragment prefix, ImmutableSet<PathFragment> importantSources, int generated) {
+    boolean omit(Artifact output) {
+      if (!output.isSourceArtifact()) {
+        return false;
+      }
+      var path = output.getExecPath();
+      return (prefix == null || !path.startsWith(prefix)) && !importantSources.contains(path);
+    }
+
+    int expectedSize() {
+      return generated + importantSources.size();
+    }
   }
 
   @Nullable
@@ -512,7 +566,7 @@ public final class CompletionFunction<
     Label label = key.actionLookupKey().getLabel();
     InputMetadataProvider metadataProvider =
         new ActionInputMetadataProvider(
-            importantOutputHandler.requiresHiddenOutputMetadata()
+            importantOutputHandler.processesRunfilesWithOutputs()
                 ? inputMap
                 : ctx.getImportantInputMap());
     try {
@@ -531,7 +585,7 @@ public final class CompletionFunction<
       }
 
       Iterable<Artifact> artifactsRelevantForRewinding = importantArtifacts;
-      if (importantOutputHandler.requiresHiddenOutputMetadata()) {
+      if (importantOutputHandler.processesRunfilesWithOutputs()) {
         var hiddenTopLevelArtifacts =
             artifactsToBuild.getAllArtifactsByOutputGroup().get(OutputGroupInfo.HIDDEN_TOP_LEVEL);
         if (hiddenTopLevelArtifacts != null) {
