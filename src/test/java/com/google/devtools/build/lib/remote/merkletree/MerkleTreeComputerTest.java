@@ -772,6 +772,44 @@ public class MerkleTreeComputerTest {
   }
 
   @Test
+  public void fileContainingSerializedDirectorySharesItsBlob(
+      @TestParameter({"a", "z"}) String copyName) throws Exception {
+    var util = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var child = ActionsTestUtil.createArtifact(artifactRoot, "nested/file");
+    var copy = ActionsTestUtil.createArtifact(artifactRoot, copyName);
+    var content = util.computeAsUtf8("content");
+    var directory =
+        util.compute(
+            Directory.newBuilder()
+                .addFiles(
+                    FileNode.newBuilder().setName("file").setDigest(content).setIsExecutable(true))
+                .build());
+    var metadata = new FakeActionInputFileCache();
+    metadata.put(child, remoteFile(content));
+    metadata.put(copy, remoteFile(directory));
+    var spawn = new SpawnBuilder().withInputs(child, copy).build();
+    var tree =
+        (MerkleTree.Uploadable)
+            createMerkleTreeComputer(/* uploader= */ null)
+                .buildForSpawn(
+                    spawn,
+                    ImmutableSet.of(),
+                    /* scrubber= */ null,
+                    createSpawnExecutionContext(spawn, metadata),
+                    MerkleTreeComputer.BlobPolicy.KEEP);
+
+    var outputs = findDirectory(tree, "outputs");
+    assertThat(outputs.getFiles(0).getDigest()).isEqualTo(directory);
+    assertThat(outputs.getDirectories(0).getDigest()).isEqualTo(directory);
+    assertThat(tree.blobs()).containsEntry(directory, copy);
+  }
+
+  private static FileArtifactValue remoteFile(Digest digest) {
+    return FileArtifactValue.createForRemoteFile(
+        DigestUtil.toBinaryDigest(digest), digest.getSizeBytes(), /* locationIndex= */ 0);
+  }
+
+  @Test
   public void duplicateTreeArtifactInput_stagedOnce() throws Exception {
     var fakeFileCache = new FakeActionInputFileCache();
     var treeArtifact =
