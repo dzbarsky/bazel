@@ -93,7 +93,7 @@ public class DigestUtil {
    * @param length the number of bytes to hash
    */
   public Digest compute(byte[] data, int offset, int length) {
-    return buildDigest(hashFn.getHashFunction().hashBytes(data, offset, length).asBytes(), length);
+    return buildDigest(hash(data, offset, length), length);
   }
 
   /** Computes a digest of the given {@link ByteString} without copying its contents. */
@@ -183,6 +183,11 @@ public class DigestUtil {
   /** Returns the hash of {@code data} in binary. */
   public byte[] hash(byte[] data) {
     return hashFn.getHashFunction().hashBytes(data).asBytes();
+  }
+
+  /** Returns the binary hash of the specified range. */
+  public byte[] hash(byte[] data, int start, int length) {
+    return hashFn.getHashFunction().hashBytes(data, start, length).asBytes();
   }
 
   /** Builds a {@link Digest} from a binary hash. */

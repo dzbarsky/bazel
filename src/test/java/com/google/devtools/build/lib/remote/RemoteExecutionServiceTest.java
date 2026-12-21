@@ -887,10 +887,10 @@ public class RemoteExecutionServiceTest {
       var footprintOut =
           Paths.get(System.getenv("TEST_UNDECLARED_OUTPUTS_DIR"), "merkle_tree_footprint.txt");
       Files.writeString(footprintOut, merkleTreeUniqueRetention.toFootprint());
-      // Footprint after omitting blobs already uploaded with the subtrees:
+      // Footprint after omitting directory blobs already uploaded with the subtrees:
       //     COUNT       AVG       SUM   DESCRIPTION
       //         6       257      1544   [B
-      //         2        24        48   [Ljava.lang.Object;
+      //         2        88       176   [Ljava.lang.Object;
       //         3        32        96   b.b.r.e.v2.Digest
       //         1        24        24   c.g.c.c.ImmutableSortedMap
       //         2        16        32   c.g.c.c.RegularImmutableList
@@ -898,7 +898,7 @@ public class RemoteExecutionServiceTest {
       //         1        32        32   c.g.d.b.l.r.m.MerkleTree$RootOnly$BlobsUploaded
       //         1        16        16   c.g.d.b.l.r.m.MerkleTree$Uploadable
       //         3        16        48   c.g.p.ByteString$LiteralByteString
-      //        20                1864   (total)
+      //        20                1992   (total)
       //
       // Ignoring objects with constant count, the footprint is made up of:
       // * the two Object arrays backing the ImmutableSortedMap that tracks a map from digest-like
@@ -919,7 +919,7 @@ public class RemoteExecutionServiceTest {
       // TODO: Get this number down.
       // NOTE: Don't just increase this number if the test fails, it directly corresponds to the
       // memory usage of Bazel's (but not Blaze's) remote execution implementation.
-      assertThat(stableRetainedSize).isEqualTo(1864);
+      assertThat(stableRetainedSize).isEqualTo(1992);
     }
   }
 
@@ -2991,50 +2991,62 @@ public class RemoteExecutionServiceTest {
         .isEmpty();
   }
 
-  @Test
-  public void sharedInputsOmittedFromSecondUploadAreAvailableForEvictionRetry() throws Exception {
-    var service = newRemoteExecutionService();
-    var first = ActionsTestUtil.createArtifact(artifactRoot, "one/a");
-    var firstDigest = fakeFileCache.createScratchInput(first, "first");
-    var keep = MerkleTreeComputer.BlobPolicy.KEEP;
-    var firstSpawn =
-        newSpawn(
-            ImmutableMap.of(),
-            ImmutableSet.of(),
-            NestedSetBuilder.create(Order.STABLE_ORDER, first));
-    var firstAction =
-        service.buildRemoteAction(firstSpawn, newSpawnExecutionContext(firstSpawn), keep);
-    var firstTree = (MerkleTree.Uploadable) firstAction.getMerkleTree();
-
-    var second = ActionsTestUtil.createArtifact(artifactRoot, "two/b");
-    var secondDigest = fakeFileCache.createScratchInput(second, "second");
+  private RemoteAction actionWithUploadableInputs(
+      RemoteExecutionService service, Artifact... inputs) throws Exception {
     var spawn =
         newSpawn(
             ImmutableMap.of(),
             ImmutableSet.of(),
-            NestedSetBuilder.create(Order.STABLE_ORDER, first, second));
-    var context = newSpawnExecutionContext(spawn);
-    var coldTree =
-        (MerkleTree.Uploadable) service.buildRemoteAction(spawn, context, keep).getMerkleTree();
-    var all = ImmutableSet.copyOf(coldTree.allDigests());
-    var shared = Sets.intersection(all, ImmutableSet.copyOf(firstTree.allDigests()));
-    assertThat(shared).contains(firstDigest);
-    assertThat(shared.size()).isAtLeast(2); // Both the first file and its parent directory.
-    service.uploadInputsIfNotPresent(firstAction, /* force= */ false);
+            NestedSetBuilder.create(Order.STABLE_ORDER, inputs));
+    return service.buildRemoteAction(
+        spawn, newSpawnExecutionContext(spawn), MerkleTreeComputer.BlobPolicy.KEEP);
+  }
 
-    var action = service.buildRemoteAction(spawn, context, keep);
+  @Test
+  public void evictionAfterDirectoryConfirmationUsesLocalCopyOfDuplicateFile() throws Exception {
+    var service = newRemoteExecutionService();
+    var first = ActionsTestUtil.createArtifact(artifactRoot, "one/a");
+    var local = ActionsTestUtil.createArtifact(artifactRoot, "two/b");
+    var content = fakeFileCache.createScratchInput(first, "shared");
+    assertThat(fakeFileCache.createScratchInput(local, "shared")).isEqualTo(content);
+    var directory =
+        digestUtil.compute(dir(ImmutableList.of(file("a", "shared")), ImmutableMap.of()));
+    var firstAction = actionWithUploadableInputs(service, first);
+    var context = firstAction.getRemoteActionExecutionContext();
+    var shared = (MerkleTree.Uploadable) firstAction.getMerkleTree();
+    var cold =
+        (MerkleTree.Uploadable) actionWithUploadableInputs(service, first, local).getMerkleTree();
+    var required = cold.allDigests();
+    assertThat(required).containsAtLeast(content, directory, cold.digest());
+
+    // Another action uploads the shared content between visits to one/a and two/b.
+    doAnswer(
+            call -> {
+              cache.ensureInputsPresent(context, shared, /* force= */ false);
+              return call.callRealMethod();
+            })
+        .doCallRealMethod()
+        .when(cache)
+        .isKnownPresent(eq(DigestUtil.toBinaryDigest(directory)), eq(directory.getSizeBytes()));
+    var action = actionWithUploadableInputs(service, first, local);
     var pending = (MerkleTree.Uploadable) action.getMerkleTree();
-    assertThat(pending.root()).isEqualTo(coldTree.root());
-    assertThat(pending.allDigests()).containsExactlyElementsIn(Sets.difference(all, shared));
-    assertThat(pending.allDigests()).containsAtLeast(secondDigest, pending.digest());
-    service.uploadInputsIfNotPresent(action, /* force= */ false);
+    assertThat(pending.root()).isEqualTo(cold.root());
+    assertThat(pending.allDigests()).doesNotContain(directory);
 
-    shared.forEach(client::removeCasEntry);
-    assertThat(getFromFuture(cache.findMissingDigests(remoteActionExecutionContext, all)))
-        .containsExactlyElementsIn(shared);
+    // The first action discovers the file eviction and can no longer repair it.
+    first.getPath().delete();
+    client.removeCasEntry(content);
+    assertThrows(
+        BulkTransferException.class,
+        () -> cache.ensureInputsPresent(context, shared, /* force= */ true));
+    client.removeCasEntry(directory);
+
+    // The second action can restore the file from two/b. The directory requires a retry.
+    service.uploadInputsIfNotPresent(action, /* force= */ false);
+    assertThat(getFromFuture(cache.findMissingDigests(context, required)))
+        .containsExactly(directory);
     service.uploadInputsIfNotPresent(action, /* force= */ true);
-    assertThat(getFromFuture(cache.findMissingDigests(remoteActionExecutionContext, all)))
-        .isEmpty();
+    assertThat(getFromFuture(cache.findMissingDigests(context, required))).isEmpty();
   }
 
   @Test
