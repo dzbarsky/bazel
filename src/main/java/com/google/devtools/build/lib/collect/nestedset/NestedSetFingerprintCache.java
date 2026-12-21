@@ -180,15 +180,18 @@ public class NestedSetFingerprintCache {
 
   private DigestMap newDigestMap(CommandLineItem.MapFn<?> mapFn) {
     Class<?> mapFnClass = mapFn.getClass();
-    if (mapFn instanceof CommandLineItem.ParametrizedMapFn) {
+    int initialSize;
+    if (mapFn instanceof CommandLineItem.ParametrizedMapFn<?> parametrized) {
       int occurrences = seenParametrizedMapFns.add(mapFnClass, 1) + 1;
-      if (occurrences > ((CommandLineItem.ParametrizedMapFn) mapFn).maxInstancesAllowed()) {
+      if (occurrences > parametrized.maxInstancesAllowed()) {
         throw new IllegalArgumentException(
             String.format(
                 "Too many instances of CommandLineItem.ParametrizedMapFn '%s' detected. "
                     + "Please construct fewer instances.",
                 mapFnClass.getName()));
       }
+      // A build can have thousands of these functions, each used for only a few sets.
+      initialSize = 16;
     } else {
       if (!seenMapFns.add(mapFnClass)) {
         throw new IllegalArgumentException(
@@ -198,9 +201,10 @@ public class NestedSetFingerprintCache {
                     + "Please see CommandLineItem.ParametrizedMapFn for an alternative.",
                 mapFnClass.getName()));
       }
+      initialSize = 1024;
     }
     // TODO(b/112460990): Use the value from DigestHashFunction.getDefault(), but check for
     // contention.
-    return new DigestMap(DigestHashFunction.SHA256, 1024);
+    return new DigestMap(DigestHashFunction.SHA256, initialSize);
   }
 }
