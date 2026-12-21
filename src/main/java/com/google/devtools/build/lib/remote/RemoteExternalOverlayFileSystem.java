@@ -15,18 +15,15 @@
 package com.google.devtools.build.lib.remote;
 
 import static com.google.common.base.Preconditions.checkState;
-import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static com.google.devtools.build.lib.remote.RemoteRepositoryTreeReader.shouldPrefetch;
 import static com.google.devtools.build.lib.remote.util.BulkTransfers.waitForBulkTransfer;
 import static com.google.devtools.build.lib.remote.util.Futures.getFromFuture;
-import static com.google.devtools.build.lib.util.StringEncoding.unicodeToInternal;
 import static com.google.devtools.build.lib.util.StringUtilities.bytesCountToDisplayString;
 
 import build.bazel.remote.execution.v2.Digest;
-import build.bazel.remote.execution.v2.Directory;
 import build.bazel.remote.execution.v2.Tree;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -39,6 +36,7 @@ import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.concurrent.TaskDeduplicator;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.events.Reporter;
+import com.google.devtools.build.lib.remote.RemoteActionFileSystem.RemoteInMemoryFileInfo;
 import com.google.devtools.build.lib.remote.common.BulkTransferException;
 import com.google.devtools.build.lib.remote.common.CacheNotFoundException;
 import com.google.devtools.build.lib.remote.common.RemoteActionExecutionContext;
@@ -57,6 +55,7 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.SymlinkTargetType;
 import com.google.devtools.build.lib.vfs.Symlinks;
+import com.google.devtools.build.lib.vfs.inmemoryfs.FileSystemSnapshot;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyFunctionException;
@@ -74,10 +73,8 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -95,6 +92,8 @@ import javax.annotation.Nullable;
  */
 public final class RemoteExternalOverlayFileSystem extends FileSystem implements LazyMaterializer {
   private final PathFragment externalDirectory;
+  private final RemoteRepositoryTreeReader.Cache treeReaders =
+      new RemoteRepositoryTreeReader.Cache();
   private final int externalDirectorySegmentCount;
   private final FileSystem nativeFs;
   private final RemoteExternalFileSystem externalFs;
@@ -246,7 +245,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
   /** Removes the contents of the given repo from the in-memory overlay file system. */
   private void evictInMemoryRepo(String repoName) {
     try {
-      externalFs.deleteTree(externalDirectory.getChild(repoName));
+      externalFs.evict(externalDirectory.getChild(repoName));
     } catch (IOException e) {
       throw new IllegalStateException("In-memory file system is not expected to throw", e);
     }
@@ -277,7 +276,8 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
       RepositoryName repo, Tree remoteContents, String markerFile, SkyFunction.Environment env)
       throws IOException, InterruptedException {
     var repoDir = externalDirectory.getChild(repo.getName());
-    deleteTree(repoDir);
+    nativeFs.deleteTree(repoDir);
+    externalFs.evict(repoDir);
     materializedRepos.remove(repo.getName());
     var unused = delete(externalDirectory.getChild(repo.getMarkerFileName()));
     var filesToPrefetch = new LinkedHashSet<PathFragment>();
@@ -293,7 +293,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
     } catch (BulkTransferException e) {
       if (e.allCausedByCacheNotFoundException()) {
         // The cache has lost the prefetched files, which should be treated just like a cache miss.
-        externalFs.deleteTree(repoDir);
+        externalFs.evict(repoDir);
         return false;
       }
       throw e;
@@ -314,20 +314,13 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
       Consumer<PathFragment> symlinksToPrefetch)
       throws IOException {
     var repoDir = externalDirectory.getChild(repo.getName());
-    var childMap =
-        remoteContents.getChildrenList().stream()
-            .collect(
-                toImmutableMap(cache.digestUtil()::compute, directory -> directory, (a, b) -> a));
+    Instant expiration = Instant.now().plus(remoteCacheTtl);
+    var tree =
+        treeReaders
+            .get()
+            .read(cache.digestUtil(), remoteContents, repoDir, filesToPrefetch, symlinksToPrefetch);
     externalFs.createDirectoryAndParents(repoDir.getParentDirectory());
-    injectRecursively(
-        externalFs,
-        repoDir,
-        repoDir,
-        remoteContents.getRoot(),
-        childMap,
-        filesToPrefetch,
-        symlinksToPrefetch,
-        Instant.now().plus(remoteCacheTtl));
+    externalFs.mount(repoDir, tree, expiration);
   }
 
   /**
@@ -339,7 +332,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
    * target's own path calls for prefetching.
    *
    * <p>Symlink targets can only be resolved once the entire repo has been injected, which is why
-   * this doesn't happen in {@link #injectRecursively}.
+   * this doesn't happen during injection.
    */
   private void addSymlinkTargetsToPrefetch(
       List<PathFragment> symlinks, Set<PathFragment> filesToPrefetch) throws IOException {
@@ -354,123 +347,6 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
       if (target.isFile()) {
         filesToPrefetch.add(target.asFragment());
       }
-    }
-  }
-
-  private static boolean isValidName(String name) {
-    try {
-      PathFragment.checkSeparators(name);
-    } catch (PathFragment.InvalidBaseNameException e) {
-      return false;
-    }
-    return !name.isEmpty() && PathFragment.isNormalized(name);
-  }
-
-  private static void injectRecursively(
-      RemoteExternalFileSystem fs,
-      PathFragment repoDir,
-      PathFragment path,
-      Directory dir,
-      ImmutableMap<Digest, Directory> childMap,
-      Consumer<PathFragment> filesToPrefetch,
-      Consumer<PathFragment> symlinksToPrefetch,
-      Instant expirationTime)
-      throws IOException {
-    // The repo's parent exists before recursion, and children are visited after their parent.
-    boolean created =
-        fs.createDirectory(
-            path, dir.getFilesCount() + dir.getSymlinksCount() + dir.getDirectoriesCount());
-    // Build metadata outside the filesystem lock. Existing directories may have symlinks
-    // or files already, so keep normal path resolution and permission checks in that case.
-    var files =
-        created && dir.getFilesCount() > 1
-            ? LinkedHashMap.<String, RemoteActionFileSystem.RemoteInMemoryFileInfo>newLinkedHashMap(
-                dir.getFilesCount())
-            : null;
-    for (var file : dir.getFilesList()) {
-      String name = unicodeToInternal(file.getName());
-      if (!isValidName(name)) {
-        throw new IOException("invalid remote repo tree node name: " + name);
-      }
-      var filePath = path.getRelative(name);
-      if (!filePath.startsWith(repoDir)) {
-        throw new IOException("Path traversal detected: " + filePath + " is outside " + repoDir);
-      }
-      if (shouldPrefetch(filePath)) {
-        filesToPrefetch.accept(filePath);
-      }
-      // Cached files are readable but cannot be modified by other repo rules.
-      FileArtifactValue metadata =
-          // Using the *WithMaterializationData variant ensures that the file benefits from the
-          // FileContentsProxy optimization to avoid widespread invalidation when it is
-          // materialized later, even if expiration times aren't relevant (depends on the usage
-          // of the lease extension).
-          FileArtifactValue.createForRemoteFileWithMaterializationData(
-              DigestUtil.toBinaryDigest(file.getDigest()),
-              file.getDigest().getSizeBytes(),
-              /* locationIndex= */ 1,
-              expirationTime,
-              /* inMemoryOutput= */ false);
-      int permissions = file.getIsExecutable() ? 0555 : 0444;
-      if (files == null) {
-        fs.injectFileInExistingDirectory(filePath, metadata, permissions);
-      } else if (files.putIfAbsent(name, fs.newRemoteFile(metadata, permissions)) != null) {
-        throw new IOException("duplicate remote repository file: " + filePath);
-      }
-    }
-    if (files != null) {
-      fs.insertRepositoryFiles(path, files);
-    }
-    for (var symlink : dir.getSymlinksList()) {
-      String name = unicodeToInternal(symlink.getName());
-      if (!isValidName(name)) {
-        throw new IOException("invalid remote repo tree node name: " + name);
-      }
-      var linkPath = path.getRelative(name);
-      if (!linkPath.startsWith(repoDir)) {
-        throw new IOException("Path traversal detected: " + linkPath + " is outside " + repoDir);
-      }
-      if (shouldPrefetch(linkPath)) {
-        symlinksToPrefetch.accept(linkPath);
-      }
-      String target = unicodeToInternal(symlink.getTarget());
-      PathFragment targetFragment = PathFragment.create(target);
-      PathFragment resolvedTarget;
-      if (targetFragment.isAbsolute()) {
-        resolvedTarget = targetFragment;
-      } else {
-        resolvedTarget = linkPath.getParentDirectory().getRelative(targetFragment);
-      }
-      if (!resolvedTarget.startsWith(repoDir)) {
-        throw new IOException(
-            "Path traversal detected: symlink target " + resolvedTarget + " is outside " + repoDir);
-      }
-      fs.createSymbolicLink(linkPath, targetFragment);
-    }
-    for (var subdirNode : dir.getDirectoriesList()) {
-      String name = unicodeToInternal(subdirNode.getName());
-      if (!isValidName(name)) {
-        throw new IOException("invalid remote repo tree node name: " + name);
-      }
-      var subdirPath = path.getRelative(name);
-      if (!subdirPath.startsWith(repoDir)) {
-        throw new IOException("Path traversal detected: " + subdirPath + " is outside " + repoDir);
-      }
-      var subdir = childMap.get(subdirNode.getDigest());
-      if (subdir == null) {
-        throw new IOException(
-            "Directory %s with digest %s not found in tree"
-                .formatted(subdirPath, subdirNode.getDigest().getHash()));
-      }
-      injectRecursively(
-          fs,
-          repoDir,
-          subdirPath,
-          subdir,
-          childMap,
-          filesToPrefetch,
-          symlinksToPrefetch,
-          expirationTime);
     }
   }
 
@@ -773,25 +649,6 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
         default -> throw new IOException("Unsupported file type: " + dirent);
       }
     }
-  }
-
-  /**
-   * Whether reads of the given path should be served from the native file system, which requires
-   * its contents to be materialized eagerly when injecting a repo.
-   *
-   * <p>This is decided by the path a read is made through, which for a symlink is not the path of
-   * the file that ends up being materialized.
-   */
-  private static boolean shouldPrefetch(PathFragment path) {
-    // .bzl files are typically small and the loads between them can form complex DAGs that can only
-    // be discovered layer by layer, so prefetching is worthwhile to reduce the number of sequential
-    // cache requests.
-    // The REPO.bazel and .bazelignore files, if present, are dependencies of any package and will
-    // thus have to be fetched anyway. Prefetching them also ensures that their loss from the remote
-    // cache results in a cache miss rather than a build failure.
-    return path.getFileExtension().equals("bzl")
-        || path.getBaseName().equals("REPO.bazel")
-        || path.getBaseName().equals(".bazelignore");
   }
 
   @Override
@@ -1101,10 +958,28 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
       super(hashFunction);
     }
 
-    private void insertRepositoryFiles(
-        PathFragment directory, Map<String, RemoteActionFileSystem.RemoteInMemoryFileInfo> files)
+    private void mount(PathFragment path, FileSystemSnapshot.Directory tree, Instant expiration)
         throws IOException {
-      insertFiles(directory, files);
+      installDirectory(
+          path,
+          tree,
+          (file, fileClock, timeNanos) -> {
+            // Materialization may update the lease and contents proxy. Even paths backed by
+            // the same snapshot need distinct FileArtifactValues.
+            var metadata =
+                FileArtifactValue.createForRemoteFileWithMaterializationData(
+                    file.digest(),
+                    file.size(),
+                    /* locationIndex= */ 1,
+                    expiration,
+                    /* inMemoryOutput= */ false);
+            return new RemoteInMemoryFileInfo(
+                fileClock, file.executable() ? 0555 : 0444, timeNanos, metadata);
+          });
+    }
+
+    private void evict(PathFragment repoDir) throws IOException {
+      discardTree(repoDir);
     }
 
     private RemoteActionExecutionContext makeRemoteContext(PathFragment relativePath) {
