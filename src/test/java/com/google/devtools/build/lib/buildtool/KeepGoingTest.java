@@ -158,11 +158,16 @@ public class KeepGoingTest extends BuildIntegrationTestCase {
         filegroup(name = "bad", srcs = ["bad_source"])
         filegroup(name = "shared", srcs = glob(["data/*"]) + ["bad_source"])
         genrule(name = "producer", outs = ["out"], cmd = "touch $@")
-        filegroup(name = "root", srcs = [":shared", ":producer"])
+        filegroup(name = "good", srcs = glob(["other/*"]))
+        filegroup(name = "warm", srcs = [":good", "data/1"])
+        filegroup(name = "root", srcs = [":good", ":shared", ":producer"])
         """);
     for (int i = 0; i < 128; i++) {
       write("foo/data/" + i, "data");
+      write("foo/other/" + i, "other");
     }
+    // Only one of the root's two batches has already been evaluated.
+    buildTarget("//foo:warm");
     // Evaluate the failing source without evaluating the batch containing it.
     assertThrows(BuildFailedException.class, () -> buildTarget("//foo:bad"));
     events.assertContainsError(error);

@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.graph.MutableGraph;
 import com.google.devtools.build.lib.actions.ActionInput;
 import com.google.devtools.build.lib.actions.Artifact;
+import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
 import com.google.devtools.build.skyframe.ExecutionPhaseSkyKey;
 import com.google.devtools.build.skyframe.SkyFunctionName;
@@ -70,7 +71,7 @@ public sealed class ArtifactNestedSetKey implements ExecutionPhaseSkyKey {
   }
 
   /** Equal source lists from overlapping targets share one Skyframe node. */
-  private static final class SourceBatch extends ArtifactNestedSetKey {
+  public static final class SourceBatch extends ArtifactNestedSetKey {
     private final int hash;
 
     private SourceBatch(Object[] sources) {
@@ -80,6 +81,14 @@ public sealed class ArtifactNestedSetKey implements ExecutionPhaseSkyKey {
 
     private Object[] sources() {
       return super.children;
+    }
+
+    public int size() {
+      return sources().length;
+    }
+
+    public SourceArtifact sourceAt(int index) {
+      return (SourceArtifact) sources()[index];
     }
 
     @Override

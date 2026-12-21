@@ -26,6 +26,7 @@ import com.google.common.collect.Iterables;
 import com.google.devtools.build.lib.actions.ActionExecutionException;
 import com.google.devtools.build.lib.actions.ActionInputMap;
 import com.google.devtools.build.lib.actions.Artifact;
+import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
 import com.google.devtools.build.lib.actions.CompletionContext;
 import com.google.devtools.build.lib.actions.CompletionContext.PathResolverFactory;
 import com.google.devtools.build.lib.actions.EventReportingArtifacts;
@@ -47,7 +48,7 @@ import com.google.devtools.build.lib.bugreport.BugReporter;
 import com.google.devtools.build.lib.causes.Cause;
 import com.google.devtools.build.lib.causes.LabelCause;
 import com.google.devtools.build.lib.cmdline.Label;
-import com.google.devtools.build.lib.collect.nestedset.ArtifactNestedSetKey;
+import com.google.devtools.build.lib.collect.nestedset.ArtifactNestedSetKey.SourceBatch;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.SourceArtifactBatches;
@@ -384,7 +385,7 @@ public final class CompletionFunction<
             || value == ArtifactNestedSetValue.SOME_MISSING) {
           return OutputDeps.requestDirectly(artifacts, env);
         }
-        pendingBatch |= value == null && key instanceof ArtifactNestedSetKey;
+        pendingBatch |= value == null && key instanceof SourceBatch;
       } catch (ActionExecutionException
           | SourceArtifactException
           | ArtifactNestedSetEvalException e) {
@@ -393,7 +394,7 @@ public final class CompletionFunction<
       }
     }
     MemoizingEvaluator sourceEvaluator = evaluator.get();
-    if (pendingBatch && hasKnownSourceError(artifacts, sourceEvaluator)) {
+    if (pendingBatch && hasKnownSourceError(sources, lookup, sourceEvaluator)) {
       // A direct request reports the error before Skyframe schedules any pending producers
       // under --nokeep_going, even if the batch containing the source has never been evaluated.
       return OutputDeps.requestDirectly(artifacts, env);
@@ -402,20 +403,34 @@ public final class CompletionFunction<
   }
 
   private static boolean hasKnownSourceError(
-      ImmutableList<Artifact> artifacts, MemoizingEvaluator evaluator) throws InterruptedException {
-    for (Artifact artifact : artifacts) {
-      if (!artifact.isSourceArtifact()) {
+      ImmutableList<SkyKey> sources, SkyframeLookupResult lookup, MemoizingEvaluator evaluator)
+      throws InterruptedException {
+    for (SkyKey key : sources) {
+      // A completed batch has already checked every member for errors.
+      if (lookup.get(key) != null) {
         continue;
       }
-      NodeEntry entry = evaluator.getExistingEntryAtCurrentlyEvaluatingVersion(artifact);
-      if (entry != null && entry.isDone()) {
-        SkyValue value = entry.getValue();
-        if (value == null || value instanceof MissingArtifactValue) {
-          return true;
+      if (key instanceof SourceBatch batch) {
+        for (int i = 0; i < batch.size(); i++) {
+          if (isKnownFailure(batch.sourceAt(i), evaluator)) {
+            return true;
+          }
         }
+      } else if (isKnownFailure((SourceArtifact) key, evaluator)) {
+        return true;
       }
     }
     return false;
+  }
+
+  private static boolean isKnownFailure(SourceArtifact source, MemoizingEvaluator evaluator)
+      throws InterruptedException {
+    NodeEntry entry = evaluator.getExistingEntryAtCurrentlyEvaluatingVersion(source);
+    if (entry == null || !entry.isDone()) {
+      return false;
+    }
+    SkyValue value = entry.getValue();
+    return value == null || value instanceof MissingArtifactValue;
   }
 
   private record OutputDeps(SkyframeLookupResult lookup, @Nullable MemoizingEvaluator sources) {
