@@ -446,7 +446,8 @@ public class StarlarkCustomCommandLine extends CommandLine {
               values.set(addIndex++, val);
             }
           }
-          values = values.subList(0, addIndex);
+          // The spawn retains this list. Clear the discarded references from its backing array.
+          values.subList(addIndex, count).clear();
         }
       }
       boolean isEmptyAndShouldOmit = omitIfEmpty && values.isEmpty();
