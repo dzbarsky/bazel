@@ -73,6 +73,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -3215,6 +3216,78 @@ public abstract class MemoizingEvaluatorTest {
     assertThat(inconsistencyReceiver).isEmpty();
     assertThat(tester.evaluator.getValues()).doesNotContainKey(top);
     assertThatEvaluationResult(result).hasReverseDepsInGraphThat(dep).isEmpty();
+  }
+
+  @Test
+  public void nextEvaluationUpdatesParentThatSawIntermediateValueDuringRewinding()
+      throws Exception {
+    checkRepeatedRewind(/* valueChanges= */ true);
+  }
+
+  @Test
+  public void repeatedRewindWithoutChangePrunesTransitiveParents() throws Exception {
+    checkRepeatedRewind(/* valueChanges= */ false);
+  }
+
+  private void checkRepeatedRewind(boolean valueChanges) throws Exception {
+    assume().that(resetSupported()).isTrue();
+    assume().that(incrementalitySupported()).isTrue();
+    recordInconsistencies();
+
+    SkyKey dep = nonHermeticKey("dep");
+    SkyKey first = skyKey("first");
+    SkyKey second = skyKey("second");
+    var calls = new AtomicInteger();
+    var original = new StringValue("original");
+    var intermediate = valueChanges ? new StringValue("intermediate") : original;
+    tester
+        .getOrCreate(dep)
+        .setBuilder((key, env) -> calls.incrementAndGet() == 2 ? intermediate : original);
+
+    Set<SkyKey> rewound = ConcurrentHashMap.newKeySet();
+    SkyFunction readAfterRewind =
+        (key, env) -> {
+          // Regenerate dep a second time only after first has committed the intermediate value.
+          if (key.equals(second) && env.getValue(first) == null) {
+            return null;
+          }
+          SkyValue value = env.getValue(dep);
+          if (value != null && rewound.add(key)) {
+            var graph = Reset.newRewindGraphFor(key);
+            graph.putEdge(key, dep);
+            return Reset.of(graph);
+          }
+          return value;
+        };
+    tester.getOrCreate(first).setBuilder(readAfterRewind);
+    tester.getOrCreate(second).setBuilder(readAfterRewind);
+
+    SkyKey top = skyKey("top");
+    var topCalls = new AtomicInteger();
+    tester
+        .getOrCreate(top)
+        .setBuilder((key, env) -> {
+          SkyValue value = env.getValue(first);
+          if (value != null) {
+            topCalls.incrementAndGet();
+          }
+          return value;
+        });
+
+    var initial = tester.eval(/* keepGoing= */ false, top, second);
+    assertThatEvaluationResult(initial).hasEntryThat(top).isEqualTo(intermediate);
+    assertThatEvaluationResult(initial).hasEntryThat(second).isEqualTo(original);
+    assertThat(calls.get()).isEqualTo(3);
+
+    // Other phases of the same build can evaluate further roots before the next build starts.
+    tester.eval(/* keepGoing= */ false, new SkyKey[0]);
+    tester.getEvaluator().invalidateParentsOfRewoundKeys(ImmutableSet.of(dep));
+    var next = tester.eval(/* keepGoing= */ false, top);
+    assertThatEvaluationResult(next).hasEntryThat(top).isEqualTo(original);
+    if (!valueChanges) {
+      assertThat(topCalls.get()).isEqualTo(1);
+      assertThat(calls.get()).isEqualTo(3);
+    }
   }
 
   /** Basic test of rewinding. */

@@ -37,7 +37,6 @@ import com.google.devtools.build.skyframe.Differencer.Diff;
 import com.google.devtools.build.skyframe.Differencer.DiffWithDelta.Delta;
 import com.google.devtools.build.skyframe.InvalidatingNodeVisitor.DeletingInvalidationState;
 import com.google.devtools.build.skyframe.InvalidatingNodeVisitor.DirtyingInvalidationState;
-import com.google.devtools.build.skyframe.InvalidatingNodeVisitor.InvalidationState;
 import com.google.devtools.build.skyframe.NodeEntry.LifecycleState;
 import com.google.devtools.build.skyframe.SkyframeGraphStatsEvent.EvaluationStats;
 import com.google.errorprone.annotations.ForOverride;
@@ -87,12 +86,13 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
 
   // Values that the caller explicitly specified are assumed to be changed -- they will be
   // re-evaluated even if none of their children are changed.
-  private final InvalidationState invalidatorState = new DirtyingInvalidationState();
+  private final DirtyingInvalidationState invalidatorState = new DirtyingInvalidationState();
 
   private final EmittedEventState emittedEventState;
 
   // Null until the first incremental evaluation completes. Always null when not keeping edges.
   @Nullable private IntVersion lastGraphVersion = null;
+  private Version lastRewindCheck = Version.minimal();
 
   // The version of the first evaluation in the latest sequence of evaluations, which ends with a
   // call to noteEvaluationsAtSameVersionMayBeFinished. Null until the first evaluation starts.
@@ -147,7 +147,7 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
       Diff diff =
           differencer.getDiff(
               new DelegatingWalkableGraph(getInMemoryGraph()), lastGraphVersion, graphVersion);
-      if (!diff.isEmpty() || !valuesToInject.isEmpty() || !valuesToDelete.isEmpty()) {
+      if (!diff.isEmpty() || hasPendingChanges()) {
         valuesToInject.putAll(diff.changedKeysWithNewValues());
         invalidate(diff.changedKeysWithoutNewValues());
         pruneInjectedValues(valuesToInject);
@@ -591,6 +591,41 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
           }
         }
       }
+    }
+  }
+
+  private boolean hasPendingChanges() {
+    return !valuesToInject.isEmpty()
+        || !valuesToDelete.isEmpty()
+        || !valuesToDirty.isEmpty()
+        || !invalidatorState.isEmpty()
+        || !deleterState.isEmpty();
+  }
+
+  @Override
+  public final void invalidateParentsOfRewoundKeys(Iterable<SkyKey> rewound) {
+    checkState(!evaluating.get());
+    if (!keepEdges) {
+      return;
+    }
+    for (SkyKey key : rewound) {
+      if (valuesToDelete.contains(key)) {
+        continue;
+      }
+      InMemoryNodeEntry entry = getInMemoryGraph().getIfPresent(key);
+      if (entry == null) {
+        continue;
+      }
+      if (!entry.isDone()) {
+        valuesToDelete.add(key);
+      } else if (lastRewindCheck.lowerThan(entry.getVersion())) {
+        // Two different values can have the same graph version. Conservatively include
+        // nodes whose last change in this build happened before their rewind.
+        invalidatorState.revisitParentsOf(entry);
+      }
+    }
+    if (lastGraphVersion != null) {
+      lastRewindCheck = lastGraphVersion;
     }
   }
 
