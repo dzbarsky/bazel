@@ -28,9 +28,7 @@ import static java.lang.String.format;
 import build.bazel.remote.execution.v2.Digest;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.flogger.GoogleLogger;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -45,32 +43,25 @@ import com.google.devtools.build.lib.remote.disk.DiskCacheClient;
 import com.google.devtools.build.lib.remote.merkletree.MerkleTree;
 import com.google.devtools.build.lib.remote.merkletree.MerkleTreeUploader;
 import com.google.devtools.build.lib.remote.options.RemoteOptions.ChunkingFunctionValue;
-import com.google.devtools.build.lib.remote.util.AsyncTaskCache;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.RxUtils.TransferResult;
 import com.google.devtools.build.lib.util.DeterministicWriter;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.protobuf.Message;
-import io.reactivex.rxjava3.annotations.NonNull;
 import io.reactivex.rxjava3.core.Completable;
-import io.reactivex.rxjava3.core.CompletableObserver;
 import io.reactivex.rxjava3.core.Flowable;
-import io.reactivex.rxjava3.core.Maybe;
-import io.reactivex.rxjava3.core.Observable;
 import io.reactivex.rxjava3.core.Single;
-import io.reactivex.rxjava3.core.SingleEmitter;
-import io.reactivex.rxjava3.disposables.Disposable;
-import io.reactivex.rxjava3.subjects.AsyncSubject;
+import io.reactivex.rxjava3.subjects.SingleSubject;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.ObjLongConsumer;
 import javax.annotation.Nullable;
 
@@ -93,7 +84,7 @@ public class RemoteExecutionCache extends CombinedCache implements MerkleTreeUpl
    * until explicitly invalidated, but a "missing" result is invalidated as soon as the triggered
    * upload attempt terminates.
    */
-  private final AsyncTaskCache<BlobKey, Boolean> findMissingCache = AsyncTaskCache.create();
+  private final ConcurrentHashMap<BlobKey, Presence> findMissingCache = new ConcurrentHashMap<>();
 
   private RemotePathChecker remotePathChecker =
       new RemotePathChecker() {
@@ -204,7 +195,7 @@ public class RemoteExecutionCache extends CombinedCache implements MerkleTreeUpl
       ObjLongConsumer<byte[]> addUnlessKnownPresent =
           (hash, size) -> {
             var key = new BlobKey(hash, size);
-            if (force || !Boolean.FALSE.equals(findMissingCache.getFinished(key))) {
+            if (force || findMissingCache.get(key) != Known.PRESENT) {
               keys.add(key);
             }
           };
@@ -216,25 +207,8 @@ public class RemoteExecutionCache extends CombinedCache implements MerkleTreeUpl
     }
 
     Flowable<TransferResult> uploads =
-        Flowable.fromIterable(keys)
-            .flatMapMaybe(
-                key -> maybeCreateUploadTask(context, treeToUpload, additionalInputs, key, force))
-            .collect(toImmutableList())
-            .flatMapPublisher(
-                result ->
-                    Flowable.using(
-                        () -> result,
-                        uploadTasks ->
-                            findMissingBlobs(context, uploadTasks)
-                                .flatMapPublisher(this::waitForUploadTasks),
-                        uploadTasks -> {
-                          for (UploadTask uploadTask : uploadTasks) {
-                            Disposable d = uploadTask.disposable.getAndSet(null);
-                            if (d != null) {
-                              d.dispose();
-                            }
-                          }
-                        }));
+        Flowable.defer(
+            () -> new InputRequest(context, treeToUpload, additionalInputs, force).start(keys));
     var upload = new InputUpload(mergeBulkTransfer(uploads));
     if (treeToUpload == null) {
       return upload;
@@ -338,13 +312,6 @@ public class RemoteExecutionCache extends CombinedCache implements MerkleTreeUpl
                 digest)));
   }
 
-  static class UploadTask {
-    Digest digest;
-    AtomicReference<Disposable> disposable;
-    SingleEmitter<Boolean> continuation;
-    Completable completion;
-  }
-
   /**
    * The key of {@link #findMissingCache}, which is cheaper to retain than a {@link Digest} with its
    * hex string. The hash array may be shared with a {@link
@@ -366,140 +333,166 @@ public class RemoteExecutionCache extends CombinedCache implements MerkleTreeUpl
     }
   }
 
-  private Maybe<UploadTask> maybeCreateUploadTask(
-      RemoteActionExecutionContext context,
-      @Nullable MerkleTree.Uploadable merkleTree,
-      Map<Digest, Message> additionalInputs,
-      BlobKey key,
-      boolean force) {
-    return Maybe.create(
-        emitter -> {
-          AsyncSubject<Void> completion = AsyncSubject.create();
-          UploadTask uploadTask = new UploadTask();
-          uploadTask.digest = key.toDigest();
-          uploadTask.disposable = new AtomicReference<>();
-          uploadTask.completion = Completable.fromObservable(completion);
-          Completable upload =
-              findMissingCache
-                  .execute(
-                      key,
-                      Single.<Boolean>create(
-                          continuation -> {
-                            uploadTask.continuation = continuation;
-                            if (!emitter.isDisposed()) {
-                              emitter.onSuccess(uploadTask);
-                            } else {
-                              continuation.tryOnError(
-                                  new CancellationException("upload task cancelled"));
-                            }
-                          }),
-                      /* onAlreadyRunning= */ () -> {
-                        if (!emitter.isDisposed()) {
-                          emitter.onSuccess(uploadTask);
-                        }
-                      },
-                      /* onAlreadyFinished= */ () -> {
-                        if (!emitter.isDisposed()) {
-                          emitter.onSuccess(uploadTask);
-                        }
-                      },
-                      force)
-                  .flatMapCompletable(
-                      shouldUpload -> {
-                        if (!shouldUpload) {
-                          return Completable.complete();
-                        }
-                        return toCompletable(
-                                () ->
-                                    uploadBlob(
-                                        context,
-                                        uploadTask.digest,
-                                        merkleTree,
-                                        additionalInputs,
-                                        force),
-                                directExecutor())
-                            // On success, the digest is now present remotely: replace the cached
-                            // "missing" answer with "present" so late callers (or the next
-                            // ensureInputsPresent invocation) skip both findMissingDigests and
-                            // the upload path. On failure, invalidate so a subsequent caller
-                            // (e.g., after action rewinding) re-queries the remote.
-                            .doOnComplete(() -> findMissingCache.put(key, false))
-                            .doOnError(t -> findMissingCache.invalidate(key));
-                      });
-          upload.subscribe(
-              new CompletableObserver() {
-                @Override
-                public void onSubscribe(@NonNull Disposable d) {
-                  uploadTask.disposable.set(d);
-                }
+  private sealed interface Presence {}
 
-                @Override
-                public void onComplete() {
-                  completion.onComplete();
-                }
+  private enum Known implements Presence {
+    PRESENT
+  }
 
-                @Override
-                public void onError(@NonNull Throwable e) {
-                  completion.onError(e);
+  private static final class BlobCheck implements Presence {
+    final BlobKey key;
+    // True if any blob in this RPC was missing. The signal retains no sibling blobs.
+    final SingleSubject<Boolean> reply;
+    // Read only after reply completes.
+    @Nullable Digest missing;
+    // Modified only inside findMissingCache.compute on key.
+    int consumers;
+
+    BlobCheck(BlobKey key, SingleSubject<Boolean> reply) {
+      this.key = key;
+      this.reply = reply;
+    }
+  }
+
+  /** One ensureTreePresent subscriber. Its file sources are used only for its own uploads. */
+  private final class InputRequest {
+    private final RemoteActionExecutionContext context;
+    @Nullable private final MerkleTree.Uploadable tree;
+    private final Map<Digest, Message> additionalInputs;
+    private final boolean force;
+    private final SingleSubject<Boolean> reply = SingleSubject.create();
+    private final Map<SingleSubject<Boolean>, List<BlobCheck>> groups = new HashMap<>();
+    private volatile boolean finished;
+
+    InputRequest(
+        RemoteActionExecutionContext context,
+        @Nullable MerkleTree.Uploadable tree,
+        Map<Digest, Message> additionalInputs,
+        boolean force) {
+      this.context = context;
+      this.tree = tree;
+      this.additionalInputs = additionalInputs;
+      this.force = force;
+    }
+
+    private Presence register(BlobKey key, @Nullable Presence presence) {
+      if (presence == Known.PRESENT && !force) {
+        return presence;
+      }
+      BlobCheck check;
+      // Forced uploads join concurrent checks but bypass cached answers.
+      if (presence instanceof BlobCheck existing && (!force || !existing.reply.hasValue())) {
+        if (existing.reply == reply) {
+          return existing; // This request already claimed the key.
+        }
+        check = existing;
+      } else {
+        check = new BlobCheck(key, reply);
+      }
+      groups.computeIfAbsent(check.reply, unused -> new ArrayList<>()).add(check);
+      check.consumers++;
+      return check;
+    }
+
+    Flowable<TransferResult> start(List<BlobKey> keys) {
+      for (var key : keys) {
+        findMissingCache.compute(key, this::register);
+      }
+      var claimed = groups.get(reply);
+      if (claimed != null) {
+        startQuery(context, reply, claimed);
+      }
+
+      // Subscribe once per RPC, even when we share thousands of blobs with that RPC.
+      return Flowable.fromIterable(groups.entrySet())
+          .flatMap(this::uploads, /* maxConcurrency= */ Integer.MAX_VALUE)
+          .doOnComplete(() -> finished = true)
+          .doFinally(this::release);
+    }
+
+    private Flowable<TransferResult> uploads(
+        Map.Entry<SingleSubject<Boolean>, List<BlobCheck>> group) {
+      var transfers =
+          group
+              .getKey()
+              .flatMapPublisher(
+                  anyMissing -> anyMissing ? uploadMissing(group.getValue()) : Flowable.empty());
+      // Collect joined failures with the upload results so that they don't cancel independent
+      // transfers. Report a failure from this request's own FindMissingBlobs directly.
+      return group.getKey() == reply
+          ? transfers
+          : transfers.onErrorResumeNext(
+              error -> toTransferResult(Completable.error(error)).toFlowable());
+    }
+
+    private Flowable<TransferResult> uploadMissing(List<BlobCheck> checks) {
+      return Flowable.using(
+          () -> profileTransfer("upload"),
+          unused ->
+              Flowable.fromIterable(checks)
+                  .filter(check -> check.missing != null)
+                  .flatMapSingle(this::upload),
+          SilentCloseable::close);
+    }
+
+    private Single<TransferResult> upload(BlobCheck check) {
+      // Use this caller's own file and exec path so a lost-input error rewinds the right action.
+      // An old upload must not overwrite the result of a newer forced presence check.
+      return toTransferResult(
+          toCompletable(
+                  () ->
+                      uploadBlob(
+                          context, checkNotNull(check.missing), tree, additionalInputs, force),
+                  directExecutor())
+              .doOnComplete(() -> findMissingCache.replace(check.key, check, Known.PRESENT))
+              .doOnError(error -> findMissingCache.remove(check.key, check)));
+    }
+
+    private void release() {
+      if (finished) {
+        return; // Every check has been replaced or removed.
+      }
+      for (var checks : groups.values()) {
+        for (var check : checks) {
+          findMissingCache.computeIfPresent(
+              check.key,
+              (key, current) -> {
+                if (current != check) {
+                  return current;
                 }
+                return --check.consumers == 0 ? null : current;
               });
-        });
+        }
+      }
+    }
   }
 
-  private Single<List<UploadTask>> findMissingBlobs(
-      RemoteActionExecutionContext context, List<UploadTask> uploadTasks) {
-    return Single.using(
-        // The Rx disposer can run on a different thread from the subscriber.
-        () -> profileTransfer("findMissingDigests"),
-        ignored ->
-            Single.fromObservable(
-                Observable.fromSingle(
-                        toSingle(
-                                () -> {
-                                  ImmutableList<Digest> digestsToQuery =
-                                      uploadTasks.stream()
-                                          .filter(uploadTask -> uploadTask.continuation != null)
-                                          .map(uploadTask -> uploadTask.digest)
-                                          .collect(toImmutableList());
-                                  if (digestsToQuery.isEmpty()) {
-                                    return immediateFuture(ImmutableSet.of());
-                                  }
-                                  return remoteCacheClient.findMissingDigests(
-                                      context, digestsToQuery);
-                                },
-                                directExecutor())
-                            .map(
-                                missingDigests -> {
-                                  for (UploadTask uploadTask : uploadTasks) {
-                                    if (uploadTask.continuation != null) {
-                                      uploadTask.continuation.onSuccess(
-                                          missingDigests.contains(uploadTask.digest));
-                                    }
-                                  }
-                                  return uploadTasks;
-                                })
-                            .doOnError(
-                                error -> {
-                                  for (UploadTask uploadTask : uploadTasks) {
-                                    if (uploadTask.continuation != null) {
-                                      uploadTask.continuation.tryOnError(error);
-                                    }
-                                  }
-                                }))
-                    // Use AsyncSubject so that if downstream is disposed, the
-                    // findMissingDigests call is not cancelled (because it may be needed by
-                    // other threads).
-                    .subscribeWith(AsyncSubject.create())),
-        SilentCloseable::close);
-  }
-
-  private Flowable<TransferResult> waitForUploadTasks(List<UploadTask> uploadTasks) {
-    return Flowable.using(
-        () -> profileTransfer("upload"),
-        ignored ->
-            Flowable.fromIterable(uploadTasks)
-                .flatMapSingle(uploadTask -> toTransferResult(uploadTask.completion)),
-        SilentCloseable::close);
+  private void startQuery(
+      RemoteActionExecutionContext context, SingleSubject<Boolean> reply, List<BlobCheck> checks) {
+    // Keep the RPC running if its original caller cancels. As soon as register() claims
+    // a key, other callers can join and wait for this reply.
+    Single.using(
+            () -> profileTransfer("findMissingDigests"),
+            unused -> {
+              var digests = checks.stream().map(c -> c.key.toDigest()).collect(toImmutableList());
+              return toSingle(
+                      () -> remoteCacheClient.findMissingDigests(context, digests),
+                      directExecutor())
+                  .map(missing -> {
+                    for (int i = 0; i < checks.size(); ++i) {
+                      var check = checks.get(i);
+                      if (missing.contains(digests.get(i))) {
+                        check.missing = digests.get(i);
+                      } else {
+                        findMissingCache.replace(check.key, check, Known.PRESENT);
+                      }
+                    }
+                    return !missing.isEmpty();
+                  });
+            },
+            SilentCloseable::close)
+        .doOnError(error -> checks.forEach(check -> findMissingCache.remove(check.key, check)))
+        .subscribe(reply);
   }
 
   private static SilentCloseable profileTransfer(String phase) {

@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -475,6 +476,93 @@ public class CombinedCacheTest {
         .containsExactly(
             DigestUtil.toString(digestUtil.computeAsUtf8("bar")),
             ActionInputHelper.fromPath("external/repo/foo"));
+  }
+
+  @Test
+  public void sharedQueries_finishUploadsIndependentlyAfterStartersCancel() throws Exception {
+    var client = spy(new InMemoryCacheClient());
+    var cache = newRemoteExecutionCache(client);
+    var context = RemoteActionExecutionContext.create(metadata);
+    var tree = merkleTreeComputer.buildForFiles(ImmutableMap.of());
+    cache.ensureInputsPresent(context, tree, false);
+    var slow = Digest.newBuilder().setHash("slow").build();
+    var fast = Digest.newBuilder().setHash("fast").build();
+    var other = Digest.newBuilder().setHash("other").build();
+    var a = digestUtil.compute(slow);
+    var b = digestUtil.compute(fast);
+    var c = digestUtil.compute(other);
+    doReturn(immediateFuture(null)).when(client).uploadBlobImpl(eq(context), any(), any());
+    var slowCheck = SettableFuture.<ImmutableSet<Digest>>create();
+    var fastCheck = SettableFuture.<ImmutableSet<Digest>>create();
+    doReturn(slowCheck).when(client).findMissingDigests(context, ImmutableList.of(a));
+    doReturn(fastCheck).when(client).findMissingDigests(context, ImmutableList.of(b, c));
+    var first =
+        cache.ensureTreePresent(context, tree, ImmutableMap.of(a, slow), false).work().test();
+    var second =
+        cache
+            .ensureTreePresent(context, tree, ImmutableMap.of(b, fast, c, other), false)
+            .work()
+            .test();
+
+    var both =
+        cache
+            .ensureTreePresent(context, tree, ImmutableMap.of(a, slow, b, fast), false)
+            .work()
+            .test();
+    first.dispose();
+    second.dispose();
+    fastCheck.set(ImmutableSet.of(b, c));
+
+    // The remaining subscriber must upload b without waiting for a. It doesn't own c.
+    verify(client).uploadBlobImpl(eq(context), eq(b), any());
+    verify(client, never()).uploadBlobImpl(eq(context), eq(c), any());
+    both.assertNotComplete();
+    slowCheck.set(ImmutableSet.of(a));
+    both.assertResult();
+    verify(client).uploadBlobImpl(eq(context), eq(a), any());
+    verify(client).findMissingDigests(context, ImmutableList.of(a));
+    verify(client).findMissingDigests(context, ImmutableList.of(b, c));
+  }
+
+  @Test
+  public void lateUploadDoesNotHideANewerEviction() throws Exception {
+    var client = spy(new InMemoryCacheClient());
+    var cache = newRemoteExecutionCache(client);
+    var context = RemoteActionExecutionContext.create(metadata);
+    var emptyTree = merkleTreeComputer.buildForFiles(ImmutableMap.of());
+    var command = Digest.newBuilder().setHash("shared").build();
+    var digest = digestUtil.compute(command);
+    var inputs = ImmutableMap.<Digest, Message>of(digest, command);
+    doReturn(immediateFuture(ImmutableSet.of(digest)))
+        .when(client)
+        .findMissingDigests(context, ImmutableList.of(digest));
+    var uploadReply = SettableFuture.<Void>create();
+    doReturn(uploadReply).when(client).uploadBlobImpl(eq(context), eq(digest), any());
+    var first = cache.ensureTreePresent(context, emptyTree, inputs, false).work().test();
+    first.assertNotComplete();
+
+    // The server evicts the blob before the client receives its upload acknowledgement.
+    var evictionCheck = SettableFuture.<ImmutableSet<Digest>>create();
+    doReturn(evictionCheck).when(client).findMissingDigests(context, ImmutableList.of(digest));
+    var forced = cache.ensureTreePresent(context, emptyTree, inputs, true).work().test();
+    forced.dispose();
+    evictionCheck.set(ImmutableSet.of(digest));
+    uploadReply.set(null);
+    first.assertResult();
+
+    // An ordinary action needing this same content must still see that its input is lost.
+    var name = PathFragment.create("lost");
+    var file = execRoot.getRelative(name);
+    FileSystemUtils.writeContent(file, command.toByteArray());
+    var tree = merkleTreeComputer.buildForFiles(ImmutableMap.of(name, file));
+    file.delete();
+    cache.setRemotePathChecker((ctx, path) -> immediateFuture(false));
+
+    var error =
+        assertThrows(
+            BulkTransferException.class, () -> cache.ensureInputsPresent(context, tree, false));
+    assertThat(error.getLostArtifacts(ActionInputHelper::fromPath).byDigest())
+        .containsExactly(DigestUtil.toString(digest), ActionInputHelper.fromPath(name));
   }
 
   @Test
