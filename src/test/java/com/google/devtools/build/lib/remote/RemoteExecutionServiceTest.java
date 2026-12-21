@@ -250,6 +250,7 @@ public class RemoteExecutionServiceTest {
   private FakeActionInputFileCache fakeFileCache;
   private RemotePathResolver remotePathResolver;
   private FileOutErr outErr;
+  private InMemoryCacheClient client;
   private InMemoryCombinedCache cache;
   private RemoteExecutionClient executor;
   private RemoteActionExecutionContext remoteActionExecutionContext;
@@ -283,7 +284,8 @@ public class RemoteExecutionServiceTest {
     checkNotNull(stderr.getParentDirectory()).createDirectoryAndParents();
     outErr = new FileOutErr(stdout, stderr);
 
-    cache = spy(new InMemoryCombinedCache(spy(new InMemoryCacheClient()), digestUtil));
+    client = spy(new InMemoryCacheClient());
+    cache = spy(new InMemoryCombinedCache(client, digestUtil));
     doReturn(remoteExecutorCapabilities).when(cache).getRemoteServerCapabilities();
     executor = mock(RemoteExecutionClient.class);
     // Live output streams that a test doesn't care about are read without ever producing output.
@@ -885,18 +887,18 @@ public class RemoteExecutionServiceTest {
       var footprintOut =
           Paths.get(System.getenv("TEST_UNDECLARED_OUTPUTS_DIR"), "merkle_tree_footprint.txt");
       Files.writeString(footprintOut, merkleTreeUniqueRetention.toFootprint());
-      // Detailed footprint:
+      // Footprint after omitting blobs already uploaded with the subtrees:
       //     COUNT       AVG       SUM   DESCRIPTION
-      //        18       181      3264   [B
-      //         9        32       288   b.b.r.e.v2.Digest
-      //         2       112       224   [Ljava.lang.Object;
-      //         9        16       144   c.g.p.ByteString$LiteralByteString
+      //         6       257      1544   [B
+      //         2        24        48   [Ljava.lang.Object;
+      //         3        32        96   b.b.r.e.v2.Digest
       //         1        24        24   c.g.c.c.ImmutableSortedMap
       //         2        16        32   c.g.c.c.RegularImmutableList
-      //         1        32        32   c.g.d.b.l.r.m.MerkleTree$RootOnly$BlobsUploaded
       //         1        24        24   c.g.c.c.RegularImmutableSortedSet
+      //         1        32        32   c.g.d.b.l.r.m.MerkleTree$RootOnly$BlobsUploaded
       //         1        16        16   c.g.d.b.l.r.m.MerkleTree$Uploadable
-      //        44                4048   (total)
+      //         3        16        48   c.g.p.ByteString$LiteralByteString
+      //        20                1864   (total)
       //
       // Ignoring objects with constant count, the footprint is made up of:
       // * the two Object arrays backing the ImmutableSortedMap that tracks a map from digest-like
@@ -917,7 +919,7 @@ public class RemoteExecutionServiceTest {
       // TODO: Get this number down.
       // NOTE: Don't just increase this number if the test fails, it directly corresponds to the
       // memory usage of Bazel's (but not Blaze's) remote execution implementation.
-      assertThat(stableRetainedSize).isEqualTo(4048);
+      assertThat(stableRetainedSize).isEqualTo(1864);
     }
   }
 
@@ -2986,6 +2988,52 @@ public class RemoteExecutionServiceTest {
             getFromFuture(
                 cache.findMissingDigests(
                     remoteActionExecutionContext, ImmutableList.of(stdoutDigest))))
+        .isEmpty();
+  }
+
+  @Test
+  public void sharedInputsOmittedFromSecondUploadAreAvailableForEvictionRetry() throws Exception {
+    var service = newRemoteExecutionService();
+    var first = ActionsTestUtil.createArtifact(artifactRoot, "one/a");
+    var firstDigest = fakeFileCache.createScratchInput(first, "first");
+    var keep = MerkleTreeComputer.BlobPolicy.KEEP;
+    var firstSpawn =
+        newSpawn(
+            ImmutableMap.of(),
+            ImmutableSet.of(),
+            NestedSetBuilder.create(Order.STABLE_ORDER, first));
+    var firstAction =
+        service.buildRemoteAction(firstSpawn, newSpawnExecutionContext(firstSpawn), keep);
+    var firstTree = (MerkleTree.Uploadable) firstAction.getMerkleTree();
+
+    var second = ActionsTestUtil.createArtifact(artifactRoot, "two/b");
+    var secondDigest = fakeFileCache.createScratchInput(second, "second");
+    var spawn =
+        newSpawn(
+            ImmutableMap.of(),
+            ImmutableSet.of(),
+            NestedSetBuilder.create(Order.STABLE_ORDER, first, second));
+    var context = newSpawnExecutionContext(spawn);
+    var coldTree =
+        (MerkleTree.Uploadable) service.buildRemoteAction(spawn, context, keep).getMerkleTree();
+    var all = ImmutableSet.copyOf(coldTree.allDigests());
+    var shared = Sets.intersection(all, ImmutableSet.copyOf(firstTree.allDigests()));
+    assertThat(shared).contains(firstDigest);
+    assertThat(shared.size()).isAtLeast(2); // Both the first file and its parent directory.
+    service.uploadInputsIfNotPresent(firstAction, /* force= */ false);
+
+    var action = service.buildRemoteAction(spawn, context, keep);
+    var pending = (MerkleTree.Uploadable) action.getMerkleTree();
+    assertThat(pending.root()).isEqualTo(coldTree.root());
+    assertThat(pending.allDigests()).containsExactlyElementsIn(Sets.difference(all, shared));
+    assertThat(pending.allDigests()).containsAtLeast(secondDigest, pending.digest());
+    service.uploadInputsIfNotPresent(action, /* force= */ false);
+
+    shared.forEach(client::removeCasEntry);
+    assertThat(getFromFuture(cache.findMissingDigests(remoteActionExecutionContext, all)))
+        .containsExactlyElementsIn(shared);
+    service.uploadInputsIfNotPresent(action, /* force= */ true);
+    assertThat(getFromFuture(cache.findMissingDigests(remoteActionExecutionContext, all)))
         .isEmpty();
   }
 

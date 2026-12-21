@@ -23,6 +23,14 @@ import java.io.IOException;
 
 /** The basic cache operations needed to upload a {@link MerkleTree} and its associated blobs. */
 public interface MerkleTreeUploader {
+  /**
+   * Whether a completed lookup or upload confirmed this blob's presence in the CAS. Answers from
+   * local state only. A later eviction can invalidate this result.
+   */
+  default boolean isKnownPresent(byte[] hash, long size) {
+    return false;
+  }
+
   /** Uploads an in-memory blob to the remote cache. */
   ListenableFuture<Void> uploadBlob(
       RemoteActionExecutionContext context, Digest digest, byte[] data, boolean force);

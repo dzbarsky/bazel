@@ -33,7 +33,9 @@ import java.util.Comparator;
 import java.util.Map;
 import java.util.Optional;
 import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.function.ObjLongConsumer;
+import javax.annotation.Nullable;
 
 /**
  * A representation of the inputs to a remotely executed action represented as a Merkle tree.
@@ -97,7 +99,7 @@ public sealed interface MerkleTree {
     private static final Comparator<FileArtifactValue> FILE_ARTIFACT_VALUE_COMPARATOR =
         comparing(FileArtifactValue::getDigest, UnsignedBytes.lexicographicalComparator())
             .thenComparingLong(FileArtifactValue::getSize);
-    static final Comparator<Object> DIGEST_AND_METADATA_COMPARATOR =
+    private static final Comparator<Object> DIGEST_AND_METADATA_COMPARATOR =
         (o1, o2) ->
             switch (o1) {
               case Digest digest1 ->
@@ -118,12 +120,56 @@ public sealed interface MerkleTree {
                   };
               default -> throw new IllegalStateException("Unexpected blob type: " + o1);
             };
+
+    static final class Builder {
+      private final SortedMap<
+              /* Digest | FileArtifactValue */ Object, /* byte[] | ActionInput */ Object>
+          blobs = new TreeMap<>(DIGEST_AND_METADATA_COMPARATOR);
+      @Nullable private final MerkleTreeUploader cache;
+
+      /** Pass a null cache for a forced reupload. */
+      Builder(@Nullable MerkleTreeUploader cache) {
+        this.cache = cache;
+      }
+
+      private boolean needsUpload(byte[] hash, long size) {
+        return size != 0 && (cache == null || !cache.isKnownPresent(hash, size));
+      }
+
+      void addFile(FileArtifactValue metadata, ActionInput input) {
+        if (needsUpload(metadata.getDigest(), metadata.getSize())) {
+          // Prefer uploading from the file to retaining a duplicate copy of its bytes.
+          blobs.put(metadata, input);
+        }
+      }
+
+      void addFile(Digest digest, ActionInput input) {
+        long size = digest.getSizeBytes();
+        if (size != 0
+            && (cache == null || !cache.isKnownPresent(DigestUtil.toBinaryDigest(digest), size))) {
+          blobs.putIfAbsent(digest, input);
+        }
+      }
+
+      Digest addDirectory(byte[] hash, byte[] data) {
+        var digest = DigestUtil.buildDigest(hash, data.length);
+        if (needsUpload(hash, data.length)) {
+          blobs.putIfAbsent(digest, data);
+        }
+        return digest;
+      }
+
+      Uploadable build(Digest root, long files, long bytes) {
+        return new Uploadable(new RootOnly.BlobsUploaded(root, files, bytes), blobs);
+      }
+    }
+
     private final RootOnly.BlobsUploaded root;
     private final ImmutableSortedMap<
             /* Digest | FileArtifactValue */ Object, /* byte[] | ActionInput */ Object>
         blobs;
 
-    Uploadable(
+    private Uploadable(
         RootOnly.BlobsUploaded root,
         SortedMap</* Digest | FileArtifactValue */ Object, /* byte[] | ActionInput */ Object>
             blobs) {
@@ -149,6 +195,7 @@ public sealed interface MerkleTree {
       return root().inputBytes();
     }
 
+    /** Returns the digests of blobs retained for upload. */
     public Collection<Digest> allDigests() {
       return Collections2.transform(blobs.keySet(), MerkleTree.Uploadable::adaptToDigest);
     }

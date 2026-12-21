@@ -204,7 +204,7 @@ public class RemoteExecutionCache extends CombinedCache implements MerkleTreeUpl
       ObjLongConsumer<byte[]> addUnlessKnownPresent =
           (hash, size) -> {
             var key = new BlobKey(hash, size);
-            if (force || !Boolean.FALSE.equals(findMissingCache.getFinished(key))) {
+            if (force || !isKnownPresent(key)) {
               keys.add(key);
             }
           };
@@ -364,6 +364,15 @@ public class RemoteExecutionCache extends CombinedCache implements MerkleTreeUpl
     public int hashCode() {
       return Arrays.hashCode(hash);
     }
+  }
+
+  @Override
+  public boolean isKnownPresent(byte[] hash, long size) {
+    return isKnownPresent(new BlobKey(hash, size));
+  }
+
+  private boolean isKnownPresent(BlobKey key) {
+    return Boolean.FALSE.equals(findMissingCache.getFinished(key));
   }
 
   private Maybe<UploadTask> maybeCreateUploadTask(

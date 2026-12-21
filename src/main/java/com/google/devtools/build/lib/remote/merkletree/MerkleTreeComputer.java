@@ -15,7 +15,6 @@ package com.google.devtools.build.lib.remote.merkletree;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
-import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Predicates.alwaysFalse;
 import static com.google.common.base.Predicates.alwaysTrue;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
@@ -95,7 +94,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -201,9 +199,7 @@ public final class MerkleTreeComputer {
     this.commandId = commandId;
     var emptyBlob = new byte[0];
     this.emptyDigest = digestUtil.compute(emptyBlob);
-    this.emptyTree =
-        new MerkleTree.Uploadable(
-            new MerkleTree.RootOnly.BlobsUploaded(emptyDigest, 0, 0), ImmutableSortedMap.of());
+    this.emptyTree = new MerkleTree.Uploadable.Builder(/* cache= */ null).build(emptyDigest, 0, 0);
   }
 
   /**
@@ -224,12 +220,10 @@ public final class MerkleTreeComputer {
     DISCARD,
 
     /**
-     * Retains all blobs in the tree that aren't contained in subtrees that have already been
-     * uploaded.
+     * Retains blobs the uploader hasn't confirmed are present in the CAS.
      *
-     * <p>Only blobs that have been uploaded to the remote cache during the lifetime of the Bazel
-     * server are omitted from this tree. This usually suffices for remote execution unless the
-     * remote cache loses entries.
+     * <p>Like reusing an uploaded subtree, this can miss a subsequent eviction. Recover by
+     * rebuilding the tree with {@link #KEEP_AND_REUPLOAD} on retry.
      */
     KEEP,
 
@@ -585,10 +579,8 @@ public final class MerkleTreeComputer {
     var blobs =
         blobPolicy == BlobPolicy.DISCARD
             ? null
-            : new TreeMap<
-                /* Digest | FileArtifactValue */ Object,
-                /* byte[] | ActionInput | DeterministicWriter */ Object>(
-                MerkleTree.Uploadable.DIGEST_AND_METADATA_COMPARATOR);
+            : new MerkleTree.Uploadable.Builder(
+                blobPolicy == BlobPolicy.KEEP ? merkleTreeUploader : null);
     byte[][] discardScratch = blobPolicy == BlobPolicy.DISCARD ? new byte[1][] : null;
     Deque<Directory.Builder> directoryStack = new ArrayDeque<>();
     directoryStack.push(Directory.newBuilder());
@@ -715,10 +707,8 @@ public final class MerkleTreeComputer {
           } else {
             var digest = DigestUtil.buildDigest(metadata.getDigest(), metadata.getSize());
             addFile(currentDirectory, name, digest, nodeProperties);
-            if (blobPolicy != BlobPolicy.DISCARD && digest.getSizeBytes() != 0) {
-              // If there is both a Digest and a FileArtifactValue key for the same content, prefer
-              // the FileArtifactValue as it is retained anyway.
-              blobs.put(metadata, fileOrSourceDirectory);
+            if (blobs != null) {
+              blobs.addFile(metadata, fileOrSourceDirectory);
             }
             inputFiles++;
             inputBytes += digest.getSizeBytes();
@@ -727,8 +717,8 @@ public final class MerkleTreeComputer {
         case VirtualActionInput virtualActionInput -> {
           var digest = digestUtil.compute(virtualActionInput);
           addFile(currentDirectory, name, digest, nodeProperties);
-          if (blobPolicy != BlobPolicy.DISCARD && digest.getSizeBytes() != 0) {
-            blobs.putIfAbsent(digest, virtualActionInput);
+          if (blobs != null) {
+            blobs.addFile(digest, virtualActionInput);
           }
           inputFiles++;
           inputBytes += digest.getSizeBytes();
@@ -752,8 +742,8 @@ public final class MerkleTreeComputer {
                   ? digestUtil.compute(inputPath, inputPath.stat())
                   : digestUtil.compute(input.getExecPath(), inputPath, inputPath.stat());
           addFile(currentDirectory, name, digest, nodeProperties);
-          if (blobPolicy != BlobPolicy.DISCARD && digest.getSizeBytes() != 0) {
-            blobs.putIfAbsent(digest, input);
+          if (blobs != null) {
+            blobs.addFile(digest, input);
           }
           inputFiles++;
           inputBytes += digest.getSizeBytes();
@@ -772,16 +762,9 @@ public final class MerkleTreeComputer {
     Digest rootDirectoryBlobDigest =
         computeDirectoryDigest(directoryStack.pop().build(), discardScratch, blobs);
     inputBytes += rootDirectoryBlobDigest.getSizeBytes();
-    if (blobPolicy == BlobPolicy.DISCARD) {
-      // Make sure that we didn't unnecessarily retain any blobs.
-      checkState(blobs == null);
-      return new MerkleTree.RootOnly.BlobsDiscarded(
-          rootDirectoryBlobDigest, inputFiles, inputBytes);
-    } else {
-      return new MerkleTree.Uploadable(
-          new MerkleTree.RootOnly.BlobsUploaded(rootDirectoryBlobDigest, inputFiles, inputBytes),
-          blobs);
-    }
+    return blobs == null
+        ? new MerkleTree.RootOnly.BlobsDiscarded(rootDirectoryBlobDigest, inputFiles, inputBytes)
+        : blobs.build(rootDirectoryBlobDigest, inputFiles, inputBytes);
   }
 
   private long unwindDirectoryStack(
@@ -789,7 +772,7 @@ public final class MerkleTreeComputer {
       String currentParentString,
       int targetLength,
       @Nullable byte[][] discardScratch,
-      @Nullable Map<Object, Object> blobs) {
+      @Nullable MerkleTree.Uploadable.Builder blobs) {
     long addedBytes = 0;
     for (int end = currentParentString.length(); end > targetLength; ) {
       Digest directoryBlobDigest =
@@ -808,14 +791,12 @@ public final class MerkleTreeComputer {
   }
 
   private Digest computeDirectoryDigest(
-      Directory directory, @Nullable byte[][] discardScratch, @Nullable Map<Object, Object> blobs) {
+      Directory directory,
+      @Nullable byte[][] discardScratch,
+      @Nullable MerkleTree.Uploadable.Builder blobs) {
     if (discardScratch == null) {
       byte[] directoryBlob = directory.toByteArray();
-      Digest digest = digestUtil.compute(directoryBlob);
-      if (digest.getSizeBytes() != 0) {
-        blobs.putIfAbsent(digest, directoryBlob);
-      }
-      return digest;
+      return blobs.addDirectory(digestUtil.hash(directoryBlob), directoryBlob);
     }
     int size = directory.getSerializedSize();
     if (size == 0) {
