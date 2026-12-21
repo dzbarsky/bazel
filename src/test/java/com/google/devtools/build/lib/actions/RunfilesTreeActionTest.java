@@ -118,12 +118,19 @@ public final class RunfilesTreeActionTest {
     data.put(extra, metadata(COUNT));
     var changed = metadata(500);
     data.put(files.get(500), changed);
-    var tree = ActionsTestUtil.createTreeArtifactWithGeneratingAction(root, name(600) + "_tree");
-    var fileset = ActionsTestUtil.createFilesetArtifact(root, "out/" + name(900) + "_fileset");
-    data.putTreeArtifact(tree, TreeArtifactValue.empty());
-    data.putFileset(fileset, FilesetOutputTree.EMPTY);
+    var trees =
+        ImmutableList.of(
+            ActionsTestUtil.createTreeArtifactWithGeneratingAction(root, name(200) + "_tree"),
+            ActionsTestUtil.createTreeArtifactWithGeneratingAction(root, name(600) + "_tree"));
+    var filesets =
+        ImmutableList.of(
+            ActionsTestUtil.createFilesetArtifact(root, "out/" + name(210) + "_fileset"),
+            ActionsTestUtil.createFilesetArtifact(root, "out/" + name(900) + "_fileset"));
+    trees.forEach(t -> data.putTreeArtifact(t, TreeArtifactValue.empty()));
+    filesets.forEach(f -> data.putFileset(f, FilesetOutputTree.EMPTY));
     var inputs = new ArrayList<>(regular);
-    inputs.addAll(List.of(fileset, tree));
+    inputs.addAll(trees);
+    inputs.addAll(filesets);
 
     var result = produce(layout, inputs.reversed(), data);
     changed.setExpirationTime(Instant.ofEpochSecond(2));
@@ -133,10 +140,10 @@ public final class RunfilesTreeActionTest {
             layout,
             ImmutableList.copyOf(regular),
             regular.stream().map(data::getInputMetadata).collect(ImmutableList.toImmutableList()),
-            ImmutableList.of(tree),
-            ImmutableList.of(TreeArtifactValue.empty()),
-            ImmutableList.of(fileset),
-            ImmutableList.of(FilesetOutputTree.EMPTY));
+            ImmutableList.copyOf(trees),
+            ImmutableList.of(TreeArtifactValue.empty(), TreeArtifactValue.empty()),
+            ImmutableList.copyOf(filesets),
+            ImmutableList.of(FilesetOutputTree.EMPTY, FilesetOutputTree.EMPTY));
     assertThat(result).isEqualTo(expected);
     assertThat(result.hashCode()).isEqualTo(expected.hashCode());
     assertThat(result.getMetadata()).isEqualTo(expected.getMetadata());
@@ -156,7 +163,12 @@ public final class RunfilesTreeActionTest {
     var values =
         files.stream().map(original::getInputMetadata).collect(ImmutableList.toImmutableList());
     var candidate = new RunfilesFiles(files, values);
-    var parts = requireNonNull(RunfilesInputOrder.using(candidate, files.reverse()));
+    // Both paths sort inside the first regular-file block.
+    var tree = ActionsTestUtil.createTreeArtifactWithGeneratingAction(root, name(11) + "_tree");
+    var fileset = ActionsTestUtil.createFilesetArtifact(root, "out/" + name(25) + "_fileset");
+    var inputs =
+        ImmutableList.<Artifact>builder().addAll(files.reverse()).add(fileset, tree).build();
+    var parts = requireNonNull(RunfilesInputOrder.using(candidate, inputs));
     var block = requireNonNull(candidate.split()).getFirst();
     assertThat(parts.getFirst()).isSameInstanceAs(block);
     assertThat(RunfilesTreeAction.withCurrentMetadata(block, original)).isSameInstanceAs(block);

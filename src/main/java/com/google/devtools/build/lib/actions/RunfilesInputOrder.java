@@ -27,7 +27,13 @@ import java.util.Collections;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import javax.annotation.Nullable;
 
-/** Reuses the known exec-path order of inputs shared with a recently built runfiles tree. */
+/**
+ * Reuses the known exec-path order of inputs shared with a recently built runfiles tree.
+ *
+ * <p>Regular files, tree artifacts and Filesets each appear in stable exec-path order. Their order
+ * relative to one another is immaterial because RunfilesArtifactValue stores and fingerprints each
+ * list separately.
+ */
 record RunfilesInputOrder(ImmutableList<SortedInputs> parts, @Nullable Sample remember) {
   private static final int MIN_INPUTS = 1024;
   private static final AtomicReferenceArray<Hint> hints = new AtomicReferenceArray<>(4096);
@@ -132,8 +138,14 @@ record RunfilesInputOrder(ImmutableList<SortedInputs> parts, @Nullable Sample re
     }
     var selected = new BitSet(hint.size);
     var substitutions = new BitSet();
+    var treesAndFilesets = new ArrayList<Artifact>();
     var extra = new ArrayList<Artifact>();
     for (var file : inputs) {
+      if (file.isTreeArtifact() || file.isFileset()) {
+        // An interleaved tree or Fileset needn't split a shared block of regular files.
+        treesAndFilesets.add(file);
+        continue;
+      }
       int rank = ranks.applyAsInt(file);
       if (rank >= 0) {
         if (file == blocks.get(rank / BLOCK_SIZE).files().get(rank % BLOCK_SIZE)) {
@@ -144,7 +156,8 @@ record RunfilesInputOrder(ImmutableList<SortedInputs> parts, @Nullable Sample re
       }
       extra.add(file);
     }
-    if (extra.size() > inputs.size() / 2 || selected.intersects(substitutions)) {
+    int regularFiles = inputs.size() - treesAndFilesets.size();
+    if (extra.size() > regularFiles / 2 || selected.intersects(substitutions)) {
       // A substitution alone is fine. If both instances appear, a stable sort has to order
       // their occurrences too.
       return null;
@@ -181,6 +194,7 @@ record RunfilesInputOrder(ImmutableList<SortedInputs> parts, @Nullable Sample re
     }
     gap.addAll(extra.subList(next, extra.size()));
     emit(parts, gap);
+    emit(parts, treesAndFilesets);
     return parts.build();
   }
 
