@@ -693,8 +693,8 @@ public sealed class StarlarkFunction implements StarlarkCallable {
     }
   }
 
-  // Only the interpreter can supply a fresh locals array. Public callers
-  // retain ownership of their argument arrays and use the regular binder.
+  // Direct calls fill a thread-owned locals array. The callee can mutate it
+  // without changing the caller's arguments.
   @Nullable
   Object[] tryDirectLocals(StarlarkThread thread, int positionalCount, int supplied) {
     int count = getNumNonResidualParameters();

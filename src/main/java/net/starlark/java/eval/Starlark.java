@@ -35,6 +35,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.RandomAccess;
 import java.util.Set;
 import java.util.TreeSet;
 import javax.annotation.Nullable;
@@ -1009,6 +1010,18 @@ public final class Starlark {
       StarlarkThread thread, Object fn, List<Object> args, Map<String, Object> kwargs)
       throws EvalException, InterruptedException {
     StarlarkCallable callable = getStarlarkCallable(thread, fn);
+    if (callable instanceof StarlarkFunction function
+        && kwargs.isEmpty()
+        && args instanceof RandomAccess) {
+      int size = args.size();
+      Object[] locals = function.tryDirectLocals(thread, size, size);
+      if (locals != null) {
+        for (int i = 0; i < size; ++i) {
+          locals[i] = args.get(i);
+        }
+        return invokePositional(thread, function, locals, true, -1);
+      }
+    }
     StarlarkCallable.ArgumentProcessor argumentProcessor =
         requestArgumentProcessor(thread, callable);
     for (Object arg : args) {

@@ -122,6 +122,19 @@ public final class StarlarkThreadTest {
   }
 
   @Test
+  public void callsFromJava_preserveCapturedArgumentsAcrossFrameReuse() throws Exception {
+    ev.exec("def capture(value, suffix='!'):", "    return lambda: value + suffix");
+    StarlarkThread thread = ev.getStarlarkThread();
+    Object capture = ev.lookup("capture");
+
+    Object first = Starlark.call(thread, capture, List.of("a"), ImmutableMap.of());
+    Object second = Starlark.call(thread, capture, List.of("b", "?"), ImmutableMap.of());
+
+    assertThat(Starlark.call(thread, first, List.of(), ImmutableMap.of())).isEqualTo("a!");
+    assertThat(Starlark.call(thread, second, List.of(), ImmutableMap.of())).isEqualTo("b?");
+  }
+
+  @Test
   public void testReusedFrameHasFreshErrorLocation() throws Exception {
     Module module = Module.create();
     try (Mutability mu = Mutability.create("test")) {
