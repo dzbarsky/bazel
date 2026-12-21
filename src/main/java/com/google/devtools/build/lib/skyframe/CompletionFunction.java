@@ -60,6 +60,7 @@ import com.google.devtools.build.lib.skyframe.ArtifactFunction.MissingArtifactVa
 import com.google.devtools.build.lib.skyframe.ArtifactFunction.SourceArtifactException;
 import com.google.devtools.build.lib.skyframe.ArtifactNestedSetFunction.ArtifactNestedSetEvalException;
 import com.google.devtools.build.lib.skyframe.MetadataConsumerForMetrics.FilesMetricConsumer;
+import com.google.devtools.build.lib.skyframe.MetadataConsumerForMetrics.SourceBatchMetrics;
 import com.google.devtools.build.lib.skyframe.rewinding.ActionRewindException;
 import com.google.devtools.build.lib.skyframe.rewinding.ActionRewindStrategy;
 import com.google.devtools.build.lib.skyframe.rewinding.ActionRewindStrategy.RewindPlanResult;
@@ -195,11 +196,16 @@ public final class CompletionFunction<
     ActionExecutionException worstActionExecutionException = null;
     NestedSetBuilder<Cause> rootCausesBuilder = NestedSetBuilder.stableOrder();
     var builtIndices = new BitSet(allArtifacts.size());
-    // Don't double-count files due to Skyframe restarts.
-    FilesMetricConsumer currentConsumer = new FilesMetricConsumer();
     for (int i = 0; i < allArtifacts.size(); i++) {
       Artifact input = allArtifacts.get(i);
       try {
+        boolean omit = sources != null && sources.omit(input);
+        boolean counted = deps.countedSource(input);
+        if (omit && counted) {
+          // All sources in the partition succeeded and contributed to the metrics.
+          builtIndices.set(i);
+          continue;
+        }
         SkyValue artifactValue = deps.getValue(input);
         if (artifactValue == null) {
           continue;
@@ -214,11 +220,15 @@ public final class CompletionFunction<
               key);
         } else {
           builtIndices.set(i);
-          if (sources != null && sources.omit(input)) {
-            currentConsumer.accumulate((FileArtifactValue) artifactValue);
+          if (omit) {
+            deps.metrics().accumulate((FileArtifactValue) artifactValue);
             continue;
           }
-          ActionInputMapHelper.addToMap(inputMap, input, artifactValue, currentConsumer);
+          ActionInputMapHelper.addToMap(
+              inputMap,
+              input,
+              artifactValue,
+              counted ? MetadataConsumerForMetrics.NO_OP : deps.metrics());
           if (!allArtifactsAreImportant && importantArtifacts.contains(input)) {
             // Calling #addToMap a second time with `input` and `artifactValue` will perform no-op
             // updates to the secondary collections passed in (eg. treeArtifacts, expandedFilesets).
@@ -344,7 +354,7 @@ public final class CompletionFunction<
     Postable event = completor.createSucceeded(key, value, ctx, artifactsToBuild, env);
     checkStored(event, key);
     env.getListener().post(event);
-    topLevelArtifactsMetric.mergeIn(currentConsumer);
+    topLevelArtifactsMetric.mergeIn(deps.metrics());
 
     return completor.getResult();
   }
@@ -425,6 +435,9 @@ public final class CompletionFunction<
     }
     var keys = Iterables.concat(sources, producers.build());
     var lookup = env.getValuesAndExceptions(keys);
+    // Each source occurs in one batch or as a singleton. Discard these totals if we fall
+    // back to reporting errors per artifact or have to restart.
+    var metrics = new FilesMetricConsumer();
     boolean pendingBatch = false;
     for (SkyKey key : keys) {
       try {
@@ -438,7 +451,13 @@ public final class CompletionFunction<
             || value == ArtifactNestedSetValue.SOME_MISSING) {
           return OutputDeps.requestDirectly(artifacts, env);
         }
-        pendingBatch |= value == null && key instanceof ArtifactNestedSetKey;
+        if (value == null) {
+          pendingBatch |= key instanceof ArtifactNestedSetKey;
+        } else if (value instanceof SourceBatchMetrics batch) {
+          metrics.mergeIn(batch);
+        } else if (key instanceof Artifact.SourceArtifact) {
+          metrics.accumulate((FileArtifactValue) value);
+        }
       } catch (ActionExecutionException
           | SourceArtifactException
           | ArtifactNestedSetEvalException e) {
@@ -452,7 +471,7 @@ public final class CompletionFunction<
       // under --nokeep_going, even if the batch containing the source has never been evaluated.
       return OutputDeps.requestDirectly(artifacts, env);
     }
-    return env.valuesMissing() ? null : new OutputDeps(lookup, sourceEvaluator);
+    return env.valuesMissing() ? null : new OutputDeps(lookup, sourceEvaluator, metrics);
   }
 
   private static boolean hasKnownSourceError(
@@ -472,10 +491,18 @@ public final class CompletionFunction<
     return false;
   }
 
-  private record OutputDeps(SkyframeLookupResult lookup, @Nullable MemoizingEvaluator sources) {
+  private record OutputDeps(
+      SkyframeLookupResult lookup,
+      @Nullable MemoizingEvaluator sources,
+      FilesMetricConsumer metrics) {
+    boolean countedSource(Artifact artifact) {
+      return sources != null && artifact.isSourceArtifact();
+    }
+
     static OutputDeps requestDirectly(ImmutableList<Artifact> artifacts, Environment env)
         throws InterruptedException {
-      return new OutputDeps(env.getValuesAndExceptions(Artifact.keys(artifacts)), null);
+      return new OutputDeps(
+          env.getValuesAndExceptions(Artifact.keys(artifacts)), null, new FilesMetricConsumer());
     }
 
     @Nullable

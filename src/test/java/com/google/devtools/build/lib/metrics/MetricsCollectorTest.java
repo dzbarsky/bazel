@@ -145,6 +145,40 @@ public class MetricsCollectorTest extends BuildIntegrationTestCase {
   }
 
   @Test
+  public void topLevelArtifactsCountSharedAndHiddenSourcesOnce() throws Exception {
+    write(
+        "mix/BUILD",
+        """
+        filegroup(name = "public", srcs = glob(["a/*"]))
+        filegroup(name = "private", srcs = glob(["b/*"]) + ["dir"])
+        genrule(name = "generate", outs = ["out"], cmd = "printf x > $@")
+        filegroup(
+            name = "root",
+            srcs = [":public", ":generate", "single"],
+            data = [":public", ":private"],
+        )
+        """);
+    long bytes = 1 + write("mix/single", "single").getFileSize();
+    for (int i = 0; i < 64; i++) {
+      bytes += write("mix/a/" + i, "public").getFileSize();
+      bytes += write("mix/b/" + i, "hidden").getFileSize();
+    }
+    write("mix/dir/sub", "excluded from file metrics");
+
+    for (String content : ImmutableList.of("first", "longer value")) {
+      long changed = write("mix/b/changed", content).getFileSize();
+      buildTarget("//mix:root");
+      var metrics = buildMetricsEventListener.event.getBuildMetrics().getArtifactMetrics();
+      assertThat(metrics.getTopLevelArtifacts())
+          .isEqualTo(
+              ArtifactMetrics.FilesMetric.newBuilder()
+                  .setSizeInBytes(bytes + changed)
+                  .setCount(131)
+                  .build());
+    }
+  }
+
+  @Test
   public void testActionsCreated() throws Exception {
     buildTarget("//foo:foo");
     BuildMetrics buildMetrics = buildMetricsEventListener.event.getBuildMetrics();

@@ -217,7 +217,7 @@ public final class TargetCompleteEventTest extends BuildIntegrationTestCase {
         "--build_event_binary_file=" + bep.getAbsolutePath(),
         "--bes_upload_mode=WAIT_FOR_UPLOAD_COMPLETE");
 
-    for (String contents : ImmutableList.of("initial", "updated file")) {
+    for (String contents : ImmutableList.of("initial", "updated file", "another file")) {
       write("foo/data/0", contents);
       buildTarget("//foo:root");
       afterBuildCommand();

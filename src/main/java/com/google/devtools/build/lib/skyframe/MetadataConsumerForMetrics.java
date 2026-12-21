@@ -18,6 +18,7 @@ import com.google.devtools.build.lib.actions.FileStateType;
 import com.google.devtools.build.lib.actions.FilesetOutputTree;
 import com.google.devtools.build.lib.buildeventstream.BuildEventStreamProtos.BuildMetrics.ArtifactMetrics;
 import com.google.devtools.build.lib.concurrent.ThreadSafety;
+import com.google.devtools.build.skyframe.NotComparableSkyValue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -35,6 +36,12 @@ public interface MetadataConsumerForMetrics {
         @Override
         public void accumulate(FilesetOutputTree filesetOutput) {}
       };
+
+  /**
+   * A successful source batch's contribution to the top-level artifact metrics. Equal totals don't
+   * imply equal files, so they cannot justify Skyframe change pruning.
+   */
+  record SourceBatchMetrics(long sizeInBytes, int count) implements NotComparableSkyValue {}
 
   void accumulate(FileArtifactValue metadata);
 
@@ -79,6 +86,15 @@ public interface MetadataConsumerForMetrics {
     public void mergeIn(FilesMetricConsumer otherConsumer) {
       this.size.addAndGet(otherConsumer.size.get());
       this.count.addAndGet(otherConsumer.count.get());
+    }
+
+    SourceBatchMetrics sourceBatchMetrics() {
+      return new SourceBatchMetrics(size.get(), count.get());
+    }
+
+    void mergeIn(SourceBatchMetrics metrics) {
+      size.addAndGet(metrics.sizeInBytes());
+      count.addAndGet(metrics.count());
     }
 
     ArtifactMetrics.FilesMetric toFilesMetricAndReset() {

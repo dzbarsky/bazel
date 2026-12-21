@@ -93,6 +93,11 @@ public sealed class ArtifactNestedSetKey implements ExecutionPhaseSkyKey {
     }
   }
 
+  /** True for flat, source-only batches created by {@link SourceArtifactBatches}. */
+  public final boolean isSourceBatch() {
+    return this instanceof SourceBatch;
+  }
+
   @Override
   public boolean canBeDeletedWhenUnreferenced() {
     return true;

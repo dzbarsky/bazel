@@ -15,11 +15,13 @@ package com.google.devtools.build.lib.skyframe;
 
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.actions.ActionExecutionException;
+import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.collect.nestedset.ArtifactNestedSetKey;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.skyframe.ArtifactFunction.MissingArtifactValue;
 import com.google.devtools.build.lib.skyframe.ArtifactFunction.SourceArtifactException;
+import com.google.devtools.build.lib.skyframe.MetadataConsumerForMetrics.FilesMetricConsumer;
 import com.google.devtools.build.lib.util.Pair;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyFunctionException;
@@ -31,6 +33,9 @@ import javax.annotation.Nullable;
 
 /**
  * A builder of values for {@link ArtifactNestedSetKey}.
+ *
+ * <p>Successful source batches report their total bytes and file count. This lets each target
+ * completion count the batch without looking up each file's metadata again.
  *
  * <p>When an Action is executed with ActionExecutionFunction, the actions's input {@code
  * NestedSet<Artifact>} could be evaluated as an {@link ArtifactNestedSetKey}[1].
@@ -69,6 +74,9 @@ final class ArtifactNestedSetFunction implements SkyFunction {
     boolean catastrophic = false;
     ArtifactNestedSetValue result = ArtifactNestedSetValue.ALL_PRESENT;
 
+    FilesMetricConsumer sources =
+        artifactNestedSetKey.isSourceBatch() ? new FilesMetricConsumer() : null;
+
     // Throw a SkyFunctionException when a dep evaluation results in an exception.
     for (SkyKey key : depKeys) {
       try {
@@ -92,6 +100,8 @@ final class ArtifactNestedSetFunction implements SkyFunction {
 
         if (value instanceof MissingArtifactValue) {
           result = ArtifactNestedSetValue.SOME_MISSING;
+        } else if (sources != null) {
+          sources.accumulate((FileArtifactValue) value);
         }
       } catch (SourceArtifactException e) {
         // SourceArtifactException is never catastrophic.
@@ -122,6 +132,9 @@ final class ArtifactNestedSetFunction implements SkyFunction {
     // This should only happen when all error handling is done.
     if (env.valuesMissing()) {
       return null;
+    }
+    if (sources != null && result == ArtifactNestedSetValue.ALL_PRESENT) {
+      return sources.sourceBatchMetrics();
     }
     return result;
   }
