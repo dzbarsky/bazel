@@ -64,4 +64,10 @@ final class ConcurrentArtifactPathTrie {
     var floorPath = paths.floor(execPath);
     return floorPath != null && execPath.startsWith(floorPath);
   }
+
+  /** Returns whether the trie contains a path equal to or below the given directory. */
+  boolean hasPathWithin(PathFragment directory) {
+    var first = paths.ceiling(directory);
+    return first != null && first.startsWith(directory);
+  }
 }

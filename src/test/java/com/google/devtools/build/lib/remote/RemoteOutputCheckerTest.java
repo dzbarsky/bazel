@@ -404,6 +404,39 @@ public class RemoteOutputCheckerTest {
   }
 
   @Test
+  public void getTreeChildrenToDownload_checksForNewRequestsUnderTree() throws Exception {
+    var previous = new RemoteOutputChecker("test", RemoteOutputsMode.MINIMAL, ImmutableList.of());
+    var checker =
+        new RemoteOutputChecker(
+            "test",
+            RemoteOutputsMode.MINIMAL,
+            ImmutableList.of(),
+            previous,
+            /* downloadCachedTestLogs= */ false,
+            /* downloadCachedTestXml= */ true);
+    var tree = ActionsTestUtil.createTreeArtifactWithGeneratingAction(execRoot, "reports");
+    var xml = TreeFileArtifact.createTreeOutput(tree, "shard/test.xml");
+    var data = TreeFileArtifact.createTreeOutput(tree, "data");
+    var treeValue =
+        TreeArtifactValue.newBuilder(tree)
+            .putChild(xml, REMOTE_METADATA)
+            .putChild(data, REMOTE_METADATA)
+            .build();
+
+    checker.addOutputToDownload(ActionsTestUtil.createArtifact(execRoot, "reports-old/data"));
+    assertThat(checker.getTreeChildrenToDownload(tree.getExecPath(), treeValue)).isEmpty();
+
+    checker.addTestOutput(ActionsTestUtil.createArtifact(execRoot, "reports/shard/test.xml"));
+    assertThat(checker.getTreeChildrenToDownload(tree.getExecPath(), treeValue))
+        .containsExactly(xml);
+
+    var explicit = new RemoteOutputChecker("test", RemoteOutputsMode.MINIMAL, ImmutableList.of());
+    explicit.addOutputToDownload(ActionsTestUtil.createArtifact(execRoot, "reports/data"));
+    assertThat(explicit.getTreeChildrenToDownload(tree.getExecPath(), treeValue))
+        .containsExactly(data);
+  }
+
+  @Test
   public void getTreeChildrenToDownload_pathsRequestedOrSkippedLater_honored() throws Exception {
     var checker = createCheckerWithRegex(".*\\.txt");
     var tree = ActionsTestUtil.createTreeArtifactWithGeneratingAction(execRoot, "foo/tree");
