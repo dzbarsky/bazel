@@ -1119,6 +1119,21 @@ public class QueryIntegrationTest extends BuildIntegrationTestCase {
   }
 
   @Test
+  public void queryLimitsFilesystemCheckerThreads() throws Exception {
+    var workers = ConcurrentHashMap.<Thread>newKeySet();
+    // Watch enough BUILD files to span multiple batches of filesystem checks.
+    for (int i = 0; i < 100; i++) {
+      Path build = write("pkgs/p" + i + "/BUILD", "filegroup(name = 'lib')");
+      fs.watchedPaths.put(build.asFragment(), () -> workers.add(Thread.currentThread()));
+    }
+    runQuery("//pkgs/...");
+
+    workers.clear();
+    runQuery("//pkgs/...", "--experimental_fsvc_threads=1");
+    assertThat(workers).hasSize(1);
+  }
+
+  @Test
   public void skyQueryStatExtensionPackage() throws Exception {
     write("foo/BUILD", "load('//foo/bar:bar.bzl', 'sym')");
     write("foo/bar/bar.bzl", "sym = 0");
@@ -1419,9 +1434,10 @@ public class QueryIntegrationTest extends BuildIntegrationTestCase {
         Iterables.getOnlyElement(xpathSelect(xml, String.format("/query/*[@name='%s']", ruleName)));
   }
 
-  private void runQuery(String query) throws Exception {
+  private void runQuery(String query, String... flags) throws Exception {
     runtimeWrapper.resetOptions();
     setupOptions();
+    runtimeWrapper.addOptions(flags);
     runtimeWrapper.addOptions(query);
     runtimeWrapper.newCommand(QueryCommand.class);
     runtimeWrapper.executeCustomCommand();
