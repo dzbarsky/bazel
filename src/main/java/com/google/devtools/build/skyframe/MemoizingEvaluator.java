@@ -161,12 +161,13 @@ public interface MemoizingEvaluator {
   boolean isRewinding(SkyKey key);
 
   /**
-   * Queues invalidation of direct parents that may still reflect the value before a rewind.
+   * Schedules direct consumers of regenerated values for reevaluation and tracks rewinds for the
+   * new build.
    *
-   * <p>Call between builds, once done functions are free to execute again. Pass all keys
-   * rewound since the previous call. Change pruning applies above their direct parents.
+   * <p>Call at the start of a build, once functions are free to execute again. As in ordinary
+   * invalidation, change pruning applies above the direct consumers.
    */
-  void invalidateParentsOfRewoundKeys(Iterable<SkyKey> rewoundKeys);
+  void syncRewoundNodes();
 
   /**
    * Returns an error if and only if an earlier call to {@link #evaluate} created it; null

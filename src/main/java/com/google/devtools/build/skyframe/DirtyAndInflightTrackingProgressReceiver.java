@@ -36,6 +36,8 @@ public class DirtyAndInflightTrackingProgressReceiver implements InflightTrackin
   private Set<SkyKey> dirtyKeys = Sets.newConcurrentHashSet();
   private Set<SkyKey> inflightKeys = Sets.newConcurrentHashSet();
   private Set<SkyKey> unsuccessfullyRewoundKeys = Sets.newConcurrentHashSet();
+  // Null for clients that don't use MemoizingEvaluator.syncRewoundNodes().
+  @Nullable private Set<SkyKey> rewoundDuringBuild;
   private Set<SkyKey> orphanCandidates = Sets.newConcurrentHashSet();
 
   // Nodes that were dirtied because one of their transitive dependencies changed
@@ -251,9 +253,18 @@ public class DirtyAndInflightTrackingProgressReceiver implements InflightTrackin
     return keys;
   }
 
+  final Set<SkyKey> startRecordingRewinds() {
+    var previous = rewoundDuringBuild;
+    rewoundDuringBuild = Sets.newConcurrentHashSet();
+    return previous == null ? ImmutableSet.of() : previous;
+  }
+
   private void addToDirtySet(SkyKey skyKey, DirtyType dirtyType) {
     if (dirtyType == DirtyType.REWIND) {
       unsuccessfullyRewoundKeys.add(skyKey);
+      if (rewoundDuringBuild != null) {
+        rewoundDuringBuild.add(skyKey);
+      }
     } else {
       dirtyKeys.add(skyKey);
     }

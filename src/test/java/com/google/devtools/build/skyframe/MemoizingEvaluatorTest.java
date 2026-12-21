@@ -3274,6 +3274,7 @@ public abstract class MemoizingEvaluatorTest {
           return value;
         });
 
+    tester.getEvaluator().syncRewoundNodes();
     var initial = tester.eval(/* keepGoing= */ false, top, second);
     assertThatEvaluationResult(initial).hasEntryThat(top).isEqualTo(intermediate);
     assertThatEvaluationResult(initial).hasEntryThat(second).isEqualTo(original);
@@ -3281,7 +3282,7 @@ public abstract class MemoizingEvaluatorTest {
 
     // Other phases of the same build can evaluate further roots before the next build starts.
     tester.eval(/* keepGoing= */ false, new SkyKey[0]);
-    tester.getEvaluator().invalidateParentsOfRewoundKeys(ImmutableSet.of(dep));
+    tester.getEvaluator().syncRewoundNodes();
     var next = tester.eval(/* keepGoing= */ false, top);
     assertThatEvaluationResult(next).hasEntryThat(top).isEqualTo(original);
     if (!valueChanges) {

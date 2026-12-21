@@ -147,8 +147,6 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
   private boolean lastCommandKeptState = false;
   private boolean needGcAfterResettingEvaluator = false;
 
-  private Set<SkyKey> rewoundKeys = Sets.newConcurrentHashSet();
-
   private final AtomicInteger outputDirtyFiles = new AtomicInteger();
   private final ArrayBlockingQueue<String> outputDirtyFilesExecPathSample =
       new ArrayBlockingQueue<>(MODIFIED_OUTPUT_PATHS_SAMPLE_SIZE);
@@ -214,7 +212,6 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
 
   @Override
   public void resetEvaluator() {
-    rewoundKeys = Sets.newConcurrentHashSet();
     super.resetEvaluator();
     diffAwarenessManager.reset();
   }
@@ -250,14 +247,11 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
     return new SequencedSkyframeProgressReceiver();
   }
 
-  /** A {@link SkyframeProgressReceiver} tracks dirty {@link FileKey}s and rewound nodes. */
+  /** A {@link SkyframeProgressReceiver} tracks dirty {@link FileKey}s. */
   protected class SequencedSkyframeProgressReceiver extends SkyframeProgressReceiver {
     @Override
     public void dirtied(SkyKey skyKey, DirtyType dirtyType) {
       super.dirtied(skyKey, dirtyType);
-      if (dirtyType == DirtyType.REWIND && trackIncrementalState) {
-        rewoundKeys.add(skyKey);
-      }
       if (skyKey instanceof FileKey) {
         SkyframeIncrementalBuildMonitor monitor = incrementalBuildMonitor;
         if (monitor != null) {
@@ -338,8 +332,7 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
     }
     // Evaluations within one command share action execution state. Wait until the next
     // command before asking completed actions to reevaluate.
-    memoizingEvaluator.invalidateParentsOfRewoundKeys(rewoundKeys);
-    rewoundKeys = Sets.newConcurrentHashSet();
+    memoizingEvaluator.syncRewoundNodes();
     super.sync(
         eventHandler,
         packageLocator,

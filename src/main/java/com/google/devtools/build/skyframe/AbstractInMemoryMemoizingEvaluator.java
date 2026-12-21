@@ -603,12 +603,12 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
   }
 
   @Override
-  public final void invalidateParentsOfRewoundKeys(Iterable<SkyKey> rewound) {
+  public final void syncRewoundNodes() {
     checkState(!evaluating.get());
     if (!keepEdges) {
       return;
     }
-    for (SkyKey key : rewound) {
+    for (SkyKey key : progressReceiver.startRecordingRewinds()) {
       if (valuesToDelete.contains(key)) {
         continue;
       }

@@ -477,7 +477,6 @@ public abstract class InvalidatingNodeVisitor<GraphT extends QueryableGraph> {
       ArrayList<SkyKey> keysToGet = new ArrayList<>(keys.size());
       for (SkyKey key : keys) {
         if (setToCheck.add(key)) {
-
           keysToGet.add(key);
         }
       }
