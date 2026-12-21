@@ -371,7 +371,7 @@ public final class CompletionFunction<
     }
     var keys = Iterables.concat(sources, producers.build());
     var lookup = env.getValuesAndExceptions(keys);
-    boolean pendingBatch = false;
+    SourceErrorCheck errors = null;
     for (SkyKey key : keys) {
       try {
         SkyValue value =
@@ -384,7 +384,17 @@ public final class CompletionFunction<
             || value == ArtifactNestedSetValue.SOME_MISSING) {
           return OutputDeps.requestDirectly(artifacts, env);
         }
-        pendingBatch |= value == null && key instanceof ArtifactNestedSetKey;
+        if (value == null && key instanceof ArtifactNestedSetKey batch) {
+          if (errors == null) {
+            errors = new SourceErrorCheck(evaluator.get());
+          }
+          batch.applyToDirectArtifacts(errors);
+          if (errors.found) {
+            // Report a known error before Skyframe schedules pending producers under
+            // --nokeep_going, even if this batch has never been evaluated.
+            return OutputDeps.requestDirectly(artifacts, env);
+          }
+        }
       } catch (ActionExecutionException
           | SourceArtifactException
           | ArtifactNestedSetEvalException e) {
@@ -392,30 +402,28 @@ public final class CompletionFunction<
         return OutputDeps.requestDirectly(artifacts, env);
       }
     }
-    MemoizingEvaluator sourceEvaluator = evaluator.get();
-    if (pendingBatch && hasKnownSourceError(artifacts, sourceEvaluator)) {
-      // A direct request reports the error before Skyframe schedules any pending producers
-      // under --nokeep_going, even if the batch containing the source has never been evaluated.
-      return OutputDeps.requestDirectly(artifacts, env);
-    }
-    return env.valuesMissing() ? null : new OutputDeps(lookup, sourceEvaluator);
+    return env.valuesMissing() ? null : new OutputDeps(lookup, evaluator.get());
   }
 
-  private static boolean hasKnownSourceError(
-      ImmutableList<Artifact> artifacts, MemoizingEvaluator evaluator) throws InterruptedException {
-    for (Artifact artifact : artifacts) {
-      if (!artifact.isSourceArtifact()) {
-        continue;
+  private static final class SourceErrorCheck implements ArtifactNestedSetKey.DirectArtifactConsumer {
+    private final MemoizingEvaluator evaluator;
+    private boolean found;
+
+    private SourceErrorCheck(MemoizingEvaluator evaluator) {
+      this.evaluator = evaluator;
+    }
+
+    @Override
+    public void accept(Artifact artifact) throws InterruptedException {
+      if (found) {
+        return;
       }
       NodeEntry entry = evaluator.getExistingEntryAtCurrentlyEvaluatingVersion(artifact);
       if (entry != null && entry.isDone()) {
         SkyValue value = entry.getValue();
-        if (value == null || value instanceof MissingArtifactValue) {
-          return true;
-        }
+        found = value == null || value instanceof MissingArtifactValue;
       }
     }
-    return false;
   }
 
   private record OutputDeps(SkyframeLookupResult lookup, @Nullable MemoizingEvaluator sources) {
