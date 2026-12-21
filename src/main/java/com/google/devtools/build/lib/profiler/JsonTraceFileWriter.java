@@ -322,8 +322,12 @@ class JsonTraceFileWriter implements Runnable {
             if (shouldSlim
                 && data instanceof TaskData taskData
                 && isCandidateForMerging((TaskData) data)) {
-              eventsPerThread.putIfAbsent(taskData.threadId, new MergedEvent());
-              TaskData mergedTaskData = eventsPerThread.get(taskData.threadId).maybeMerge(taskData);
+              MergedEvent event = eventsPerThread.get(taskData.threadId);
+              if (event == null) {
+                event = new MergedEvent();
+                eventsPerThread.put(taskData.threadId, event);
+              }
+              TaskData mergedTaskData = event.maybeMerge(taskData);
               if (mergedTaskData != null) {
                 mergedTaskData.writeTraceData(writer, profileStartTimeNanos);
               }
