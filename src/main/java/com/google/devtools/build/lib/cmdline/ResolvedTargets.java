@@ -122,6 +122,20 @@ public final class ResolvedTargets<T> {
       return this;
     }
 
+    /** Records exclusions only for selected targets, in their original selection order. */
+    public void filterOut(ImmutableSet<T> excluded) {
+      if (excluded.size() > 1) {
+        // The selection and the exclusion can list the same targets in different orders.
+        filter(target -> !excluded.contains(target));
+        return;
+      }
+      for (T target : excluded) {
+        if (targets.remove(target)) {
+          filteredTargets.add(target);
+        }
+      }
+    }
+
     public void remove(T target) {
       targets.remove(target);
       filteredTargets.add(target);
