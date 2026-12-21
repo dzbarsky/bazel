@@ -22,6 +22,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.hash.HashFunction;
 import com.google.common.io.CountingOutputStream;
 import com.google.devtools.build.lib.analysis.config.CoreOptions;
+import com.google.devtools.build.lib.buildtool.FsvcThreadsOption;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.packages.LabelPrinter;
@@ -80,6 +81,7 @@ import javax.annotation.Nullable;
     buildPhase = LOADS,
     options = {
       CoreOptions.class, // for --action_env, which affects the repo env
+      FsvcThreadsOption.class,
       PackageOptions.class,
       QueryOptions.class,
       KeepGoingOption.class,
