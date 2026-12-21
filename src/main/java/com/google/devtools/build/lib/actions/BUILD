@@ -704,6 +704,7 @@ java_library(
     name = "runfiles_metadata",
     srcs = [
         "RunfilesArtifactValue.java",
+        "RunfilesFileIndex.java",
         "RunfilesFiles.java",
     ],
     deps = [

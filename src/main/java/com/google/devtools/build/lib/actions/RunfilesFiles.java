@@ -18,10 +18,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.devtools.build.lib.actions.RunfilesArtifactValue.RunfilesConsumer;
-import com.google.devtools.build.lib.vfs.PathFragment;
 import java.lang.ref.WeakReference;
-import java.util.function.Function;
-import java.util.function.ToIntFunction;
 import javax.annotation.Nullable;
 
 /** The regular files of a runfiles tree, in order. Each block is independently collectible. */
@@ -50,39 +47,20 @@ final class RunfilesFiles {
   // Readers take a snapshot so serialization can replace this list with a single flat block.
   private volatile ImmutableList<Block> blocks;
 
-  /** Read-only view of regular files indexed by exec path. */
-  interface FileIndex {
-    @Nullable
-    ActionInput getInput(PathFragment path);
-
-    @Nullable
-    FileArtifactValue getMetadata(PathFragment path);
-
-    int sizeForDebugging();
-
-    /**
-     * If all files have distinct paths, returns a lookup from exec path to position in the original
-     * file list. A lookup returns -1 when a path is absent.
-     */
-    @Nullable
-    ToIntFunction<Artifact> positionsIfUnique(int fileCount);
-  }
-
   /**
-   * Returns the lookup shared by current consumers. The factory must publish an immutable view. A
-   * weak reference lets its storage be collected when the last action finishes, even while Skyframe
-   * retains this value.
+   * Returns the lookup shared by current consumers. A weak reference lets its storage be collected
+   * when the last action finishes, even while Skyframe retains this value.
    */
-  synchronized FileIndex fileIndex(Function<RunfilesFiles, FileIndex> create) {
-    FileIndex index = fileIndex == null ? null : fileIndex.get();
+  synchronized RunfilesFileIndex fileIndex() {
+    RunfilesFileIndex index = fileIndex == null ? null : fileIndex.get();
     if (index == null) {
-      index = create.apply(this);
+      index = new RunfilesFileIndex(blocks, size);
       fileIndex = new WeakReference<>(index);
     }
     return index;
   }
 
-  @Nullable private WeakReference<FileIndex> fileIndex;
+  @Nullable private WeakReference<RunfilesFileIndex> fileIndex;
   private boolean serialized;
   final int size;
 

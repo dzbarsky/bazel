@@ -20,11 +20,9 @@ import com.google.common.base.MoreObjects;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.devtools.build.lib.actions.FileArtifactValue.ConstantMetadataValue;
-import com.google.devtools.build.lib.actions.RunfilesFiles.FileIndex;
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
 import com.google.devtools.build.lib.util.Fingerprint;
-import java.util.function.Function;
 
 /**
  * The artifacts behind a runfiles tree.
@@ -155,8 +153,8 @@ public final class RunfilesArtifactValue implements RichArtifactData {
     return Iterables.concat(files.files(), trees, filesets);
   }
 
-  FileIndex fileIndex(Function<RunfilesFiles, FileIndex> create) {
-    return files.fileIndex(create);
+  RunfilesFileIndex fileIndex() {
+    return files.fileIndex();
   }
 
   int fileCount() {

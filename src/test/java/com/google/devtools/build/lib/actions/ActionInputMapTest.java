@@ -73,6 +73,41 @@ public final class ActionInputMapTest {
   }
 
   @Test
+  public void sharedIndex_preservesLookupAndRankAcrossBlockBoundaries() {
+    var files = ImmutableList.<Artifact>builder();
+    var values = ImmutableList.<FileArtifactValue>builder();
+    for (int i = 0; i < 107; i++) {
+      // AaAa, AaBB and BBBB are distinct paths with the same hash.
+      String name = i == 1 ? "AaAa" : i == 100 ? "AaBB" : "file" + i;
+      files.add(ActionsTestUtil.createArtifact(artifactRoot, name));
+      values.add(TestMetadata.create(i));
+    }
+    var inputs = files.build();
+    var metadata = values.build();
+    var blocks = ImmutableList.<RunfilesFiles.Block>builder();
+    int start = 0;
+    for (int end : new int[] {39, 39, 40, 47, 65, inputs.size()}) {
+      blocks.add(new RunfilesFiles.Block(inputs.subList(start, end), metadata.subList(start, end)));
+      start = end;
+    }
+    var storage = new RunfilesFiles(blocks.build());
+    var index = storage.fileIndex();
+    storage.forSerialization();
+
+    for (int i = 0; i < inputs.size(); i++) {
+      var file = inputs.get(i);
+      var alias = ActionsTestUtil.createArtifact(artifactRoot, file.getFilename());
+      assertThat(index.getInput(alias.getExecPath())).isSameInstanceAs(file);
+      assertThat(index.getMetadata(alias, alias.getExecPath())).isSameInstanceAs(metadata.get(i));
+      assertThat(index.position(alias)).isEqualTo(i);
+    }
+    var absent = ActionsTestUtil.createArtifact(artifactRoot, "BBBB");
+    assertThat(index.getInput(absent.getExecPath())).isNull();
+    assertThat(index.getMetadata(absent, absent.getExecPath())).isNull();
+    assertThat(index.position(absent)).isEqualTo(-1);
+  }
+
+  @Test
   public void overlappingRunfiles_keepsFirstInputAndMetadataForEachPath() {
     Artifact a = ActionsTestUtil.createArtifact(artifactRoot, "a");
     Artifact b = ActionsTestUtil.createArtifact(artifactRoot, "b");
@@ -101,7 +136,7 @@ public final class ActionInputMapTest {
   public void runfilesWithRepeatedFile_keepsFirstMetadata() {
     Artifact a = ActionsTestUtil.createArtifact(artifactRoot, "a");
     Artifact b = ActionsTestUtil.createArtifact(artifactRoot, "b");
-    map.putFilesFrom(runfiles(a, a, b));
+    map.putFilesFrom(runfiles(a, ActionsTestUtil.createArtifact(artifactRoot, "a"), b));
 
     assertThat(map.sizeForDebugging()).isEqualTo(2);
     assertThat(map.getDeclaredInputMetadata(a)).isEqualTo(TestMetadata.create(0));

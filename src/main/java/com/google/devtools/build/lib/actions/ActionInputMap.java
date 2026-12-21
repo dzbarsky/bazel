@@ -36,7 +36,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.BiConsumer;
-import java.util.function.ToIntFunction;
 import javax.annotation.Nullable;
 
 /**
@@ -50,12 +49,12 @@ import javax.annotation.Nullable;
  *
  * <p>This class is thread-compatible.
  */
-public final class ActionInputMap implements InputMetadataProvider, RunfilesFiles.FileIndex {
+public final class ActionInputMap implements InputMetadataProvider {
 
   // Stored metadata can itself be null.
   private static final Object ABSENT = new Object();
   private int size;
-  @Nullable private RunfilesFiles.FileIndex sharedRunfiles;
+  @Nullable private RunfilesFileIndex sharedRunfiles;
 
   /**
    * The hash buckets. Values are indexes into the four arrays. The number of buckets is always the
@@ -125,22 +124,8 @@ public final class ActionInputMap implements InputMetadataProvider, RunfilesFile
     if (sharedRunfiles != null || runfiles.fileCount() <= keys.length || !treeArtifacts.isEmpty()) {
       return false;
     }
-    sharedRunfiles = runfiles.fileIndex(ActionInputMap::indexFiles);
+    sharedRunfiles = runfiles.fileIndex();
     return true;
-  }
-
-  @Override
-  @Nullable
-  public ToIntFunction<Artifact> positionsIfUnique(int fileCount) {
-    return sharedRunfiles == null && size == fileCount
-        ? file -> getIndex(file, file.getExecPath())
-        : null;
-  }
-
-  static RunfilesFiles.FileIndex indexFiles(RunfilesFiles files) {
-    ActionInputMap index = new ActionInputMap(files.size);
-    files.forEach(index::put);
-    return index;
   }
 
   @Nullable
@@ -164,7 +149,7 @@ public final class ActionInputMap implements InputMetadataProvider, RunfilesFile
       return values[index];
     }
     if (sharedRunfiles != null) {
-      FileArtifactValue value = sharedRunfiles.getMetadata(path);
+      FileArtifactValue value = sharedRunfiles.getMetadata(input, path);
       if (value != null) {
         return value;
       }
@@ -383,12 +368,11 @@ public final class ActionInputMap implements InputMetadataProvider, RunfilesFile
    * <p>Top-level means that each tree artifact, counts as 1, irrespective of the number of children
    * it has.
    */
-  @Override
   public int sizeForDebugging() {
     if (sharedRunfiles == null) {
       return size;
     }
-    int count = sharedRunfiles.sizeForDebugging();
+    int count = sharedRunfiles.size();
     for (int i = 0; i < size; i++) {
       if (sharedRunfiles.getInput(keys[i].getExecPath()) == null) {
         count++;

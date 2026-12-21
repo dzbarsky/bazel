@@ -121,8 +121,8 @@ record RunfilesInputOrder(ImmutableList<SortedInputs> parts, @Nullable Sample re
         || !likelyToShare(hint, inputs)) {
       return null;
     }
-    var ranks = hint.fileIndex(ActionInputMap::indexFiles).positionsIfUnique(hint.size);
-    if (ranks == null) {
+    var ranks = hint.fileIndex();
+    if (ranks.size() != hint.size) {
       // A stable sort of another set could order equal paths differently.
       return null;
     }
@@ -134,7 +134,7 @@ record RunfilesInputOrder(ImmutableList<SortedInputs> parts, @Nullable Sample re
     var substitutions = new BitSet();
     var extra = new ArrayList<Artifact>();
     for (var file : inputs) {
-      int rank = ranks.applyAsInt(file);
+      int rank = ranks.position(file);
       if (rank >= 0) {
         if (file == blocks.get(rank / BLOCK_SIZE).files().get(rank % BLOCK_SIZE)) {
           selected.set(rank);
