@@ -35,6 +35,7 @@ import com.google.devtools.build.lib.actions.cache.Protos.ActionCacheStatistics.
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
+import com.google.devtools.build.lib.collect.nestedset.SourceArtifactBatches;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.EventHandler;
 import com.google.devtools.build.lib.events.EventKind;
@@ -553,11 +554,16 @@ public class ActionCacheChecker {
       if (entry == null || entry.isCorrupted() || !entry.prunedInputs()) {
         actionInputsBuilder.addTransitive(action.getMandatoryInputs());
       }
+      var discovered = resolvedCacheArtifacts.directInputs();
+      if (SourceArtifactBatches.shouldBatch(discovered)) {
+        // Keep the stable input order and let actions share storage for the same header list.
+        actionInputsBuilder.addTransitive(
+            NestedSetBuilder.<Artifact>stableOrder().addAll(discovered).build());
+      } else {
+        actionInputsBuilder.addAll(discovered);
+      }
       actionInputs =
-          actionInputsBuilder
-              .addAll(resolvedCacheArtifacts.directInputs())
-              .addAll(resolvedCacheArtifacts.schedulingDepInputs())
-              .build();
+          actionInputsBuilder.addAll(resolvedCacheArtifacts.schedulingDepInputs()).build();
     }
 
     CachedOutputMetadata cachedOutputMetadata = null;
@@ -711,7 +717,7 @@ public class ActionCacheChecker {
   }
 
   /**
-   * Cached discovered inputs partitioned into direct inputs (which need direct Skyframe edges) and
+   * Cached discovered inputs partitioned into direct inputs and
    * inputs tagged as beneath {@link Action#getSchedulingDependencies()}.
    */
   public record CachedInputs(

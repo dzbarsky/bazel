@@ -69,6 +69,7 @@ import com.google.devtools.build.lib.collect.nestedset.ArtifactNestedSetKey;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
+import com.google.devtools.build.lib.collect.nestedset.SourceArtifactBatches;
 import com.google.devtools.build.lib.io.InconsistentFilesystemException;
 import com.google.devtools.build.lib.packages.BuildFileNotFoundException;
 import com.google.devtools.build.lib.profiler.Profiler;
@@ -315,7 +316,7 @@ public class ActionExecutionFunction implements SkyFunction {
       ImmutableSet<SkyKey> inputDepKeys =
           getInputDepKeys(
               consumedArtifactsTrackerSupplier.get(),
-              allInputs,
+              state.allInputs,
               action.getSchedulingDependencies(),
               state);
 
@@ -380,7 +381,7 @@ public class ActionExecutionFunction implements SkyFunction {
         ImmutableSet<SkyKey> inputDepKeys =
             getInputDepKeys(
                 /* consumedArtifactsTracker= */ null,
-                allInputs,
+                state.allInputs,
                 action.getSchedulingDependencies(),
                 /* state= */ null);
         // Reconstitute inputArtifactData if it was not present in `state`.
@@ -440,7 +441,7 @@ public class ActionExecutionFunction implements SkyFunction {
 
   private static ImmutableSet<SkyKey> getInputDepKeys(
       @Nullable ConsumedArtifactsTracker consumedArtifactsTracker,
-      NestedSet<Artifact> allInputs,
+      AllInputs inputs,
       NestedSet<Artifact> schedulingDependencies,
       @Nullable // may be null if consumedArtifactsTracker is null
           InputDiscoveryState state) {
@@ -460,13 +461,18 @@ public class ActionExecutionFunction implements SkyFunction {
     // - This top layer costs 1 extra ArtifactNestedSetKey node.
     // - It's uncommon that 2 actions share the exact same set of inputs
     //   => the top layer offers little in terms of reusability.
+    if (inputs.sourceBatch != null) {
+      result.add(inputs.sourceBatch);
+    }
     ArtifactNestedSetKey.visitDirectDeps(
-        allInputs,
+        inputs.getAllInputs(),
         leaf -> {
           if (registerConsumed) {
             consumedArtifactsTracker.registerConsumedArtifact(leaf);
           }
-          result.add(Artifact.key(leaf));
+          if (inputs.sourceBatch == null) {
+            result.add(Artifact.key(leaf));
+          }
         },
         result::add);
 
@@ -592,28 +598,33 @@ public class ActionExecutionFunction implements SkyFunction {
   }
 
   static class AllInputs {
-    final NestedSet<Artifact> defaultInputs;
+    private final NestedSet<Artifact> inputs;
+    @Nullable private final ArtifactNestedSetKey sourceBatch;
     @Nullable final CachedInputs cachedInputs;
 
-    AllInputs(NestedSet<Artifact> defaultInputs) {
-      this.defaultInputs = checkNotNull(defaultInputs);
-      this.cachedInputs = null;
+    AllInputs(NestedSet<Artifact> inputs) {
+      this(inputs, /* cachedInputs= */ null);
     }
 
-    AllInputs(NestedSet<Artifact> defaultInputs, CachedInputs cachedInputs) {
-      this.defaultInputs = checkNotNull(defaultInputs);
-      this.cachedInputs = checkNotNull(cachedInputs);
-    }
-
-    /** Compute the inputs to request directly from Skyframe. */
-    NestedSet<Artifact> getAllInputs() {
+    AllInputs(NestedSet<Artifact> knownInputs, @Nullable CachedInputs cachedInputs) {
+      this.cachedInputs = cachedInputs;
       if (cachedInputs == null || cachedInputs.directInputs().isEmpty()) {
-        return defaultInputs;
+        inputs = checkNotNull(knownInputs);
+        sourceBatch = null;
+      } else {
+        inputs =
+            NestedSetBuilder.<Artifact>stableOrder()
+                .addTransitive(knownInputs)
+                .addAll(cachedInputs.directInputs())
+                .build();
+        // The request must name the same Skyframe node if compute state is evicted and
+        // we restore these inputs again with a fresh children array.
+        sourceBatch = SourceArtifactBatches.maybeBatch(inputs.getLeaves());
       }
-      return NestedSetBuilder.<Artifact>newBuilder(Order.STABLE_ORDER)
-          .addTransitive(defaultInputs)
-          .addAll(cachedInputs.directInputs())
-          .build();
+    }
+
+    NestedSet<Artifact> getAllInputs() {
+      return inputs;
     }
 
     ImmutableList<Artifact> getActionCacheSchedulingDepInputs() {
@@ -997,6 +1008,18 @@ public class ActionExecutionFunction implements SkyFunction {
               }
             }
           });
+    }
+
+    // After execution only the direct unknown leaves contribute new requests. Compilations
+    // often discover the same list of system headers, even when their other inputs differ.
+    if (afterExecution) {
+      var batch = SourceArtifactBatches.maybeBatch(directUnknownLeaves);
+      if (batch != null) {
+        unknownLeavesByNestedSet.put(batch, ImmutableList.copyOf(directUnknownLeaves));
+        directUnknownLeaves.clear();
+        keysToRequest.clear();
+        keysToRequest.add(batch);
+      }
     }
 
     if (keysToRequest.isEmpty() && unknownLeavesByNestedSet.isEmpty()) {

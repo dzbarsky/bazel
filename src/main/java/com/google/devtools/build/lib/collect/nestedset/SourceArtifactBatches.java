@@ -19,11 +19,37 @@ import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
 import com.google.devtools.build.skyframe.SkyKey;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
+import javax.annotation.Nullable;
 
 /** Partitions the sources in a nested set into disjoint Skyframe requests. */
 public final class SourceArtifactBatches {
   // Amortize the cost of a Skyframe node across at least this many requests.
   private static final int MIN_SIZE = 32;
+
+  /**
+   * Requests distinct inputs under a shared, content-based key. Returns null for small or mixed
+   * collections. Keep direct edges to generated inputs because their producers can be rewound.
+   */
+  @Nullable
+  public static ArtifactNestedSetKey maybeBatch(Collection<Artifact> distinctInputs) {
+    return shouldBatch(distinctInputs)
+        ? ArtifactNestedSetKey.forSourceBatch(distinctInputs.toArray())
+        : null;
+  }
+
+  /** True if the collection is large enough to group and contains no rewindable inputs. */
+  public static boolean shouldBatch(Collection<Artifact> inputs) {
+    if (inputs.size() < MIN_SIZE) {
+      return false;
+    }
+    for (Artifact input : inputs) {
+      if (!input.isSourceArtifact()) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   /**
    * Returns keys covering each source once, or an empty list if none can be grouped. {@code

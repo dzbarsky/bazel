@@ -17,20 +17,26 @@ package com.google.devtools.build.lib.skyframe;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.devtools.build.lib.actions.ActionExecutionContext;
 import com.google.devtools.build.lib.actions.ActionExecutionException;
 import com.google.devtools.build.lib.actions.ActionInputMap;
 import com.google.devtools.build.lib.actions.ActionResult;
 import com.google.devtools.build.lib.actions.Artifact;
+import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
 import com.google.devtools.build.lib.actions.BuildFailedException;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
+import com.google.devtools.build.lib.actions.PackageRootResolver;
+import com.google.devtools.build.lib.actions.util.ActionsTestUtil.FakeArtifactResolverBase;
 import com.google.devtools.build.lib.actions.util.TestAction;
 import com.google.devtools.build.lib.clock.BlazeClock;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
+import com.google.devtools.build.lib.collect.nestedset.SourceArtifactBatches;
 import com.google.devtools.build.lib.util.io.FileOutErr;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
@@ -40,6 +46,7 @@ import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
@@ -85,7 +92,7 @@ public class LateDiscoveredInputsTest extends TimestampBuilderTestCase {
             TestAction.NO_EFFECT,
             NestedSetBuilder.emptySet(Order.STABLE_ORDER),
             ImmutableSet.of(output),
-            late,
+            ImmutableList.of(late),
             /* inputMetadataProvider= */ new AtomicReference<>()));
 
     BuildFailedException failure =
@@ -118,7 +125,7 @@ public class LateDiscoveredInputsTest extends TimestampBuilderTestCase {
             button,
             NestedSetBuilder.create(Order.STABLE_ORDER, hello),
             ImmutableSet.of(goodbye),
-            late,
+            ImmutableList.of(late),
             inputMetadataProvider));
 
     button.pressed = false;
@@ -157,7 +164,7 @@ public class LateDiscoveredInputsTest extends TimestampBuilderTestCase {
             TestAction.NO_EFFECT,
             NestedSetBuilder.emptySet(Order.STABLE_ORDER),
             ImmutableSet.of(goodbye),
-            late,
+            ImmutableList.of(late),
             /* inputMetadataProvider= */ new AtomicReference<>()) {
           @Override
           public ActionResult execute(ActionExecutionContext actionExecutionContext)
@@ -177,15 +184,96 @@ public class LateDiscoveredInputsTest extends TimestampBuilderTestCase {
   }
 
   /** A {@link TestAction} that only learns about {@code late} once it has been executed. */
+  @Test
+  public void sharedLateSources_rebuildExactlyTheConsumers() throws Exception {
+    checkSharedSources(/* restart= */ false);
+  }
+
+  @Test
+  public void sharedSourcesRestoredFromActionCache_rebuildExactlyTheConsumers() throws Exception {
+    checkSharedSources(/* restart= */ true);
+  }
+
+  private void checkSharedSources(boolean restart) throws Exception {
+    var inputs = ImmutableList.<Artifact>builder();
+    for (int i = 0; i < 33; i++) {
+      inputs.add(createSourceFile("sdk/" + i + ".h"));
+    }
+    var headers = inputs.build();
+    var shared = headers.subList(0, 32);
+    var declared = createSourceFile("cc/compiler");
+    var consumers = new Counter();
+    var other = new Counter();
+    if (restart) {
+      var first = registerConsumer("one", consumers, declared, shared);
+      var second = registerConsumer("two", consumers, declared, shared);
+      var third = registerConsumer("three", other, declared, headers.subList(1, 33));
+      buildArtifacts(
+          cachingBuilder(),
+          first.getPrimaryOutput(),
+          second.getPrimaryOutput(),
+          third.getPrimaryOutput());
+      clearActions();
+      cachedInputResolver =
+          new FakeArtifactResolverBase() {
+            @Override
+            public Map<PathFragment, SourceArtifact> resolveSourceArtifacts(
+                Iterable<PathFragment> paths, PackageRootResolver resolver) {
+              return Maps.toMap(
+                  paths, path -> (SourceArtifact) createSourceArtifact(path.getPathString()));
+            }
+          };
+    }
+    var action = registerConsumer("one", consumers, declared, shared);
+    var one = action.getPrimaryOutput();
+    var two = registerConsumer("two", consumers, declared, shared).getPrimaryOutput();
+    var three =
+        registerConsumer("three", other, declared, headers.subList(1, 33)).getPrimaryOutput();
+    var builder = cachingBuilder();
+
+    buildArtifacts(builder, one, two, three);
+    var graph = builder.getLatestResult().getWalkableGraph();
+    var all = ImmutableList.<Artifact>builder().add(declared).addAll(shared).build();
+    if (restart) {
+      assertThat(action.getInputs().toList()).containsExactlyElementsIn(all).inOrder();
+      assertThat(action.getInputs().getApproxDepth()).isAtMost(3);
+    }
+    // A new request must find the evaluated node even with a fresh backing array.
+    var batch = SourceArtifactBatches.maybeBatch(restart ? all : shared);
+    assertThat(graph.getDirectDeps(Artifact.key(one))).contains(batch);
+    assertThat(graph.getDirectDeps(Artifact.key(two))).contains(batch);
+    assertThat(graph.getDirectDeps(Artifact.key(three))).doesNotContain(batch);
+    assertThat(consumers.count).isEqualTo(2);
+    assertThat(other.count).isEqualTo(1);
+
+    modifySourceFile(headers.getFirst());
+    buildArtifacts(builder, one, two, three);
+    assertThat(consumers.count).isEqualTo(4);
+    assertThat(other.count).isEqualTo(1);
+  }
+
+  private LateInputDiscoveringAction registerConsumer(
+      String name, Counter counter, Artifact declared, ImmutableList<Artifact> inputs)
+      throws Exception {
+    var output = createDerivedArtifact(name);
+    return registerAction(
+        new LateInputDiscoveringAction(
+            counter,
+            NestedSetBuilder.create(Order.STABLE_ORDER, declared),
+            ImmutableSet.of(output),
+            inputs,
+            new AtomicReference<>()));
+  }
+
   private static class LateInputDiscoveringAction extends TestAction {
-    private final Artifact late;
+    private final ImmutableList<Artifact> late;
     private final AtomicReference<InputMetadataProvider> inputMetadataProvider;
 
     LateInputDiscoveringAction(
         Runnable effect,
         NestedSet<Artifact> inputs,
         ImmutableSet<Artifact> outputs,
-        Artifact late,
+        ImmutableList<Artifact> late,
         AtomicReference<InputMetadataProvider> inputMetadataProvider) {
       super(effect, inputs, outputs);
       this.late = late;
@@ -210,7 +298,7 @@ public class LateDiscoveredInputsTest extends TimestampBuilderTestCase {
       updateInputs(
           NestedSetBuilder.<Artifact>stableOrder()
               .addTransitive(getMandatoryInputs())
-              .add(late)
+              .addAll(late)
               .build());
       return result;
     }
