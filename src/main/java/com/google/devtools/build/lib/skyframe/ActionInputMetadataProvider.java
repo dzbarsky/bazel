@@ -141,15 +141,8 @@ public final class ActionInputMetadataProvider implements InputMetadataProvider 
   }
 
   @Override
-  @SuppressWarnings("ReferenceEquality")
   public boolean canProveUniqueExecPaths(ImmutableList<Artifact> distinctArtifacts) {
-    // Cache checks and updates see a read-only map with one input per exec path.
-    for (Artifact artifact : distinctArtifacts) {
-      if (inputArtifactData.getInput(artifact.getExecPath()) != artifact) {
-        return false;
-      }
-    }
-    return true;
+    return inputArtifactData.canProveUniqueExecPaths(distinctArtifacts);
   }
 
   @Nullable

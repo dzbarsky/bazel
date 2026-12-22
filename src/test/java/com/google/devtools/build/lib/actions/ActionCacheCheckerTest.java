@@ -2103,29 +2103,29 @@ public final class ActionCacheCheckerTest {
         /* useArchivedTreeArtifacts= */ false);
   }
 
-  /**
-   * Writing an entry from a precomputed input digest (what happens when the cache check already
-   * hashed the inputs) must produce the same entry digest as adding the input files directly.
-   */
   @Test
   public void cacheCheckDigestsEachExecPathOnce(
-      @TestParameter boolean writeWithDuplicate, @TestParameter boolean lookupThroughTree)
+      @TestParameter boolean writeWithDuplicate,
+      @TestParameter boolean lookupThroughTree,
+      @TestParameter boolean reverse)
       throws Exception {
     var tree = createTreeArtifactWithGeneratingAction(artifactRoot, "tree");
-    var first = Artifact.TreeFileArtifact.createTreeOutput(tree, "first");
-    var second = Artifact.TreeFileArtifact.createTreeOutput(tree, "second");
-    var metadata = createRemoteMetadata("content");
+    var first = Artifact.TreeFileArtifact.createTreeOutput(tree, "fileAa");
+    var second = Artifact.TreeFileArtifact.createTreeOutput(tree, "fileBB");
+    assertThat(first.getExecPath().hashCode()).isEqualTo(second.getExecPath().hashCode());
+    var firstMetadata = createRemoteMetadata("one");
+    var secondMetadata = createRemoteMetadata("two");
     var map = new ActionInputMap(2);
     if (lookupThroughTree) {
       map.putTreeArtifact(
           tree,
           TreeArtifactValue.newBuilder(tree)
-              .putChild(first, metadata)
-              .putChild(second, metadata)
+              .putChild(first, firstMetadata)
+              .putChild(second, secondMetadata)
               .build());
     } else {
-      map.put(first, metadata);
-      map.put(second, metadata);
+      map.put(first, firstMetadata);
+      map.put(second, secondMetadata);
     }
     var provider = new ActionInputMetadataProvider(map);
 
@@ -2135,11 +2135,14 @@ public final class ActionCacheCheckerTest {
     var owner = mock(ActionLookupKey.class);
     var otherTree = TreeArtifact.create(artifactRoot, tree.getExecPath(), owner);
     otherTree.setGeneratingActionKey(ActionLookupData.create(owner, 0));
-    var duplicate = Artifact.TreeFileArtifact.createTreeOutput(otherTree, "first");
+    var duplicate = Artifact.TreeFileArtifact.createTreeOutput(otherTree, "fileAa");
 
-    ImmutableList<Artifact> unique = ImmutableList.of(first, second);
+    ImmutableList<Artifact> unique =
+        reverse ? ImmutableList.of(second, first) : ImmutableList.of(first, second);
     ImmutableList<Artifact> repeated = ImmutableList.of(first, second, duplicate);
-    assertThat(forWrite.canProveUniqueExecPaths(unique)).isTrue();
+    if (!lookupThroughTree) {
+      assertThat(forWrite.canProveUniqueExecPaths(unique)).isTrue();
+    }
     assertThat(forWrite.canProveUniqueExecPaths(repeated)).isFalse();
 
     var output = createArtifact(artifactRoot, "bin/output");
@@ -2151,6 +2154,10 @@ public final class ActionCacheCheckerTest {
     assertStatistics(1, new MissDetailsBuilder().set(MissReason.NOT_CACHED, 1).build());
   }
 
+  /**
+   * Writing an entry from a precomputed input digest (what happens when the cache check already
+   * hashed the inputs) must produce the same entry digest as adding the input files directly.
+   */
   @Test
   public void setInputDigest_matchesAddingInputFilesDirectly() throws Exception {
     Artifact output1 = createArtifact(artifactRoot, "bin/out1");

@@ -356,6 +356,24 @@ public final class ActionInputMap implements InputMetadataProvider, RunfilesFile
     return null;
   }
 
+  @Override
+  @SuppressWarnings("ReferenceEquality")
+  public boolean canProveUniqueExecPaths(ImmutableList<Artifact> distinctArtifacts) {
+    // Each private key has a unique exec path. Expect the inputs in insertion order, but
+    // allow for extra entries such as the archived representation of a tree.
+    int i = 0;
+    for (Artifact input : distinctArtifacts) {
+      if (i == size || keys[i] != input) {
+        i = getIndex(input, input.getExecPath());
+        if (i == -1 || keys[i] != input) {
+          return false;
+        }
+      }
+      i++;
+    }
+    return true;
+  }
+
   @Nullable
   @Override
   public ActionInput getInput(PathFragment execPath) {
