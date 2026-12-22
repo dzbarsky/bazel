@@ -39,10 +39,12 @@ import com.google.devtools.build.lib.skyframe.serialization.VisibleForSerializat
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
 import com.google.devtools.build.lib.starlarkbuildapi.DirectoryExpander;
 import com.google.devtools.build.lib.starlarkbuildapi.cpp.CcToolchainVariablesApi;
+import com.google.devtools.build.lib.util.HashCodes;
 import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.LinkedHashMap;
@@ -973,23 +975,22 @@ public abstract class CcToolchainVariables implements CcToolchainVariablesApi {
     private final ImmutableMap<String, Integer> keyToIndex;
 
     /** The values belonging to the keys stored in keyToIndex. */
-    private final ImmutableList<Object> values;
+    private final Object[] values;
 
     MapVariables(CcToolchainVariables parent, Map<String, Object> variablesMap) {
       this.parent = parent;
       ImmutableMap.Builder<String, Integer> keyBuilder = ImmutableMap.builder();
-      ImmutableList.Builder<Object> valuesBuilder = ImmutableList.builder();
+      values = new Object[variablesMap.size()];
       int index = 0;
       for (String key : ImmutableList.sortedCopyOf(variablesMap.keySet())) {
-        keyBuilder.put(key, index++);
+        keyBuilder.put(key, index);
         Object value = variablesMap.get(key);
         if (value instanceof Depset dv) { // Unwrap Depsets; needed to prevent memory regression
           value = dv.getSet();
         }
-        valuesBuilder.add(value);
+        values[index++] = Preconditions.checkNotNull(value);
       }
       this.keyToIndex = keyInterner.intern(keyBuilder.buildOrThrow());
-      this.values = valuesBuilder.build();
     }
 
     @Override
@@ -1005,15 +1006,16 @@ public abstract class CcToolchainVariables implements CcToolchainVariablesApi {
     @Override
     void addVariablesToMap(Map<String, Object> variablesMap) {
       for (Map.Entry<String, Integer> entry : keyToIndex.entrySet()) {
-        variablesMap.put(entry.getKey(), values.get(entry.getValue()));
+        variablesMap.put(entry.getKey(), values[entry.getValue()]);
       }
     }
 
     @Nullable
     @Override
     VariableValue getNonStructuredVariable(String name) {
-      if (keyToIndex.containsKey(name)) {
-        return CcToolchainVariables.asVariableValue(values.get(keyToIndex.get(name)));
+      Integer index = keyToIndex.get(name);
+      if (index != null) {
+        return CcToolchainVariables.asVariableValue(values[index]);
       }
 
       if (parent != null) {
@@ -1045,12 +1047,13 @@ public abstract class CcToolchainVariables implements CcToolchainVariablesApi {
         return false;
       }
       return Objects.equals(this.keyToIndex, that.keyToIndex)
-          && Objects.equals(this.values, that.values);
+          && Arrays.equals(this.values, that.values);
     }
 
     @Override
     public int hashCode() {
-      return 31 * Objects.hash(keyToIndex, values) + System.identityHashCode(parent);
+      return 31 * HashCodes.hashInts(keyToIndex.hashCode(), Arrays.hashCode(values))
+          + System.identityHashCode(parent);
     }
   }
 
