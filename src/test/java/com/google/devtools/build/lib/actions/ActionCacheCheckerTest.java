@@ -54,6 +54,7 @@ import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.events.NullEventHandler;
+import com.google.devtools.build.lib.skyframe.ActionInputMetadataProvider;
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
 import com.google.devtools.build.lib.testutil.ManualClock;
 import com.google.devtools.build.lib.testutil.Scratch;
@@ -2106,6 +2107,50 @@ public final class ActionCacheCheckerTest {
    * Writing an entry from a precomputed input digest (what happens when the cache check already
    * hashed the inputs) must produce the same entry digest as adding the input files directly.
    */
+  @Test
+  public void cacheCheckDigestsEachExecPathOnce(
+      @TestParameter boolean writeWithDuplicate, @TestParameter boolean lookupThroughTree)
+      throws Exception {
+    var tree = createTreeArtifactWithGeneratingAction(artifactRoot, "tree");
+    var first = Artifact.TreeFileArtifact.createTreeOutput(tree, "first");
+    var second = Artifact.TreeFileArtifact.createTreeOutput(tree, "second");
+    var metadata = createRemoteMetadata("content");
+    var map = new ActionInputMap(2);
+    if (lookupThroughTree) {
+      map.putTreeArtifact(
+          tree,
+          TreeArtifactValue.newBuilder(tree)
+              .putChild(first, metadata)
+              .putChild(second, metadata)
+              .build());
+    } else {
+      map.put(first, metadata);
+      map.put(second, metadata);
+    }
+    var provider = new ActionInputMetadataProvider(map);
+
+    var forWrite =
+        new DelegatingPairInputMetadataProvider(provider, new FakeInputMetadataHandler());
+
+    var owner = mock(ActionLookupKey.class);
+    var otherTree = TreeArtifact.create(artifactRoot, tree.getExecPath(), owner);
+    otherTree.setGeneratingActionKey(ActionLookupData.create(owner, 0));
+    var duplicate = Artifact.TreeFileArtifact.createTreeOutput(otherTree, "first");
+
+    ImmutableList<Artifact> unique = ImmutableList.of(first, second);
+    ImmutableList<Artifact> repeated = ImmutableList.of(first, second, duplicate);
+    assertThat(forWrite.canProveUniqueExecPaths(unique)).isTrue();
+    assertThat(forWrite.canProveUniqueExecPaths(repeated)).isFalse();
+
+    var output = createArtifact(artifactRoot, "bin/output");
+    writeContentAsLatin1(output.getPath(), "output");
+    var writer = new NullAction(writeWithDuplicate ? repeated : unique, output);
+    var reader = new NullAction(writeWithDuplicate ? unique : repeated, output);
+    runAction(writer, forWrite, new FakeInputMetadataHandler());
+    runAction(reader, provider, new FakeInputMetadataHandler());
+    assertStatistics(1, new MissDetailsBuilder().set(MissReason.NOT_CACHED, 1).build());
+  }
+
   @Test
   public void setInputDigest_matchesAddingInputFilesDirectly() throws Exception {
     Artifact output1 = createArtifact(artifactRoot, "bin/out1");

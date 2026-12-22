@@ -140,6 +140,18 @@ public final class ActionInputMetadataProvider implements InputMetadataProvider 
     return inputArtifactData.getRunfilesTrees();
   }
 
+  @Override
+  @SuppressWarnings("ReferenceEquality")
+  public boolean canProveUniqueExecPaths(ImmutableList<Artifact> distinctArtifacts) {
+    // Cache checks and updates see a read-only map with one input per exec path.
+    for (Artifact artifact : distinctArtifacts) {
+      if (inputArtifactData.getInput(artifact.getExecPath()) != artifact) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   @Nullable
   @Override
   public ActionInput getInput(PathFragment execPath) {
