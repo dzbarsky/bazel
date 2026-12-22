@@ -27,7 +27,6 @@ import com.google.devtools.build.lib.actions.ActionResult;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.BuildFailedException;
-import com.google.devtools.build.lib.actions.FileStateValue;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.LostInputsExecException;
 import com.google.devtools.build.lib.actions.util.TestAction;
@@ -42,7 +41,6 @@ import com.google.devtools.build.lib.util.Fingerprint;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
-import com.google.devtools.build.lib.vfs.RootedPath;
 import com.google.devtools.build.skyframe.ErrorInfo;
 import com.google.devtools.build.skyframe.EvaluationProgressReceiver;
 import com.google.devtools.build.skyframe.GroupedDeps;
@@ -680,22 +678,6 @@ public class TimestampBuilderTest extends TimestampBuilderTestCase {
     Artifact artifact = createDerivedArtifact(name);
     registerAction(new TestAction(TestAction.NO_EFFECT, emptyNestedSet, ImmutableSet.of(artifact)));
     return artifact;
-  }
-
-  private Artifact createSourceFile(String name) throws IOException {
-    Artifact artifact = createSourceArtifact(name);
-    artifact.getPath().getParentDirectory().createDirectoryAndParents();
-    FileSystemUtils.writeContentAsLatin1(artifact.getPath(), "initial");
-    return artifact;
-  }
-
-  private void modifySourceFile(Artifact artifact) throws IOException {
-    FileSystemUtils.writeContentAsLatin1(artifact.getPath(), "modified");
-    differencer.invalidate(
-        ImmutableList.of(
-            FileStateValue.key(
-                RootedPath.toRootedPath(
-                    artifact.getRoot().getRoot(), artifact.getRootRelativePath()))));
   }
 
   /**
