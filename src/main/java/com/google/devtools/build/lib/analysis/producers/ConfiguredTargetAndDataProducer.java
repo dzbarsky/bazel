@@ -281,7 +281,7 @@ public final class ConfiguredTargetAndDataProducer
    * visibility edges on the direct path so that cycles still report the individual target edge.
    */
   static final class SourceLookups {
-    private static final int MIN_SIZE = 64;
+    private static final int MIN_SIZE = 16;
     private DependencyKind currentAttribute;
     private Batch currentBatch;
 
