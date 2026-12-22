@@ -39,7 +39,7 @@ public final class LocalSourceListTest extends BuildViewTestCase {
   }
 
   @Test
-  public void mixedListSharesExactSourceTargetsInAttributeOrder() throws Exception {
+  public void mixedListPreservesTargetIdentityAndDependencyOrder() throws Exception {
     scratch.file(
         "p/check.bzl",
         """
@@ -78,13 +78,19 @@ public final class LocalSourceListTest extends BuildViewTestCase {
     var b = getConfiguredTarget("//p:b").getLookupKey();
     var generated = getConfiguredTarget("//p:generated").getLookupKey();
     var files = expected.build();
-    var group =
-        Iterables.getOnlyElement(Iterables.filter(directDeps(a), SourceFileGroup.Key.class));
+    var groups = ImmutableList.copyOf(Iterables.filter(directDeps(a), SourceFileGroup.Key.class));
+    assertThat(groups).hasSize(2);
     for (var parent : ImmutableList.of(a, b)) {
-      assertThat(directDeps(parent)).containsAtLeast(group, generated, files.get(49));
+      assertThat(directDeps(parent))
+          .containsAtLeast(groups.get(0), generated, groups.get(1))
+          .inOrder();
+      assertThat(directDeps(parent)).contains(files.get(49));
       assertThat(directDeps(parent)).doesNotContain(files.get(1));
     }
-    assertThat(directDeps(group)).containsExactlyElementsIn(files);
+    assertThat(directDeps(groups.get(0))).containsExactlyElementsIn(files.subList(0, 50)).inOrder();
+    assertThat(directDeps(groups.get(1)))
+        .containsExactlyElementsIn(files.subList(50, 100))
+        .inOrder();
 
     useConfiguration("--trim_configured_targets", "--trim_configured_targets_exempt_rules=check");
     var exempt = directDeps(getConfiguredTarget("//p:a").getLookupKey());

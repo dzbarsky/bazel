@@ -22,7 +22,6 @@ import com.google.devtools.build.lib.analysis.InconsistentNullConfigException;
 import com.google.devtools.build.lib.analysis.TransitiveDependencyState;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
 import com.google.devtools.build.lib.analysis.config.CoreOptions;
-import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.packages.InputFile;
 import com.google.devtools.build.lib.packages.NoSuchTargetException;
 import com.google.devtools.build.lib.packages.NoSuchThingException;
@@ -307,17 +306,29 @@ public final class ConfiguredTargetAndDataProducer
       if (!(next instanceof ConfiguredTargetAndDataProducer lookup)
           || !(lookup.localTarget instanceof InputFile file)
           || !Iterables.isEmpty(file.getVisibilityDependencyLabels())) {
+        flush(tasks);
         return false;
       }
-      // Keep attributes separate: a select changing another attribute's sources
-      // shouldn't prevent this one's list from being shared.
-      if (!kind.equals(currentAttribute)) {
+      if (currentBatch == null || !kind.equals(currentAttribute)) {
+        flush(tasks);
         currentAttribute = kind;
         currentBatch = new Batch();
-        tasks.enqueue(currentBatch);
       }
       currentBatch.lookups.add(lookup);
       return true;
+    }
+
+    // Enqueue a whole run in its original position among sibling lookups.
+    // Short runs keep their usual task depth and never request a group node.
+    void flush(Tasks tasks) {
+      if (currentBatch != null) {
+        if (currentBatch.lookups.size() < MIN_SIZE) {
+          currentBatch.individualLookups(tasks);
+        } else {
+          tasks.enqueue(currentBatch);
+        }
+        currentBatch = null;
+      }
     }
 
     private static final class Batch implements StateMachine {
@@ -326,13 +337,10 @@ public final class ConfiguredTargetAndDataProducer
 
       @Override
       public StateMachine step(Tasks tasks) {
-        if (lookups.size() < MIN_SIZE) {
-          return individualLookups(tasks);
-        }
-        var labels = ImmutableList.<Label>builderWithExpectedSize(lookups.size());
-        lookups.forEach(lookup -> labels.add(lookup.key.getLabel()));
+        var members = ImmutableList.<ConfiguredTargetKey>builderWithExpectedSize(lookups.size());
+        lookups.forEach(lookup -> members.add(lookup.key));
         tasks.lookUp(
-            SourceFileGroup.Key.create(labels.build()),
+            SourceFileGroup.Key.create(members.build()),
             (Consumer<SkyValue>) v -> result = (SourceFileGroup) v);
         return this::resume;
       }

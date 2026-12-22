@@ -284,6 +284,9 @@ final class DependencyProducer
           tasks.enqueue(next);
         }
       }
+      if (sources != null) {
+        sources.flush(tasks);
+      }
       return DONE;
     }
 

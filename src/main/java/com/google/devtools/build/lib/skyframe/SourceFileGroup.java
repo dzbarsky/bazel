@@ -16,7 +16,6 @@ package com.google.devtools.build.lib.skyframe;
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.analysis.ConfiguredTargetValue;
 import com.google.devtools.build.lib.analysis.InconsistentNullConfigException;
-import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.packages.NoSuchThingException;
 import com.google.devtools.build.lib.skyframe.serialization.VisibleForSerialization;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
@@ -35,27 +34,24 @@ public record SourceFileGroup(ImmutableList<ConfiguredTargetValue> files) implem
 
   /** Every physical edge from this group is a source dependency of each caller. */
   @AutoCodec
-  public static final class Key extends AbstractSkyKey.WithCachedHashCode<ImmutableList<Label>>
+  public static final class Key
+      extends AbstractSkyKey.WithCachedHashCode<ImmutableList<ConfiguredTargetKey>>
       implements ConfiguredTargetDependencyGroup {
     private static final SkyKeyInterner<Key> interner = SkyKey.newInterner();
 
-    private Key(ImmutableList<Label> members) {
+    private Key(ImmutableList<ConfiguredTargetKey> members) {
       super(members);
     }
 
     @VisibleForSerialization
     @AutoCodec.Instantiator
-    public static Key create(ImmutableList<Label> argument) {
+    public static Key create(ImmutableList<ConfiguredTargetKey> argument) {
       return interner.intern(new Key(argument));
     }
 
     @Override
     public ImmutableList<ConfiguredTargetKey> roots() {
-      var members = ImmutableList.<ConfiguredTargetKey>builderWithExpectedSize(argument().size());
-      for (var label : argument()) {
-        members.add(ConfiguredTargetKey.builder().setLabel(label).build());
-      }
-      return members.build();
+      return argument();
     }
 
     @Override
@@ -77,7 +73,7 @@ public record SourceFileGroup(ImmutableList<ConfiguredTargetValue> files) implem
     @Override
     public String toString() {
       return "SourceFileGroup("
-          + argument().getFirst()
+          + argument().getFirst().getLabel()
           + ", "
           + argument().size()
           + " files, "
