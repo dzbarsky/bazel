@@ -645,7 +645,7 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
                 var configuredTarget = (RuleConfiguredTargetValue) skyValue;
                 // Only dumps the value for non-delegating keys.
                 if (configuredTarget.getConfiguredTarget().getLookupKey().equals(key)) {
-                  actionGraphDump.dumpConfiguredTarget(configuredTarget);
+                  actionGraphDump.dumpConfiguredTarget(configuredTarget.getConfiguredTarget());
                 }
                 return null;
               });
@@ -706,7 +706,7 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
         if (skyValue instanceof RuleConfiguredTargetValue configuredTarget) {
           // Only dumps the value for non-delegating keys.
           if (configuredTarget.getConfiguredTarget().getLookupKey().equals(key)) {
-            actionGraphDump.dumpConfiguredTarget(configuredTarget);
+            actionGraphDump.dumpConfiguredTarget(configuredTarget.getConfiguredTarget());
           }
         } else if (key.functionName().equals(SkyFunctions.ASPECT)) {
           AspectValue aspectValue = (AspectValue) skyValue;

@@ -48,7 +48,6 @@ import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.packages.AspectDescriptor;
 import com.google.devtools.build.lib.query2.aquery.AqueryActionFilter;
 import com.google.devtools.build.lib.query2.aquery.AqueryUtils;
-import com.google.devtools.build.lib.skyframe.RuleConfiguredTargetValue;
 import com.google.devtools.build.lib.util.Pair;
 import java.io.IOException;
 import java.util.HashMap;
@@ -367,16 +366,15 @@ public class ActionGraphDump {
     }
   }
 
-  public void dumpConfiguredTarget(RuleConfiguredTargetValue configuredTargetValue)
+  public void dumpConfiguredTarget(RuleConfiguredTarget configuredTarget)
       throws CommandLineExpansionException,
           InterruptedException,
           IOException,
           TemplateExpansionException {
-    ConfiguredTarget configuredTarget = configuredTargetValue.getConfiguredTarget();
     if (!includeInActionGraph(configuredTarget.getLabel().toString())) {
       return;
     }
-    for (ActionAnalysisMetadata action : configuredTargetValue.getActions()) {
+    for (ActionAnalysisMetadata action : configuredTarget.getActions()) {
       dumpSingleAction(configuredTarget, action);
     }
   }

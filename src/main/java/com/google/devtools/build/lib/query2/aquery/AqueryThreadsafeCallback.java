@@ -21,11 +21,11 @@ import com.google.devtools.build.lib.analysis.ConfiguredTargetValue;
 import com.google.devtools.build.lib.analysis.FileProvider;
 import com.google.devtools.build.lib.analysis.TopLevelArtifactContext;
 import com.google.devtools.build.lib.analysis.TopLevelArtifactHelper;
+import com.google.devtools.build.lib.analysis.configuredtargets.RuleConfiguredTarget;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.query2.NamedThreadSafeOutputFormatterCallback;
 import com.google.devtools.build.lib.query2.PostAnalysisQueryEnvironment.TopLevelConfigurations;
 import com.google.devtools.build.lib.query2.engine.QueryEnvironment.TargetAccessor;
-import com.google.devtools.build.lib.skyframe.RuleConfiguredTargetValue;
 import java.io.OutputStream;
 import java.util.ArrayDeque;
 import java.util.HashMap;
@@ -69,8 +69,8 @@ public abstract class AqueryThreadsafeCallback
 
     Map<Artifact, ActionAnalysisMetadata> generatingActionMap = new HashMap<>();
     for (ConfiguredTargetValue ctv : configuredTargetValues) {
-      if (ctv instanceof RuleConfiguredTargetValue ruleValue) {
-        for (ActionAnalysisMetadata action : ruleValue.getActions()) {
+      if (ctv.getConfiguredTarget() instanceof RuleConfiguredTarget rule) {
+        for (ActionAnalysisMetadata action : rule.getActions()) {
           for (Artifact output : action.getOutputs()) {
             generatingActionMap.put(output, action);
           }

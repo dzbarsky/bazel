@@ -36,6 +36,7 @@ import com.google.devtools.build.lib.analysis.actions.AbstractFileWriteAction;
 import com.google.devtools.build.lib.analysis.actions.ParameterFileWriteAction;
 import com.google.devtools.build.lib.analysis.actions.Substitution;
 import com.google.devtools.build.lib.analysis.actions.TemplateExpansionAction;
+import com.google.devtools.build.lib.analysis.configuredtargets.RuleConfiguredTarget;
 import com.google.devtools.build.lib.analysis.starlark.UnresolvedSymlinkAction;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
@@ -43,7 +44,6 @@ import com.google.devtools.build.lib.packages.AspectDescriptor;
 import com.google.devtools.build.lib.packages.LabelPrinter;
 import com.google.devtools.build.lib.query2.PostAnalysisQueryEnvironment.TopLevelConfigurations;
 import com.google.devtools.build.lib.query2.engine.QueryEnvironment.TargetAccessor;
-import com.google.devtools.build.lib.skyframe.RuleConfiguredTargetValue;
 import com.google.devtools.build.lib.util.CommandDescriptionForm;
 import com.google.devtools.build.lib.util.CommandFailureUtils;
 import com.google.devtools.build.lib.util.ScriptUtil;
@@ -120,13 +120,12 @@ class ActionGraphTextOutputFormatterCallback extends AqueryThreadsafeCallback {
           options.getIncludeCommandline() || options.getIncludeParamFiles());
 
       for (ConfiguredTargetValue configuredTargetValue : partialResult) {
-        if (!(configuredTargetValue instanceof RuleConfiguredTargetValue)) {
+        if (!(configuredTargetValue.getConfiguredTarget() instanceof RuleConfiguredTarget rule)) {
           // We have to include non-rule values in the graph to visit their dependencies, but they
           // don't have any actions to print out.
           continue;
         }
-        for (ActionAnalysisMetadata action :
-            ((RuleConfiguredTargetValue) configuredTargetValue).getActions()) {
+        for (ActionAnalysisMetadata action : rule.getActions()) {
           writeAction(action, outputStream, reachableActions);
         }
         if (options.getUseAspects()) {

@@ -19,11 +19,11 @@ import com.google.devtools.build.lib.actions.ActionOwner;
 import com.google.devtools.build.lib.analysis.AspectValue;
 import com.google.devtools.build.lib.analysis.ConfiguredTargetValue;
 import com.google.devtools.build.lib.analysis.TopLevelArtifactContext;
+import com.google.devtools.build.lib.analysis.configuredtargets.RuleConfiguredTarget;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.packages.AspectDescriptor;
 import com.google.devtools.build.lib.query2.PostAnalysisQueryEnvironment.TopLevelConfigurations;
 import com.google.devtools.build.lib.query2.engine.QueryEnvironment.TargetAccessor;
-import com.google.devtools.build.lib.skyframe.RuleConfiguredTargetValue;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
@@ -72,13 +72,12 @@ class ActionGraphSummaryOutputFormatterCallback extends AqueryThreadsafeCallback
         options.getIncludeCommandline() || options.getIncludeParamFiles());
 
     for (ConfiguredTargetValue configuredTargetValue : partialResult) {
-      if (!(configuredTargetValue instanceof RuleConfiguredTargetValue)) {
+      if (!(configuredTargetValue.getConfiguredTarget() instanceof RuleConfiguredTarget rule)) {
         // We have to include non-rule values in the graph to visit their dependencies, but they
         // don't have any actions to print out.
         continue;
       }
-      for (ActionAnalysisMetadata action :
-          ((RuleConfiguredTargetValue) configuredTargetValue).getActions()) {
+      for (ActionAnalysisMetadata action : rule.getActions()) {
         processAction(action, reachableActions);
       }
       if (options.getUseAspects()) {
