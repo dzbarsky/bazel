@@ -823,6 +823,41 @@ public class MerkleTreeComputerTest {
   }
 
   @Test
+  public void lookupDigestMatchesUploadForLargeDirectories(
+      @TestParameter({"SHA-1", "SHA-256", "SHA-512"}) String hashFunction) throws Exception {
+    var digestFunction = new DigestHashFunction.DigestFunctionConverter().convert(hashFunction);
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, digestFunction);
+    var computer =
+        new MerkleTreeComputer(
+            digestUtil, /* remoteExecutionCache= */ null, "buildRequestId", "commandId");
+    var metadata = new FakeActionInputFileCache();
+    var builder = new SpawnBuilder();
+    // Each child Directory exceeds the stream buffer. They share a digester.
+    for (int i = 0; i < 48; i++) {
+      var file = ActionsTestUtil.createArtifact(artifactRoot, (i % 2) + "/header" + i);
+      metadata.put(file, remoteFile(digestUtil.computeAsUtf8("content" + i)));
+      builder.withInputs(file);
+    }
+    var spawn = builder.build();
+    var context = createSpawnExecutionContext(spawn, metadata);
+    var upload =
+        computer.buildForSpawn(
+            spawn,
+            ImmutableSet.of(),
+            /* scrubber= */ null,
+            context,
+            MerkleTreeComputer.BlobPolicy.KEEP);
+    var lookup =
+        computer.buildForSpawn(
+            spawn,
+            ImmutableSet.of(),
+            /* scrubber= */ null,
+            context,
+            MerkleTreeComputer.BlobPolicy.DISCARD);
+    assertThat(lookup.digest()).isEqualTo(upload.digest());
+  }
+
+  @Test
   public void fileContainingSerializedDirectorySharesItsBlob(
       @TestParameter({"SHA-1", "SHA-256", "SHA-512"}) String hashFunction,
       @TestParameter({"a", "z"}) String copyName)

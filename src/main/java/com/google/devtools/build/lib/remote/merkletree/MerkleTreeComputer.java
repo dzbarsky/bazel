@@ -45,6 +45,8 @@ import com.google.common.collect.Collections2;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSortedMap;
+import com.google.common.io.ByteStreams;
+import com.google.common.io.CountingOutputStream;
 import com.google.common.util.concurrent.AsyncCallable;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -87,6 +89,7 @@ import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.protobuf.CodedOutputStream;
 import java.io.IOException;
+import java.security.DigestOutputStream;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -610,7 +613,10 @@ public final class MerkleTreeComputer {
         blobPolicy == BlobPolicy.DISCARD
             ? null
             : new TreeMap<FileArtifactValue, Object>(MerkleTree.Uploadable.BLOB_KEY_COMPARATOR);
-    byte[][] discardScratch = blobPolicy == BlobPolicy.DISCARD ? new byte[1][] : null;
+    Function<Directory, Digest> digestDirectory =
+        blobs == null
+            ? digesterForDiscardedDirectories(sortedInputs.size())
+            : dir -> storeDirectory(dir, blobs);
     Deque<Directory.Builder> directoryStack = new ArrayDeque<>();
     directoryStack.push(Directory.newBuilder());
 
@@ -658,8 +664,7 @@ public final class MerkleTreeComputer {
                 lastStagedPath.getPathString(),
                 previousParentEnd,
                 commonParentEnd,
-                discardScratch,
-                blobs);
+                digestDirectory);
         for (int end = parentEnd;
             end > commonParentEnd;
             end = max(0, pathString.lastIndexOf(PathFragment.SEPARATOR_CHAR, end - 1))) {
@@ -786,11 +791,9 @@ public final class MerkleTreeComputer {
             lastStagedPath.getPathString(),
             previousParentEnd,
             /* targetLength= */ 0,
-            discardScratch,
-            blobs);
+            digestDirectory);
 
-    Digest rootDirectoryBlobDigest =
-        computeDirectoryDigest(directoryStack.pop().build(), discardScratch, blobs);
+    Digest rootDirectoryBlobDigest = digestDirectory.apply(directoryStack.pop().build());
     inputBytes += rootDirectoryBlobDigest.getSizeBytes();
     if (blobPolicy == BlobPolicy.DISCARD) {
       // Make sure that we didn't unnecessarily retain any blobs.
@@ -804,17 +807,15 @@ public final class MerkleTreeComputer {
     }
   }
 
-  private long unwindDirectoryStack(
+  private static long unwindDirectoryStack(
       Deque<Directory.Builder> directoryStack,
       String previousPath,
       int previousParentEnd,
       int targetLength,
-      @Nullable byte[][] discardScratch,
-      @Nullable Map<FileArtifactValue, Object> blobs) {
+      Function<Directory, Digest> digestDirectory) {
     long addedBytes = 0;
     for (int end = previousParentEnd; end > targetLength; ) {
-      Digest directoryBlobDigest =
-          computeDirectoryDigest(directoryStack.pop().build(), discardScratch, blobs);
+      Digest directoryBlobDigest = digestDirectory.apply(directoryStack.pop().build());
       addedBytes += directoryBlobDigest.getSizeBytes();
       int start = previousPath.lastIndexOf(PathFragment.SEPARATOR_CHAR, end - 1) + 1;
       checkNotNull(directoryStack.peek())
@@ -828,37 +829,64 @@ public final class MerkleTreeComputer {
     return addedBytes;
   }
 
-  private Digest computeDirectoryDigest(
-      Directory directory,
-      @Nullable byte[][] discardScratch,
-      @Nullable Map<FileArtifactValue, Object> blobs) {
-    if (discardScratch == null) {
-      byte[] directoryBlob = directory.toByteArray();
-      byte[] hash = digestUtil.hash(directoryBlob);
-      int size = directoryBlob.length;
-      if (size != 0) {
-        blobs.putIfAbsent(FileArtifactValue.createForVirtualActionInput(hash, size), directoryBlob);
+  private Digest storeDirectory(Directory directory, Map<FileArtifactValue, Object> blobs) {
+    byte[] directoryBlob = directory.toByteArray();
+    byte[] hash = digestUtil.hash(directoryBlob);
+    int size = directoryBlob.length;
+    if (size != 0) {
+      blobs.putIfAbsent(FileArtifactValue.createForVirtualActionInput(hash, size), directoryBlob);
+    }
+    return DigestUtil.buildDigest(hash, size);
+  }
+
+  private Function<Directory, Digest> digesterForDiscardedDirectories(int inputCount) {
+    // The stream has a fixed setup cost. For a flat tree with fewer than 16 file inputs,
+    // the serialized root itself is often smaller than the stream buffer.
+    var digest = inputCount >= 16 ? digestUtil.newStreamingDigest() : null;
+    if (digest == null) {
+      return new BufferedDirectoryDigester();
+    }
+    var sink =
+        new CountingOutputStream(new DigestOutputStream(ByteStreams.nullOutputStream(), digest));
+    // Protobuf's stream writer allocates a temporary array if a string's worst-case UTF-8
+    // encoding doesn't fit. Allow three bytes per character even for 255-character filenames.
+    var out = CodedOutputStream.newInstance(sink, 1024);
+    return directory -> {
+      long before = sink.getCount();
+      try {
+        directory.writeTo(out);
+        out.flush();
+      } catch (IOException e) {
+        throw new IllegalStateException(e);
       }
-      return DigestUtil.buildDigest(hash, size);
+      int size = Math.toIntExact(sink.getCount() - before);
+      return size == 0 ? emptyDigest : DigestUtil.buildDigest(digest.digest(), size);
+    };
+  }
+
+  private final class BufferedDirectoryDigester implements Function<Directory, Digest> {
+    @Nullable private byte[] buffer;
+
+    @Override
+    public Digest apply(Directory directory) {
+      int size = directory.getSerializedSize();
+      if (size == 0) {
+        return emptyDigest;
+      }
+      if (buffer == null || buffer.length < size) {
+        buffer = new byte[size];
+      }
+      // Bound the stream to size so that checkNoSpaceLeft ignores spare capacity in buffer.
+      CodedOutputStream out = CodedOutputStream.newInstance(buffer, 0, size);
+      try {
+        directory.writeTo(out);
+      } catch (IOException e) {
+        // writeTo throws only when the declared size does not match the bytes written.
+        throw new IllegalStateException(e);
+      }
+      out.checkNoSpaceLeft();
+      return digestUtil.compute(buffer, 0, size);
     }
-    int size = directory.getSerializedSize();
-    if (size == 0) {
-      return emptyDigest;
-    }
-    if (discardScratch[0] == null || discardScratch[0].length < size) {
-      discardScratch[0] = new byte[size];
-    }
-    byte[] buf = discardScratch[0];
-    // Bound the stream to size so that checkNoSpaceLeft ignores spare capacity in buf.
-    CodedOutputStream out = CodedOutputStream.newInstance(buf, 0, size);
-    try {
-      directory.writeTo(out);
-    } catch (IOException e) {
-      // writeTo throws only when the declared size does not match the bytes written.
-      throw new IllegalStateException(e);
-    }
-    out.checkNoSpaceLeft();
-    return digestUtil.compute(buf, 0, size);
   }
 
   private <T> ListenableFuture<ImmutableMap<T, MerkleTree.RootOnly>> precomputeSubTrees(

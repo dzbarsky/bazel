@@ -40,10 +40,12 @@ import com.google.protobuf.Message;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
+import javax.annotation.Nullable;
 
 /** Utility methods to work with {@link Digest}. */
 public class DigestUtil {
@@ -78,6 +80,18 @@ public class DigestUtil {
   /** Returns the currently used digest function. */
   public DigestFunction.Value getDigestFunction() {
     return digestFunction;
+  }
+
+  /**
+   * Returns a fresh digest for algorithms that can efficiently hash a blob in chunks, or null to
+   * keep using one-shot hashes. For example, BLAKE3 has a native one-shot implementation and
+   * GITSHA1 needs the length before the contents.
+   */
+  @Nullable
+  public MessageDigest newStreamingDigest() {
+    return hashFn == DigestHashFunction.SHA1 || hashFn == DigestHashFunction.SHA256
+        ? hashFn.newMessageDigest()
+        : null;
   }
 
   public Digest compute(byte[] blob) {
