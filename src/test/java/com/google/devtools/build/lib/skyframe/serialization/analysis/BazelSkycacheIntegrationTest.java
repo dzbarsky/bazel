@@ -680,6 +680,47 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
   }
 
   @Test
+  @TestParameters("{restart: false}")
+  @TestParameters("{restart: true}")
+  public void swappingPackagePathInvalidatesAnalysis(boolean restart) throws Exception {
+    String build =
+        """
+        [genrule(name = t, outs = [t + ".txt"], cmd = "printf %s > $@") for t in ["x", "fresh"]]
+        """;
+    write("p/BUILD", build.formatted("one"));
+    write("shadow/p/BUILD", build.formatted("two"));
+    String target = "//p:x";
+    addOptions("--nobuild", "--experimental_active_directories=");
+    assertUploadSuccess(target);
+    getSkyframeExecutor().resetEvaluator();
+    addOptions("--build");
+    assertDownloadSuccess(target);
+    assertThat(readOutput(target)).isEqualTo("one");
+    if (restart) {
+      getSkyframeExecutor().resetEvaluator();
+    }
+    addOptions("--package_path=%workspace%/shadow:%workspace%");
+    buildTarget(target);
+    assertThat(readOutput(target)).isEqualTo("two");
+
+    // A new target under that locator must not poison the workspace cache.
+    String fresh = "//p:fresh";
+    addOptions(UPLOAD_MODE_OPTION);
+    buildTarget(fresh);
+    assertThat(readOutput(fresh)).isEqualTo("two");
+    getSkyframeExecutor().resetEvaluator();
+    addOptions("--package_path=%workspace%");
+    assertDownloadSuccess(target);
+    assertThat(readOutput(target)).isEqualTo("one");
+    buildTarget(fresh);
+    assertThat(readOutput(fresh)).isEqualTo("one");
+  }
+
+  private String readOutput(String target) throws Exception {
+    return readContentAsByteArray(getArtifacts(target).iterator().next()).toStringUtf8();
+  }
+
+  @Test
   public void buildCommand_uploadsFrontierBytesWithUploadMode() throws Exception {
     setupScenarioWithAspects();
     assertUploadSuccess("//bar:one");
