@@ -724,41 +724,14 @@ final class SelectedEntrySerializer {
         if (writeStatuses.hasError()) {
           writeStatuses.selectedEntryDone();
         } else {
-          writeStatuses.counters.entriesWaitingForKeyBytes.incrementAndGet();
-          writeStatuses.counters.entriesWaitingForValueBytes.incrementAndGet();
           writeStatuses.counters.entriesWaitingForInvalidationInfo.incrementAndGet();
-
-          this.keyResultTask =
-              codecs.serializeMemoizedAsync(
-                  fingerprintValueService, key, /* profileCollector= */ null);
-          fingerprintValueService.getExecutor().execute(keyResultTask);
-
-          SkyValue valueToSerialize =
-              queryDependencies == null ? value : new AnalysisCacheEntry(value, queryDependencies);
-          if (mtsv != null && key instanceof ActionLookupKey) {
-            valueToSerialize = new AnalysisValueWithMtsv(valueToSerialize, mtsv);
-          }
-          if (directories != null) {
-            valueToSerialize = new GenAqueryDirectoryInfo.BoundValue(valueToSerialize, directories);
-          }
-          this.valueResultTask =
-              codecs.serializeMemoizedAsync(
-                  fingerprintValueService, valueToSerialize, profileCollector);
-          fingerprintValueService.getExecutor().execute(valueResultTask);
-
-          keyResultTask.addListener(
-              writeStatuses.counters.entriesWaitingForKeyBytes::decrementAndGet, directExecutor());
-          valueResultTask.addListener(
-              writeStatuses.counters.entriesWaitingForValueBytes::decrementAndGet,
-              directExecutor());
-
           // We pass a null value for execution entries to maintain the invariant that value is
           // non-null only for analysis entries.
           FileOpNodeOrFuture fileOpNodeOrFuture =
               fileOpNodes.computeNode(
                   dependencyKey, isExecutionValue(key) ? null : value, dependencyDeps);
           switch (fileOpNodeOrFuture) {
-            case FileOpNodeOrEmpty nodeOrEmpty -> onSuccess(nodeOrEmpty);
+            case FileOpNodeOrEmpty result -> onSuccess(result);
             case FutureFileOpNode future ->
                 fingerprintValueService.getExecutor().addCallback(future, this);
           }
@@ -767,7 +740,48 @@ final class SelectedEntrySerializer {
         writeStatuses.selectedEntryFailed(t);
         return;
       }
+    }
+
+    private void startSerialization() {
+      writeStatuses.counters.entriesWaitingForKeyBytes.incrementAndGet();
+      writeStatuses.counters.entriesWaitingForValueBytes.incrementAndGet();
+
+      this.keyResultTask =
+          codecs.serializeMemoizedAsync(fingerprintValueService, key, /* profileCollector= */ null);
+      fingerprintValueService.getExecutor().execute(keyResultTask);
+
+      SkyValue valueToSerialize =
+          queryDependencies == null ? value : new AnalysisCacheEntry(value, queryDependencies);
+      if (mtsv != null && key instanceof ActionLookupKey) {
+        valueToSerialize = new AnalysisValueWithMtsv(valueToSerialize, mtsv);
+      }
+      if (directories != null) {
+        valueToSerialize = new GenAqueryDirectoryInfo.BoundValue(valueToSerialize, directories);
+      }
+      this.valueResultTask =
+          codecs.serializeMemoizedAsync(
+              fingerprintValueService, valueToSerialize, profileCollector);
+      fingerprintValueService.getExecutor().execute(valueResultTask);
+
+      keyResultTask.addListener(
+          writeStatuses.counters.entriesWaitingForKeyBytes::decrementAndGet, directExecutor());
+      valueResultTask.addListener(
+          writeStatuses.counters.entriesWaitingForValueBytes::decrementAndGet, directExecutor());
       onNodeSerialized.accept(key);
+    }
+
+    private void discardEntryIfNeeded() {
+      if (shouldDiscardMemory) {
+        // Once its value has been serialized, this entry no longer needs its package.
+        // Release the package when the last selected configured target is done with it.
+        if (key instanceof ConfiguredTargetKey && value instanceof ConfiguredTargetValue ctValue) {
+          PackageIdentifier pkgId = ctValue.getConfiguredTarget().getLabel().getPackageIdentifier();
+          if (packageRefcounts.get(pkgId).decrementAndGet() <= 0) {
+            graph.removeIfDone(pkgId);
+          }
+        }
+        graph.removeIfDone(key);
+      }
     }
 
     @Override
@@ -797,6 +811,8 @@ final class SelectedEntrySerializer {
       try {
         writeStatuses.counters.entriesWaitingForInvalidationInfo.decrementAndGet();
         writeStatuses.counters.entriesWaitingForInvalidationBytes.incrementAndGet();
+
+        startSerialization();
 
         ListenableFuture<InvalidationDataInfo> futureDataInfo =
             switch (nodeOrEmpty) {
@@ -856,22 +872,7 @@ final class SelectedEntrySerializer {
       @Override
       public void onSuccess(@Nullable InvalidationDataInfo dataInfo) {
         try {
-          if (shouldDiscardMemory) {
-            // Reclaim memory early: once a selected entry is successfully serialized and uploaded,
-            // its value is no longer needed in the evaluator. If it's a ConfiguredTargetKey, we
-            // also decrement the refcount of its package. Once all selected configured targets in
-            // the package are uploaded, the PackageValue is also discarded, releasing substantial
-            // memory early.
-            if (key instanceof ConfiguredTargetKey
-                && value instanceof ConfiguredTargetValue ctValue) {
-              PackageIdentifier pkgId =
-                  ctValue.getConfiguredTarget().getLabel().getPackageIdentifier();
-              if (packageRefcounts.get(pkgId).decrementAndGet() <= 0) {
-                graph.removeIfDone(pkgId);
-              }
-            }
-            graph.removeIfDone(key);
-          }
+          discardEntryIfNeeded();
           ByteArrayOutputStream bytesOut = new ByteArrayOutputStream();
           CodedOutputStream codedOut = CodedOutputStream.newInstance(bytesOut);
 
