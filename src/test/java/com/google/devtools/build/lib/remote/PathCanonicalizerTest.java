@@ -264,6 +264,16 @@ public final class PathCanonicalizerTest {
   }
 
   @Test
+  public void siblingDirectoryNameIsAPrefixOfSymlinkName() throws Exception {
+    createNonSymlink("/a/b/file");
+    createNonSymlink("/target/file");
+    createSymlink("/a/bb", "/target");
+
+    assertSuccess("/a/b/file", "/a/b/file");
+    assertSuccess("/a/bb/file", "/target/file");
+  }
+
+  @Test
   public void testSymlinkSelfLoop() throws Exception {
     createSymlink("/a/b", "/a/b");
     assertFailure(FileSymlinkLoopException.class, "/a/b");
