@@ -548,14 +548,23 @@ final class AspectFunction implements SkyFunction {
             Objects.equals(trimmedBaseKey.getConfigurationKey(), key.getConfigurationKey())
                 ? key
                 : AspectBaseKeys.withBaseConfiguredTargetKey(key, trimmedBaseKey);
-        AspectKey ownerKey =
-            view.getTrimmedAspectOwners()
-                .putIfAbsent(
-                    new SkyframeBuildView.TrimmedAspectOwnerKey(
-                        trimmedKey,
-                        state.initialValues.baseConfiguredTarget.getConfigurationKey(),
-                        directBaseAspectOwners),
-                    key);
+        AspectKey ownerKey;
+        // If the aspect can run in its base target's configuration, use that root for its
+        // actions too. A first-come owner can put generated files in a different root.
+        if (key.getBaseKeys().isEmpty()
+            && trimmedBaseKey.equals(
+                ConfiguredTargetKey.fromConfiguredTarget(state.initialValues.baseConfiguredTarget))) {
+          ownerKey = trimmedKey;
+        } else {
+          ownerKey =
+              view.getTrimmedAspectOwners()
+                  .putIfAbsent(
+                      new SkyframeBuildView.TrimmedAspectOwnerKey(
+                          trimmedKey,
+                          state.initialValues.baseConfiguredTarget.getConfigurationKey(),
+                          directBaseAspectOwners),
+                      key);
+        }
         if (ownerKey != null && !ownerKey.equals(key)) {
           view.recordTrimmedDelegation(key);
           // Match ConfiguredTargetFunction by skipping tryUploadAsync for nondeterministic

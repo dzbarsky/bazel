@@ -1740,6 +1740,58 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
   }
 
   @Test
+  public void trimmedAspect_firstRequestAfterBaseTargetIsShared_usesBaseTargetOutputRoot()
+      throws Exception {
+    writeTrimmingRules();
+    scratch.file(
+        "a/generate.bzl",
+        """
+        def _generate(target, ctx):
+            output = ctx.actions.declare_file(ctx.label.name + ".h")
+            base_output = target.files.to_list()[0]
+            if output.root != base_output.root:
+                fail("header %s is outside the include root %s" %
+                     (output.path, base_output.root.path))
+            ctx.actions.write(output, "")
+            return []
+
+        header = aspect(implementation = _generate)
+        consumer = rule(
+            implementation = lambda ctx: [],
+            attrs = {"dep": attr.label(aspects = [header])},
+        )
+        """);
+    scratch.file(
+        "a/BUILD",
+        """
+        load(":defs.bzl", "simple_rule", "string_flag", "with_flag")
+        load(":generate.bzl", "consumer")
+        string_flag(name = "flag", build_setting_default = "default")
+        genrule(name = "lib", outs = ["lib.inc"], cmd = "touch $@")
+        with_flag(name = "one", flag_val = "one", deps = [":lib"])
+        with_flag(name = "two", flag_val = "two", deps = [":lib"])
+        simple_rule(name = "both", deps = [":one", ":two"])
+
+        consumer(name = "consumer", dep = ":lib")
+        with_flag(name = "header_one", flag_val = "one", deps = [":consumer"])
+        with_flag(name = "header_two", flag_val = "two", deps = [":consumer"])
+        """);
+    useConfiguration(
+        "--include_config_fragments_provider=transitive_starlark_only",
+        "--trim_configured_targets");
+
+    ConfiguredTarget both = getConfiguredTarget("//a:both");
+    ConfiguredTarget one = getDirectPrerequisite(both, "//a:one");
+    ConfiguredTarget two = getDirectPrerequisite(both, "//a:two");
+    assertThat(getDirectPrerequisite(one, "//a:lib"))
+        .isSameInstanceAs(getDirectPrerequisite(two, "//a:lib"));
+
+    // Either branch can own lib. The other branch may be the first to request its header.
+    getConfiguredTarget("//a:header_one");
+    getConfiguredTarget("//a:header_two");
+  }
+
+  @Test
   public void trimConfiguredTargets_attrTransitionOnEmptyAttribute() throws Exception {
     writeTrimmingRules();
     scratch.file(
@@ -3304,8 +3356,13 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
             ctx.actions.write(out, f1)
             return [BaseAspectInfo(base_aspect_out = out.path)]
 
+        # A standalone aspect would use lib's output root in both builds. Stack
+        # base_aspect so this test still exercises two distinct base aspect owners.
+        marker = aspect(implementation = lambda target, ctx: [])
+
         base_aspect = aspect(
             implementation = _base_aspect_impl,
+            requires = [marker],
             attrs = {"_f1": attr.label(default = "//a:f1")},
             provides = [BaseAspectInfo],
         )
