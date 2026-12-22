@@ -28,11 +28,9 @@ import com.google.devtools.build.lib.actions.ActionConflictException;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
-import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.analysis.config.CoreOptions.IncludeConfigFragmentsEnum;
 import com.google.devtools.build.lib.analysis.config.Fragment;
 import com.google.devtools.build.lib.analysis.config.FragmentOptions;
-import com.google.devtools.build.lib.analysis.config.InvalidConfigurationException;
 import com.google.devtools.build.lib.analysis.config.RequiresOptions;
 import com.google.devtools.build.lib.analysis.util.BuildViewTestCase;
 import com.google.devtools.build.lib.analysis.util.MockRule;
@@ -45,13 +43,10 @@ import com.google.devtools.build.lib.packages.NativeAspectClass;
 import com.google.devtools.build.lib.packages.RuleClass;
 import com.google.devtools.build.lib.packages.StarlarkProvider;
 import com.google.devtools.build.lib.packages.StructImpl;
-import com.google.devtools.build.lib.rules.config.FeatureFlagValue;
 import com.google.devtools.build.lib.rules.cpp.CppOptions;
 import com.google.devtools.build.lib.rules.java.JavaConfiguration;
 import com.google.devtools.build.lib.rules.java.JavaOptions;
 import com.google.devtools.build.lib.skyframe.AspectKeyCreator.AspectKey;
-import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
-import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.lib.testutil.TestConstants;
 import com.google.devtools.build.lib.testutil.TestRuleClassProvider;
 import com.google.devtools.build.lib.util.FileTypeSet;
@@ -66,7 +61,6 @@ import com.google.testing.junit.testparameterinjector.TestParameter;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import javax.annotation.Nullable;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -1303,8 +1297,7 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
 
     StructImpl info = getValuesInfo("//a:aspect_flag_differs");
 
-    // Both consumers share //a:lib, which doesn't read //a:aspect_flag. The aspect reads it, so
-    // each consumer gets the aspect evaluated with its own value.
+    // Only the aspect reads //a:aspect_flag.
     assertThat((List<?>) info.getValue("values")).containsExactly("one", "two").inOrder();
     List<?> files = (List<?>) info.getValue("files");
     assertThat(files.get(0)).isNotEqualTo(files.get(1));
@@ -1320,16 +1313,15 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
   }
 
   @Test
-  public void trimmedAspectIsSharedAcrossSettingsItDoesNotRequire() throws Exception {
+  public void trimmedAspectKeepsItsOutputWhenAnUnreadSettingDiffers() throws Exception {
     writeTrimmedAspectFiles();
 
     StructImpl info = getValuesInfo("//a:consumer_flag_differs");
 
-    // The consumers differ only in //a:consumer_flag, which the aspect doesn't require, so they
-    // share one aspect value.
+    // Both aspects return the same value, but each owns its output.
     assertThat((List<?>) info.getValue("values")).containsExactly("one", "one").inOrder();
     List<?> files = (List<?>) info.getValue("files");
-    assertThat(files.get(0)).isEqualTo(files.get(1));
+    assertThat(files.get(0)).isNotEqualTo(files.get(1));
   }
 
   @Test
@@ -1689,7 +1681,7 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
   }
 
   @Test
-  public void trimConfiguredTargets() throws Exception {
+  public void trimConfiguredTargets_preservesTargetIdentity() throws Exception {
     writeTrimmingRules();
     scratch.file(
         "a/BUILD",
@@ -1725,16 +1717,14 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
             deps = [":cfg_one", ":cfg_two"],
         )
         """);
-    useConfiguration(
-        "--include_config_fragments_provider=transitive_starlark_only",
-        "--trim_configured_targets");
+    useConfiguration("--trim_configured_targets");
 
     ConfiguredTarget top = getConfiguredTarget("//a:top");
     ConfiguredTarget cfgOne = getDirectPrerequisite(top, "//a:cfg_one");
     ConfiguredTarget cfgTwo = getDirectPrerequisite(top, "//a:cfg_two");
 
     assertThat(getDirectPrerequisite(cfgOne, "//a:unrequired"))
-        .isSameInstanceAs(getDirectPrerequisite(cfgTwo, "//a:unrequired"));
+        .isNotSameInstanceAs(getDirectPrerequisite(cfgTwo, "//a:unrequired"));
     assertThat(getDirectPrerequisite(cfgOne, "//a:required"))
         .isNotSameInstanceAs(getDirectPrerequisite(cfgTwo, "//a:required"));
   }
@@ -1801,10 +1791,18 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
     ConfiguredTarget cfgOne = getDirectPrerequisite(top, "//a:cfg_one");
     ConfiguredTarget cfgTwo = getDirectPrerequisite(top, "//a:cfg_two");
 
-    assertThat(getDirectPrerequisite(cfgOne, "//a:empty_attr"))
-        .isSameInstanceAs(getDirectPrerequisite(cfgTwo, "//a:empty_attr"));
-    assertThat(getDirectPrerequisite(cfgOne, "//a:nonempty_attr"))
-        .isNotSameInstanceAs(getDirectPrerequisite(cfgTwo, "//a:nonempty_attr"));
+    for (ConfiguredTarget config : ImmutableList.of(cfgOne, cfgTwo)) {
+      assertThat(
+              getDirectPrerequisite(config, "//a:empty_attr")
+                  .getProvider(RequiredConfigFragmentsProvider.class)
+                  .starlarkOptions())
+          .isEmpty();
+      assertThat(
+              getDirectPrerequisite(config, "//a:nonempty_attr")
+                  .getProvider(RequiredConfigFragmentsProvider.class)
+                  .starlarkOptions())
+          .containsExactly(Label.parseCanonicalUnchecked("//a:flag"));
+    }
   }
 
   @Test
@@ -1882,27 +1880,6 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
             .getProvider(RequiredConfigFragmentsProvider.class);
     assertThat(parentFragments.starlarkOptions())
         .containsExactly(Label.parseCanonicalUnchecked("//a:other_flag"));
-  }
-
-  @Test
-  public void trimConfiguredTargetsRequiresTransitiveFragments() throws Exception {
-    reporter.removeHandler(failFastHandler);
-    assertThrows(
-        InvalidConfigurationException.class,
-        () ->
-            useConfiguration(
-                "--include_config_fragments_provider=off", "--trim_configured_targets"));
-    assertContainsEvent(
-        "--trim_configured_targets requires --include_config_fragments_provider=transitive");
-
-    eventCollector.clear();
-    assertThrows(
-        InvalidConfigurationException.class,
-        () ->
-            useConfiguration(
-                "--include_config_fragments_provider=direct", "--trim_configured_targets"));
-    assertContainsEvent(
-        "--trim_configured_targets requires --include_config_fragments_provider=transitive");
   }
 
   private void invalidateFiles(String... paths) throws Exception {
@@ -2008,161 +1985,46 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
   }
 
   @Test
-  public void trimConfiguredTargets_incrementalWrapperExemptionSurvivesAcrossBuilds()
-      throws Exception {
+  public void trimConfiguredTargets_retargetedAliasReturnsCurrentOutput() throws Exception {
     writeTrimmingRules();
-    scratch.file(
-        "a/BUILD",
-        """
-        load(":defs.bzl", "exempt_rule", "simple_rule", "string_flag", "with_flag")
+    useConfiguration("--trim_configured_targets", "--trim_configured_targets_exempt_rules=genrule");
 
-        package(default_visibility = ["//visibility:public"])
-
-        string_flag(
-            name = "flag",
-            build_setting_default = "default",
-        )
-
-        exempt_rule(name = "exempt")
-
-        simple_rule(name = "non_exempt")
-
-        filegroup(
-            name = "fg1",
-            srcs = [":exempt"],
-        )
-
-        with_flag(
-            name = "build1",
-            deps = [":fg1"],
-            flag_val = "one",
-        )
-
-        with_flag(
-            name = "build2",
-            deps = [":fg1"],
-            flag_val = "two",
-        )
-
-        simple_rule(
-            name = "build_both",
-            deps = [":build1", ":build2"],
-        )
-        """);
-    useConfiguration(
-        "--include_config_fragments_provider=transitive_starlark_only",
-        "--trim_configured_targets",
-        "--trim_configured_targets_exempt_rules=exempt_rule");
-
-    // Build 1 caches //a:exempt and //a:fg1 under both flag=one and flag=two, then clears
-    // per-build trimming state.
-    getConfiguredTarget("//a:build_both");
-
-    // Build 2 introduces new pass-through wrappers in //b without invalidating //a, so //a:fg1
-    // and //a:exempt are reused from Skyframe without re-evaluating ConfiguredTargetFunction.
-    scratch.file(
-        "b/BUILD",
-        """
-        load("//a:defs.bzl", "simple_rule", "with_flag")
-
-        filegroup(
-            name = "fg2",
-            srcs = ["//a:fg1"],
-        )
-
-        alias(
-            name = "alias_to_fg1",
-            actual = "//a:fg1",
-        )
-
-        filegroup(
-            name = "fg3",
-            srcs = [":alias_to_fg1"],
-        )
-
-        alias(
-            name = "alias_to_exempt",
-            actual = "//a:exempt",
-        )
-
-        filegroup(
-            name = "fg_of_alias_exempt",
-            srcs = [":alias_to_exempt"],
-        )
-
-        with_flag(
-            name = "cfg_one",
-            deps = [":fg2", ":alias_to_fg1", ":fg3", ":fg_of_alias_exempt"],
-            flag_val = "one",
-        )
-
-        with_flag(
-            name = "cfg_two",
-            deps = [":fg2", ":alias_to_fg1", ":fg3", ":fg_of_alias_exempt"],
-            flag_val = "two",
-        )
-
-        simple_rule(
-            name = "top",
-            deps = [":cfg_one", ":cfg_two"],
-        )
-        """);
-    invalidateFiles("b/BUILD");
-
-    ConfiguredTarget top = getConfiguredTarget("//b:top");
-    ConfiguredTarget cfgOne = getDirectPrerequisite(top, "//b:cfg_one");
-    ConfiguredTarget cfgTwo = getDirectPrerequisite(top, "//b:cfg_two");
-
-    assertThat(getDirectPrerequisite(cfgOne, "//b:fg2"))
-        .isNotSameInstanceAs(getDirectPrerequisite(cfgTwo, "//b:fg2"));
-    assertThat(getDirectPrerequisite(cfgOne, "//b:alias_to_fg1"))
-        .isNotSameInstanceAs(getDirectPrerequisite(cfgTwo, "//b:alias_to_fg1"));
-    assertThat(getDirectPrerequisite(cfgOne, "//b:fg3"))
-        .isNotSameInstanceAs(getDirectPrerequisite(cfgTwo, "//b:fg3"));
-    assertThat(getDirectPrerequisite(cfgOne, "//b:fg_of_alias_exempt"))
-        .isNotSameInstanceAs(getDirectPrerequisite(cfgTwo, "//b:fg_of_alias_exempt"));
-
-    // Build 3 re-points //a:fg1 at a non-exempt rule; downstream wrappers become shareable while
-    // //b:fg_of_alias_exempt stays exempt.
-    scratch.overwriteFile(
-        "a/BUILD",
-        """
-        load(":defs.bzl", "exempt_rule", "simple_rule", "string_flag", "with_flag")
-
-        package(default_visibility = ["//visibility:public"])
-
-        string_flag(
-            name = "flag",
-            build_setting_default = "default",
-        )
-
-        exempt_rule(name = "exempt")
-
-        simple_rule(name = "non_exempt")
-
-        filegroup(
-            name = "fg1",
-            srcs = [":non_exempt"],
-        )
-        """);
-    invalidateFiles("a/BUILD");
-
-    top = getConfiguredTarget("//b:top");
-    cfgOne = getDirectPrerequisite(top, "//b:cfg_one");
-    cfgTwo = getDirectPrerequisite(top, "//b:cfg_two");
-
-    assertThat(getDirectPrerequisite(cfgOne, "//b:fg2"))
-        .isSameInstanceAs(getDirectPrerequisite(cfgTwo, "//b:fg2"));
-    assertThat(getDirectPrerequisite(cfgOne, "//b:alias_to_fg1"))
-        .isSameInstanceAs(getDirectPrerequisite(cfgTwo, "//b:alias_to_fg1"));
-    assertThat(getDirectPrerequisite(cfgOne, "//b:fg3"))
-        .isSameInstanceAs(getDirectPrerequisite(cfgTwo, "//b:fg3"));
-    assertThat(getDirectPrerequisite(cfgOne, "//b:fg_of_alias_exempt"))
-        .isNotSameInstanceAs(getDirectPrerequisite(cfgTwo, "//b:fg_of_alias_exempt"));
+    for (String actual : ImmutableList.of("before", "after")) {
+      scratch.overwriteFile(
+          "a/BUILD",
+          """
+          load(":defs.bzl", "simple_rule", "string_flag", "with_flag")
+          string_flag(name = "flag", build_setting_default = "default")
+          genrule(name = "before", outs = ["before.txt"], cmd = "touch $@")
+          genrule(name = "after", outs = ["after.txt"], cmd = "touch $@")
+          alias(name = "alias", actual = ":%s")
+          filegroup(name = "wrapper", srcs = [":alias"])
+          deps = [":wrapper", ":before", ":after"]
+          with_flag(name = "one", deps = deps, flag_val = "one")
+          with_flag(name = "two", deps = deps, flag_val = "two")
+          simple_rule(name = "top", deps = [":one", ":two"])
+          """
+              .formatted(actual));
+      invalidateFiles("a/BUILD");
+      var result =
+          update(
+              ImmutableList.of("//a:top"),
+              /* keepGoing= */ false,
+              LOADING_PHASE_THREADS,
+              /* doAnalysis= */ true,
+              new EventBus());
+      var top = Iterables.getOnlyElement(result.getTargetsToBuild());
+      for (String config : ImmutableList.of("//a:one", "//a:two")) {
+        var branch = getDirectPrerequisite(top, config);
+        assertThat(getFilesToBuild(getDirectPrerequisite(branch, "//a:wrapper")).getSingleton())
+            .isEqualTo(
+                getFilesToBuild(getDirectPrerequisite(branch, "//a:" + actual)).getSingleton());
+      }
+    }
   }
 
   @Test
-  public void trimConfiguredTargets_incrementalBrokenUnrequiredOwnerFlag() throws Exception {
+  public void trimConfiguredTargets_incrementalBrokenUnrequiredFlag() throws Exception {
     writeTwoFlagTrimmingSetup();
     scratch.file(
         "a/BUILD",
@@ -2198,26 +2060,16 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
         findTargetByLabel(result1.getTargetsToBuild(), "//a:consumer_two");
     ConfiguredTarget lib1 = getDirectPrerequisite(consumerOne, "//a:lib");
     ConfiguredTarget lib2 = getDirectPrerequisite(consumerTwo, "//a:lib");
-    assertThat(lib1).isSameInstanceAs(lib2);
+    assertThat(lib1).isNotSameInstanceAs(lib2);
 
-    Label f1 = Label.parseCanonicalUnchecked("//flags1:f1");
-    Label f2 = Label.parseCanonicalUnchecked("//flags2:f2");
-    BuildConfigurationValue ownerConfig = getConfiguration(lib1);
-    boolean f1Owns = Objects.equals(ownerConfig.getOptions().getStarlarkOptions().get(f1), "on");
-    String ownerFlagBuildFile = f1Owns ? "flags1/BUILD" : "flags2/BUILD";
-    String delegatedConsumerLabel = f1Owns ? "//a:consumer_two" : "//a:consumer_one";
-    Label survivingFlag = f1Owns ? f2 : f1;
-    Label brokenFlag = f1Owns ? f1 : f2;
-
-    // Break the owner's unrequired flag package. Building only the delegated consumer under
-    // --nokeep_going must still succeed by rebuilding under its own configuration instead of
-    // re-checking the broken owner.
-    scratch.overwriteFile(ownerFlagBuildFile, "syntax error {{{");
-    invalidateFiles(ownerFlagBuildFile);
+    Label brokenFlag = Label.parseCanonicalUnchecked("//flags1:f1");
+    Label survivingFlag = Label.parseCanonicalUnchecked("//flags2:f2");
+    scratch.overwriteFile("flags1/BUILD", "syntax error {{{");
+    invalidateFiles("flags1/BUILD");
 
     AnalysisResult result2 =
         update(
-            ImmutableList.of(delegatedConsumerLabel),
+            ImmutableList.of("//a:consumer_two"),
             /* keepGoing= */ false,
             LOADING_PHASE_THREADS,
             /* doAnalysis= */ true,
@@ -2231,7 +2083,7 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
   }
 
   @Test
-  public void trimConfiguredTargets_incrementalSharedTargetEdit() throws Exception {
+  public void trimConfiguredTargets_incrementalTargetEdit() throws Exception {
     writeTwoFlagTrimmingSetup();
     scratch.file(
         "a/BUILD",
@@ -2266,16 +2118,10 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
     ConfiguredTarget consumerTwo =
         findTargetByLabel(result1.getTargetsToBuild(), "//a:consumer_two");
     ConfiguredTarget lib1 = getDirectPrerequisite(consumerOne, "//a:lib");
-    assertThat(lib1).isSameInstanceAs(getDirectPrerequisite(consumerTwo, "//a:lib"));
+    assertThat(lib1).isNotSameInstanceAs(getDirectPrerequisite(consumerTwo, "//a:lib"));
 
-    Label f1 = Label.parseCanonicalUnchecked("//flags1:f1");
-    Label f2 = Label.parseCanonicalUnchecked("//flags2:f2");
-    boolean f1Owns =
-        Objects.equals(getConfiguration(lib1).getOptions().getStarlarkOptions().get(f1), "on");
-    String delegatedConsumerLabel = f1Owns ? "//a:consumer_two" : "//a:consumer_one";
-    Label delegatedFlag = f1Owns ? f2 : f1;
+    Label flag = Label.parseCanonicalUnchecked("//flags2:f2");
 
-    // Edit //a:lib so it now depends on the delegated consumer's flag.
     scratch.overwriteFile(
         "a/BUILD",
         String.format(
@@ -2297,12 +2143,12 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
                 deps = [":lib"],
             )
             """,
-            delegatedFlag));
+            flag));
     invalidateFiles("a/BUILD");
 
     AnalysisResult result2 =
         update(
-            ImmutableList.of(delegatedConsumerLabel),
+            ImmutableList.of("//a:consumer_two"),
             /* keepGoing= */ false,
             LOADING_PHASE_THREADS,
             /* doAnalysis= */ true,
@@ -2310,9 +2156,9 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
     ConfiguredTarget rebuiltConsumer = Iterables.getOnlyElement(result2.getTargetsToBuild());
     ConfiguredTarget rebuiltLib = getDirectPrerequisite(rebuiltConsumer, "//a:lib");
     assertThat(rebuiltLib.getProvider(RequiredConfigFragmentsProvider.class).starlarkOptions())
-        .containsExactly(delegatedFlag);
+        .containsExactly(flag);
     assertThat(getConfiguration(rebuiltLib).getOptions().getStarlarkOptions())
-        .containsEntry(delegatedFlag, "on");
+        .containsEntry(flag, "on");
   }
 
   @Test
@@ -2370,23 +2216,15 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
     ConfiguredTarget consumerTwo =
         findTargetByLabel(result1.getTargetsToBuild(), "//a:consumer_two");
     ConfiguredTarget lib1 = getDirectPrerequisite(consumerOne, "//a:lib");
-    assertThat(lib1).isSameInstanceAs(getDirectPrerequisite(consumerTwo, "//a:lib"));
+    assertThat(lib1).isNotSameInstanceAs(getDirectPrerequisite(consumerTwo, "//a:lib"));
 
-    Label f1 = Label.parseCanonicalUnchecked("//flags1:f1");
-    boolean f1Owns =
-        Objects.equals(getConfiguration(lib1).getOptions().getStarlarkOptions().get(f1), "on");
-    String delegatedConsumerLabel = f1Owns ? "//a:consumer_two" : "//a:consumer_one";
-    String matchingOwnerConflictLabel = f1Owns ? "//a:conflict_one" : "//a:conflict_two";
-
-    // Build 2 builds only the delegated consumer (cached) alongside a new target that generates
-    // a/shared.out under the owner's configuration. Conflict checking must follow the delegation
-    // edge and detect the conflict.
+    // The cached writer still conflicts with a fresh writer in the same configuration.
     reporter.removeHandler(failFastHandler);
     assertThrows(
         ViewCreationFailedException.class,
         () ->
             update(
-                ImmutableList.of(delegatedConsumerLabel, matchingOwnerConflictLabel),
+                ImmutableList.of("//a:consumer_two", "//a:conflict_two"),
                 /* keepGoing= */ false,
                 LOADING_PHASE_THREADS,
                 /* doAnalysis= */ true,
@@ -2632,51 +2470,6 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
     assertThat((Map<?, ?>) info.getValue("by_key")).containsExactly("one", "one", "two", "two");
   }
 
-  @Test
-  public void replaceUnrequiredStarlarkOptionsWithFallback() throws Exception {
-    BuildOptions baseOptions = getTargetConfiguration().getOptions();
-    Label requiredFlag = Label.parseCanonicalUnchecked("//a:required");
-    Label replacedFlag = Label.parseCanonicalUnchecked("//a:replaced");
-    Label removedFlag = Label.parseCanonicalUnchecked("//a:removed");
-    Label addedFlag = Label.parseCanonicalUnchecked("//a:added");
-    Label cfgFeatureFlag = Label.parseCanonicalUnchecked("//a:cfg_feature");
-    Label fbFeatureFlag = Label.parseCanonicalUnchecked("//a:fb_feature");
-    var cfgFeatureValue = new FeatureFlagValue.SetValue("cfg_ff");
-    var fbFeatureValue = new FeatureFlagValue.SetValue("fb_ff");
-
-    BuildConfigurationKey configKey =
-        BuildConfigurationKey.create(
-            baseOptions.toBuilder()
-                .addStarlarkOption(requiredFlag, "cfg_req")
-                .addStarlarkOption(replacedFlag, "cfg_val")
-                .addStarlarkOption(removedFlag, "cfg_only")
-                .addStarlarkOption(cfgFeatureFlag, cfgFeatureValue)
-                .build());
-    BuildOptions fallbackNativeDiff = baseOptions.clone();
-    fallbackNativeDiff.get(CoreOptions.class).setCpu("fallback_cpu");
-    BuildConfigurationKey fallbackKey =
-        BuildConfigurationKey.create(
-            fallbackNativeDiff.toBuilder()
-                .addStarlarkOption(requiredFlag, "fb_req")
-                .addStarlarkOption(replacedFlag, "fb_val")
-                .addStarlarkOption(addedFlag, "fb_only")
-                .addStarlarkOption(fbFeatureFlag, fbFeatureValue)
-                .build());
-
-    BuildConfigurationKey result =
-        RequiredFragmentsUtil.replaceUnrequiredStarlarkOptions(
-            configKey, ImmutableSet.of(requiredFlag), fallbackKey.getOptions());
-
-    assertThat(result.getOptions().getStarlarkOptions())
-        .containsExactly(
-            requiredFlag, "cfg_req",
-            replacedFlag, "fb_val",
-            addedFlag, "fb_only",
-            cfgFeatureFlag, cfgFeatureValue);
-    assertThat(result.getOptions().get(CoreOptions.class).getCpu())
-        .isEqualTo(configKey.getOptions().get(CoreOptions.class).getCpu());
-  }
-
   private void writeTwoFlagTrimmedAspectSetup() throws Exception {
     scratch.overwriteFile(
         "tools/allowlists/function_transition_allowlist/BUILD",
@@ -2827,7 +2620,7 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
   }
 
   @Test
-  public void trimmedAspect_incrementalBrokenUnrequiredOwnerFlag() throws Exception {
+  public void trimmedAspect_incrementalBrokenUnrequiredFlag() throws Exception {
     writeTwoFlagTrimmedAspectSetup();
     useConfiguration(
         "--include_config_fragments_provider=transitive_starlark_only",
@@ -2846,28 +2639,16 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
         findTargetByLabel(result1.getTargetsToBuild(), "//a:consumer_two");
     Artifact file1 = getAspectInfoFile(consumerOne);
     Artifact file2 = getAspectInfoFile(consumerTwo);
-    assertThat(file1).isEqualTo(file2);
+    assertThat(file1).isNotEqualTo(file2);
 
-    // Determine which consumer owns the shared aspect via the artifact's owning AspectKey.
-    Label f1 = Label.parseCanonicalUnchecked("//flags1:f1");
-    Label f2 = Label.parseCanonicalUnchecked("//flags2:f2");
-    BuildOptions ownerLookupOptions =
-        ((AspectKey) file1.getArtifactOwner()).getConfigurationKey().getOptions();
-    boolean oneOwns = Objects.equals(ownerLookupOptions.getStarlarkOptions().get(f1), "on");
-    String ownerFlagBuildFile = oneOwns ? "flags1/BUILD" : "flags2/BUILD";
-    String delegatedConsumerLabel = oneOwns ? "//a:consumer_two" : "//a:consumer_one";
-    String survivingMnemonic = getConfiguration(oneOwns ? consumerTwo : consumerOne).getMnemonic();
-    Label survivingFlag = oneOwns ? f2 : f1;
-    Label brokenFlag = oneOwns ? f1 : f2;
-
-    // Break the owner's unrequired flag package. Incrementally building only the delegated
-    // consumer under --nokeep_going must still succeed by rebuilding under its own configuration.
-    scratch.overwriteFile(ownerFlagBuildFile, "syntax error {{{");
-    invalidateFiles(ownerFlagBuildFile);
+    Label brokenFlag = Label.parseCanonicalUnchecked("//flags1:f1");
+    Label survivingFlag = Label.parseCanonicalUnchecked("//flags2:f2");
+    scratch.overwriteFile("flags1/BUILD", "syntax error {{{");
+    invalidateFiles("flags1/BUILD");
 
     AnalysisResult result2 =
         update(
-            ImmutableList.of(delegatedConsumerLabel),
+            ImmutableList.of("//a:consumer_two"),
             /* keepGoing= */ false,
             LOADING_PHASE_THREADS,
             /* doAnalysis= */ true,
@@ -2875,7 +2656,8 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
     assertThat(result2.hasError()).isFalse();
     ConfiguredTarget rebuiltConsumer = Iterables.getOnlyElement(result2.getTargetsToBuild());
     Artifact rebuiltFile = getAspectInfoFile(rebuiltConsumer);
-    assertThat(rebuiltFile.getExecPathString()).contains(survivingMnemonic);
+    assertThat(rebuiltFile.getExecPathString())
+        .contains(getConfiguration(consumerTwo).getMnemonic());
     BuildOptions rebuiltOwnerOptions =
         ((AspectKey) rebuiltFile.getArtifactOwner()).getConfigurationKey().getOptions();
     assertThat(rebuiltOwnerOptions.getStarlarkOptions()).containsEntry(survivingFlag, "on");
@@ -2901,24 +2683,15 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
     ConfiguredTarget consumerTwo =
         findTargetByLabel(result1.getTargetsToBuild(), "//a:consumer_two");
     Artifact file1 = getAspectInfoFile(consumerOne);
-    assertThat(file1).isEqualTo(getAspectInfoFile(consumerTwo));
+    assertThat(file1).isNotEqualTo(getAspectInfoFile(consumerTwo));
 
-    Label f1 = Label.parseCanonicalUnchecked("//flags1:f1");
-    BuildOptions ownerLookupOptions =
-        ((AspectKey) file1.getArtifactOwner()).getConfigurationKey().getOptions();
-    boolean oneOwns = Objects.equals(ownerLookupOptions.getStarlarkOptions().get(f1), "on");
-    String delegatedConsumerLabel = oneOwns ? "//a:consumer_two" : "//a:consumer_one";
-    String matchingOwnerConflictLabel = oneOwns ? "//a:conflict_one" : "//a:conflict_two";
-
-    // Build 2 builds only the cached delegated consumer alongside a new target generating
-    // a/lib.aspect under the owner's configuration. Conflict checking must follow the aspect's
-    // delegation edge and detect the conflict.
+    // The cached writer still conflicts with a fresh writer in the same configuration.
     reporter.removeHandler(failFastHandler);
     assertThrows(
         ViewCreationFailedException.class,
         () ->
             update(
-                ImmutableList.of(delegatedConsumerLabel, matchingOwnerConflictLabel),
+                ImmutableList.of("//a:consumer_two", "//a:conflict_two"),
                 /* keepGoing= */ false,
                 LOADING_PHASE_THREADS,
                 /* doAnalysis= */ true,
@@ -2927,8 +2700,7 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
   }
 
   @Test
-  public void trimmedAspect_dependentAspectSeesTargetActionsThroughDelegatedBaseAspect()
-      throws Exception {
+  public void trimmedAspect_dependentAspectSeesTargetActionsThroughAlias() throws Exception {
     scratch.overwriteFile(
         "tools/allowlists/function_transition_allowlist/BUILD",
         """
@@ -2982,8 +2754,6 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
 
         leaf_rule = rule(implementation = lambda ctx: [])
 
-        # Requires unreq_flag so wrapper is not trimmed across unreq_flag values, while //a:lib is
-        # trimmed and base_aspect delegates across unreq_flag values.
         wrapper_rule = rule(
             implementation = lambda ctx: [ctx.attr.dep[BaseAspectInfo]],
             attrs = {
@@ -3030,10 +2800,11 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
         )
 
         leaf_rule(name = "lib")
+        alias(name = "lib_alias", actual = ":lib")
 
         wrapper_rule(
             name = "wrapper",
-            dep = ":lib",
+            dep = ":lib_alias",
         )
 
         consumer(
@@ -3073,9 +2844,11 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
     List<?> outputsY = (List<?>) infoY.getValue("action_outputs");
     assertThat(outputsX).hasSize(1);
     assertThat((String) outputsX.get(0)).endsWith("lib_v0.base_aspect");
-    assertThat(outputsY).isEqualTo(outputsX);
+    assertThat(outputsY).hasSize(1);
+    assertThat((String) outputsY.get(0)).endsWith("lib_v0.base_aspect");
+    assertThat(outputsY).isNotEqualTo(outputsX);
 
-    Label libLabel = Label.parseCanonicalUnchecked("//a:lib");
+    Label libLabel = Label.parseCanonicalUnchecked("//a:lib_alias");
     ImmutableList<AspectValue> aliasedBaseAspects =
         skyframeExecutor.getEvaluator().getInMemoryGraph().getAllNodeEntries().stream()
             .filter(entry ->
@@ -3206,8 +2979,6 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
         new StarlarkProvider.Key(
             keyForBuild(Label.parseCanonicalUnchecked("//a:defs.bzl")), "PairInfo");
 
-    // Build 1: //a:lib requires neither f1 nor f2, so B1={f1=x,f2=1} and C3={f1=y,f2=2} share
-    // one owner in Skyframe; trimmedCtOwners is cleared at the end of Build 1.
     AnalysisResult build1 =
         update(
             ImmutableList.of("//a:plain_b1", "//a:plain_c3"),
@@ -3220,37 +2991,10 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
     StructImpl plainC3Info =
         (StructImpl) findTargetByLabel(build1.getTargetsToBuild(), "//a:plain_c3").get(pairInfoKey);
     String build1LibOut = (String) plainB1Info.getValue("target_out");
-    assertThat(plainC3Info.getValue("target_out")).isEqualTo(build1LibOut);
+    assertThat(plainC3Info.getValue("target_out")).isNotEqualTo(build1LibOut);
 
-    // Determine which config (B1 or C3) won trimmedCtOwners in Build 1, then in Build 2 request
-    // the cached delegated target alongside the fresh target that produces the exact same
-    // trimmedKey ({f1=y,f2=1} when B1 won; {f1=x,f2=2} when C3 won).
-    Label libLabel = Label.parseCanonicalUnchecked("//a:lib");
-    Label f1Label = Label.parseCanonicalUnchecked("//a:f1");
-    String build1OwnerF1 =
-        skyframeExecutor.getEvaluator().getInMemoryGraph().getAllNodeEntries().stream()
-            .filter(entry ->
-                entry.getKey() instanceof ConfiguredTargetKey ctKey
-                    && ctKey.getLabel().equals(libLabel)
-                    && entry.getValue() instanceof ConfiguredTargetValue ctValue
-                    && ctValue.getConfiguredTarget().getLookupKey().equals(ctKey))
-            .map(entry ->
-                (String)
-                    ((ConfiguredTargetKey) entry.getKey())
-                        .getConfigurationKey()
-                        .getOptions()
-                        .getStarlarkOptions()
-                        .get(f1Label))
-            .findFirst()
-            .orElseThrow();
-    boolean b1Won = Objects.equals(build1OwnerF1, "x");
-    String cachedConsumer = b1Won ? "//a:aspect_c3" : "//a:aspect_b1";
-    String freshConsumer = b1Won ? "//a:aspect_b2" : "//a:aspect_b3";
-    String expectedF1 = b1Won ? "y" : "x";
-
-    // Build 2: cachedConsumer hits Build 1's delegated lib while freshConsumer builds a fresh lib
-    // in a distinct output root, yet both compute the same trimmedKey. Each consumer's aspect must
-    // still match its own base target's output root rather than delegating across base targets.
+    String cachedConsumer = "//a:aspect_b1";
+    String freshConsumer = "//a:aspect_b3";
     AnalysisResult build2 =
         update(
             ImmutableList.of(cachedConsumer, freshConsumer),
@@ -3266,8 +3010,8 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
     String freshTargetOut = (String) freshInfo.getValue("target_out");
     assertThat(cachedTargetOut).isEqualTo(build1LibOut);
     assertThat(freshTargetOut).isNotEqualTo(cachedTargetOut);
-    assertThat(cachedInfo.getValue("f1")).isEqualTo(expectedF1);
-    assertThat(freshInfo.getValue("f1")).isEqualTo(expectedF1);
+    assertThat(cachedInfo.getValue("f1")).isEqualTo("x");
+    assertThat(freshInfo.getValue("f1")).isEqualTo("x");
     assertThat(cachedInfo.getValue("aspect_base_out")).isEqualTo(cachedTargetOut);
     assertThat(freshInfo.getValue("aspect_base_out")).isEqualTo(freshTargetOut);
   }
@@ -3397,8 +3141,6 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
         "--include_config_fragments_provider=transitive_starlark_only",
         "--trim_configured_targets");
 
-    // Build 1: //a:lib is shared across Ca={f1=v0,f2=a} and Cb={f1=v0,f2=b}, and base_aspect(Ca)
-    // is cached in Skyframe while trimmedAspectOwners is cleared after Build 1.
     update(
         ImmutableList.of("//a:plain_ca", "//a:plain_cb", "//a:base_ca"),
         /* keepGoing= */ false,
@@ -3406,9 +3148,7 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
         /* doAnalysis= */ true,
         new EventBus());
 
-    // Build 2: inspect_ca reuses cached base_aspect(Ca) while inspect_cb builds a fresh
-    // base_aspect(Cb) in a distinct output root, even though both see the same shared //a:lib.
-    // inspector_aspect must not delegate across the distinct base_aspect instances.
+    // One inspector reuses a cached base aspect while the other requests a fresh one.
     AnalysisResult build2 =
         update(
             ImmutableList.of("//a:inspect_ca", "//a:inspect_cb"),
@@ -3430,5 +3170,222 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
     assertThat(directBaseOutCa).isNotEqualTo(directBaseOutCb);
     assertThat(infoCa.getValue("inspector_seen_base_aspect_out")).isEqualTo(directBaseOutCa);
     assertThat(infoCb.getValue("inspector_seen_base_aspect_out")).isEqualTo(directBaseOutCb);
+  }
+
+  private void checkActionlessObservation(String ruleExpression, String aspectExpression)
+      throws Exception {
+    writeTrimmingRules();
+    scratch.file(
+        "a/observe.bzl",
+        """
+        load(":defs.bzl", "set_flag")
+
+        Value = provider(fields = ["value"])
+        observe = rule(implementation = lambda ctx: [Value(value = %1$s)])
+        _observe = aspect(implementation = lambda target, ctx: [Value(value = %2$s)])
+
+        def _check(ctx):
+            expected = %1$s
+            for dep in [ctx.attr.rule_dep, ctx.attr.aspect_dep]:
+                if dep[Value].value != expected:
+                    fail("%%s returned %%s, expected %%s" %% (dep.label, dep[Value].value, expected))
+
+        check = rule(
+            implementation = _check,
+            cfg = set_flag,
+            attrs = {
+                "flag_val": attr.string(),
+                "rule_dep": attr.label(default = ":observer"),
+                "aspect_dep": attr.label(default = ":base", aspects = [_observe]),
+            },
+        )
+        """
+            .formatted(ruleExpression, aspectExpression));
+    scratch.file(
+        "a/BUILD",
+        """
+        load(":defs.bzl", "string_flag")
+        load(":observe.bzl", "check", "observe")
+
+        string_flag(name = "flag", build_setting_default = "")
+        observe(name = "observer")
+        filegroup(name = "base")
+
+        check(name = "red", flag_val = "red")
+        check(name = "blue", flag_val = "blue")
+        filegroup(name = "both", srcs = [":red", ":blue"])
+        """);
+    useConfiguration("--include_config_fragments_provider=transitive", "--trim_configured_targets");
+
+    assertThat(getConfiguredTarget("//a:both")).isNotNull();
+  }
+
+  @Test
+  public void trimming_preservesConfigurationExposedByActionlessImplementation(
+      @TestParameter({
+            "ctx.bin_dir.path",
+            "ctx.genfiles_dir.path",
+            "ctx.configuration",
+            "ctx.var['BINDIR']",
+            "ctx.expand_make_variables('dep', '$(GENDIR)', {})",
+          })
+          String expression)
+      throws Exception {
+    checkActionlessObservation(expression, expression);
+  }
+
+  @Test
+  public void trimming_preservesBaseRuleMakeVariablesExposedByAspect() throws Exception {
+    checkActionlessObservation("ctx.var['BINDIR']", "ctx.rule.var['BINDIR']");
+  }
+
+  @Test
+  public void trimming_preservesIdentityWhenForwardingExecutablePaths() throws Exception {
+    writeTrimmingRules();
+    scratch.file(
+        "a/paths.bzl",
+        """
+        load(":defs.bzl", "set_flag")
+
+        def _binary(ctx):
+            ctx.actions.write(ctx.outputs.executable, "", is_executable = True)
+
+        binary = rule(implementation = _binary, executable = True)
+        ExePathInfo = provider(fields = ["path"])
+
+        def _exe(cfg):
+            return attr.label(default = ":bin", executable = True, cfg = cfg)
+
+        def _forward(cfg):
+            return rule(
+                implementation = lambda ctx: [ExePathInfo(path = ctx.executable.bin.path)],
+                attrs = {"bin": _exe(cfg)},
+            )
+
+        target_path = _forward("target")
+        exec_path = _forward("exec")
+
+        def _check(ctx):
+            if ctx.executable.app.root.path != ctx.bin_dir.path:
+                fail(ctx.executable.app.path + " should be in " + ctx.bin_dir.path)
+            if ctx.attr.app_path[ExePathInfo].path != ctx.executable.app.path:
+                fail("wrong path to the app")
+            if ctx.attr.tool_path[ExePathInfo].path != ctx.executable.tool.path:
+                fail("wrong path to the tool")
+
+        check = rule(
+            implementation = _check,
+            cfg = set_flag,
+            attrs = {
+                "flag_val": attr.string(),
+                "app": _exe("target"),
+                "app_path": attr.label(default = ":app_path"),
+                "tool": _exe("exec"),
+                "tool_path": attr.label(default = ":tool_path"),
+            },
+        )
+        """);
+    scratch.file(
+        "a/BUILD",
+        """
+        load(":defs.bzl", "string_flag")
+        load(":paths.bzl", "binary", "check", "exec_path", "target_path")
+
+        string_flag(name = "flag", build_setting_default = "")
+        binary(name = "bin")
+        target_path(name = "app_path")
+        exec_path(name = "tool_path")
+
+        check(name = "red", flag_val = "red")
+        check(name = "blue", flag_val = "blue")
+        filegroup(name = "both", srcs = [":red", ":blue"])
+        """);
+    useConfiguration(
+        "--incompatible_exclude_starlark_flags_from_exec_config",
+        "--include_config_fragments_provider=transitive",
+        "--trim_configured_targets");
+
+    ConfiguredTarget both = getConfiguredTarget("//a:both");
+
+    var red = getDirectPrerequisite(both, "//a:red");
+    var blue = getDirectPrerequisite(both, "//a:blue");
+    var redToolPath = getDirectPrerequisite(red, "//a:tool_path");
+    var blueToolPath = getDirectPrerequisite(blue, "//a:tool_path");
+    assertThat(redToolPath).isNotSameInstanceAs(blueToolPath);
+    // Both exec transitions drop the only setting that differs between red and blue.
+    assertThat(getDirectPrerequisite(redToolPath, "//a:bin"))
+        .isSameInstanceAs(getDirectPrerequisite(blueToolPath, "//a:bin"));
+  }
+
+  @Test
+  public void aspectSeesSameInputAsItsBaseAfterWarmingOneSplitBranch() throws Exception {
+    scratch.overwriteFile(
+        "tools/allowlists/function_transition_allowlist/BUILD",
+        "package_group(name = 'function_transition_allowlist', packages = ['//a/...'])");
+    scratch.file(
+        "a/defs.bzl",
+        """
+        Mode = provider()
+        mode = rule(
+            implementation = lambda ctx: [Mode(value = ctx.build_setting_value)],
+            build_setting = config.string(),
+        )
+
+        Edge = provider()
+        def _node(ctx):
+            out = ctx.actions.declare_file(ctx.label.name)
+            ctx.actions.write(out, "")
+            dep = ctx.attr.dep[Edge].out if ctx.attr.dep else None
+            return [Edge(out = out, dep = dep)]
+
+        node = rule(implementation = _node, attrs = {"dep": attr.label()})
+
+        def _check(target, ctx):
+            if ctx.rule.attr.dep:
+                used = target[Edge].dep
+                actual = ctx.rule.attr.dep[Edge].out
+                if used != actual:
+                    fail("In mode {}, base used {} but aspect got {}".format(
+                        ctx.attr._mode[Mode].value, used.path, actual.path,
+                    ))
+            return []
+
+        check = aspect(implementation = _check, attrs = {"_mode": attr.label(default = "//a:mode")})
+
+        def _split(settings, attr):
+            return [{"//a:mode": value} for value in attr.modes]
+
+        client = rule(implementation = lambda ctx: [], attrs = {
+            "modes": attr.string_list(),
+            "dep": attr.label(
+                cfg = transition(implementation = _split, inputs = [], outputs = ["//a:mode"]),
+                aspects = [check],
+            ),
+        })
+        """);
+    scratch.file(
+        "a/BUILD",
+        """
+        load(":defs.bzl", "client", "mode", "node")
+        mode(name = "mode", build_setting_default = "")
+        node(name = "leaf")
+        node(name = "parent", dep = ":leaf")
+        client(name = "warm", modes = ["a"], dep = ":leaf")
+        client(name = "both", modes = ["a", "b"], dep = ":parent")
+        """);
+    useConfiguration(
+        "--include_config_fragments_provider=transitive_starlark_only",
+        "--trim_configured_targets");
+
+    // Cache just the leaf in mode a. A shared parent that points to this cached leaf must
+    // not be returned to an aspect whose direct dependency owns a different output.
+    for (String label : ImmutableList.of("//a:warm", "//a:both")) {
+      update(
+          ImmutableList.of(label),
+          /* keepGoing= */ false,
+          LOADING_PHASE_THREADS,
+          /* doAnalysis= */ true,
+          new EventBus());
+    }
   }
 }

@@ -1072,6 +1072,192 @@ public class OutputArtifactConflictTest extends BuildIntegrationTestCase {
     events.assertContainsError("is a prefix of the other");
   }
 
+  private void writeTrimmedConflictRules() throws IOException {
+    addOptions("--trim_configured_targets", "--include_config_fragments_provider=transitive");
+    write(
+        "foo/write.bzl",
+        """
+        color = rule(implementation = lambda ctx: [], build_setting = config.string())
+
+        _set_color = transition(
+            implementation = lambda settings, attr: {"//foo:color": attr.color},
+            inputs = [],
+            outputs = ["//foo:color"],
+        )
+
+        ready = rule(
+            implementation = lambda ctx: [],
+            build_setting = config.bool(),
+            attrs = {"dep": attr.label(cfg = _set_color), "color": attr.string()},
+        )
+
+        Written = provider(fields = ["file"])
+
+        def _write(ctx, tree = False):
+            if tree:
+                out = ctx.actions.declare_directory("shared")
+                ctx.actions.run_shell(
+                    outputs = [out],
+                    arguments = [out.path],
+                    command = 'mkdir -p "$1"',
+                )
+            else:
+                out = ctx.actions.declare_file("shared")
+                ctx.actions.write(out, "fixed")
+            return [Written(file = out)]
+
+        writer = rule(
+            implementation = lambda ctx: _write(ctx, ctx.attr.tree),
+            attrs = {"tree": attr.bool()},
+        )
+
+        _writer = aspect(implementation = lambda target, ctx: _write(ctx))
+
+        from_aspect = rule(
+            implementation = lambda ctx: [ctx.attr.dep[Written]],
+            attrs = {"dep": attr.label(aspects = [_writer])},
+        )
+
+        def _pair(ctx):
+            first = ctx.attr.dep[Written].file
+            second = ctx.actions.declare_file(ctx.attr.path)
+            ctx.actions.write(second, "fixed" if ctx.attr.identical else "different")
+            if ctx.attr.identical and first.path != second.path:
+                fail("expected %s, got %s" % (second.path, first.path))
+            return [DefaultInfo(files = depset([first, second]))]
+
+        pair = rule(
+            implementation = _pair,
+            cfg = _set_color,
+            attrs = {
+                "color": attr.string(default = "red"),
+                "dep": attr.label(),
+                "path": attr.string(default = "shared"),
+                "identical": attr.bool(),
+            },
+        )
+        """);
+  }
+
+  /**
+   * The select condition depends on the writer in blue. This makes blue the first requester, even
+   * on a cold build. The selected dependency and its consumer both write in red.
+   */
+  private void writeTrimmedConflict(String writer) throws IOException {
+    writeTrimmedConflictRules();
+    write(
+        "foo/BUILD",
+        """
+        load(":write.bzl", "color", "from_aspect", "pair", "ready", "writer")
+
+        color(name = "color", build_setting_default = "")
+        filegroup(name = "base")
+        writer(name = "file")
+        writer(name = "tree", tree = True)
+        from_aspect(name = "aspect", dep = ":base")
+
+        ready(name = "blue", color = "blue", dep = ":%1$s", build_setting_default = True)
+        config_setting(name = "ready", flag_values = {":blue": "true"})
+        selected = select({":ready": ":%1$s"})
+
+        pair(name = "conflict", dep = selected)
+        pair(name = "prefix", dep = selected, path = "shared/child")
+        pair(name = "same", dep = selected, identical = True)
+        pair(name = "warm", dep = selected, path = "unique")
+        """
+            .formatted(writer));
+  }
+
+  @Test
+  public void trimmingDetectsConflictInRequestedConfiguration(
+      @TestParameter({"file", "aspect"}) String writer) throws Exception {
+    writeTrimmedConflict(writer);
+
+    assertThat(assertThrowsExceptionWhenBuildingTargets(/* keepGoing= */ false, "//foo:conflict"))
+        .isEqualTo(Code.ACTION_CONFLICT);
+  }
+
+  @Test
+  public void trimmingDetectsConflictWithCachedWriter() throws Exception {
+    assume().that(minimizeMemory).isFalse();
+    writeTrimmedConflict("file");
+    buildTarget("//foo:warm");
+
+    assertThat(assertThrowsExceptionWhenBuildingTargets(/* keepGoing= */ false, "//foo:conflict"))
+        .isEqualTo(Code.ACTION_CONFLICT);
+  }
+
+  @Test
+  public void trimmingDetectsPrefixConflictInRequestedConfiguration(
+      @TestParameter({"file", "tree"}) String writer) throws Exception {
+    writeTrimmedConflict(writer);
+
+    assertThat(assertThrowsExceptionWhenBuildingTargets(/* keepGoing= */ false, "//foo:prefix"))
+        .isEqualTo(Code.ARTIFACT_PREFIX_CONFLICT);
+  }
+
+  @Test
+  public void trimmingAcceptsIdenticalWritesAtOnePath(
+      @TestParameter({"file", "aspect"}) String writer) throws Exception {
+    writeTrimmedConflict(writer);
+
+    buildTarget("//foo:same");
+  }
+
+  @Test
+  public void trimmingDetectsConflictWhenRuleComparesActionlessDependencies(
+      @TestParameter({"target", "target[TokenInfo]"}) String compared) throws Exception {
+    writeTrimmedConflictRules();
+    write(
+        "foo/identity.bzl",
+        """
+        TokenInfo = provider(fields = ["token"])
+        leaf = rule(implementation = lambda ctx: [TokenInfo(token = depset([1]))])
+
+        def _value(target):
+            return %s
+
+        def _conditional(ctx):
+            red = _value(ctx.attr.red[0])
+            if red != _value(ctx.attr.also_red[0]):
+                fail("expected the same configured dependency")
+            if red != _value(ctx.attr.blue[0]):
+                out = ctx.actions.declare_file("shared")
+                ctx.actions.write(out, "conflict")
+                return [DefaultInfo(files = depset([out]))]
+            return []
+
+        def _leaf(color):
+            cfg = transition(
+                implementation = lambda settings, attr: {"//foo:color": color},
+                inputs = [],
+                outputs = ["//foo:color"],
+            )
+            return attr.label(cfg = cfg, default = ":leaf")
+
+        conditional = rule(
+            implementation = _conditional,
+            attrs = {"red": _leaf("red"), "also_red": _leaf("red"), "blue": _leaf("blue")},
+        )
+        """
+            .formatted(compared));
+    write(
+        "foo/BUILD",
+        """
+        load(":write.bzl", "color")
+        load(":identity.bzl", "conditional", "leaf")
+
+        color(name = "color", build_setting_default = "")
+        leaf(name = "leaf")
+        genrule(name = "fixed", outs = ["shared"], cmd = "touch $@")
+        conditional(name = "conditional")
+        filegroup(name = "both", srcs = [":fixed", ":conditional"])
+        """);
+
+    assertThat(assertThrowsExceptionWhenBuildingTargets(/* keepGoing= */ false, "//foo:both"))
+        .isEqualTo(Code.ACTION_CONFLICT);
+  }
+
   private void skipTheRestIfSkymeldAndMinimizeMemory() {
     assume().that(skymeld && minimizeMemory).isFalse();
   }

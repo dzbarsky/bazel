@@ -910,6 +910,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     map.put(SkyFunctions.MACRO_INSTANCE, new MacroInstanceFunction());
     map.put(SkyFunctions.EVAL_MACRO, new EvalMacroFunction(pkgFactory, cpuBoundSemaphore));
     map.put(SkyFunctions.NON_FINALIZER_PACKAGE_PIECES, new NonFinalizerPackagePiecesFunction());
+    map.put(SkyFunctions.SOURCE_FILE_GROUP, new SourceFileGroup.Function());
     map.put(SkyFunctions.TARGET_PATTERN_ERROR, new TargetPatternErrorFunction());
     map.put(TransitiveTargetKey.NAME, new TransitiveTargetFunction());
     map.put(Label.TRANSITIVE_TRAVERSAL, new TransitiveTraversalFunction());
@@ -1327,7 +1328,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   }
 
   private static boolean isAnalysisPhaseKey(SkyKey key) {
-    return isAnalysisPhaseActionLookupKey(key) || key instanceof GenAnalysisQueryKey;
+    return isAnalysisPhaseActionLookupKey(key) || key instanceof ConfiguredTargetDependencyGroup;
   }
 
   protected SkyframeProgressReceiver newSkyframeProgressReceiver() {
@@ -1634,6 +1635,11 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       }
     }
     if (discardType.discardsAnalysis()) {
+      // With no incremental graph the source CTs are also removed. Don't keep them alive
+      // just because their prerequisites were fetched together.
+      if (!trackIncrementalState && functionName.equals(SkyFunctions.SOURCE_FILE_GROUP)) {
+        return true;
+      }
       if (entry.getValue() instanceof GenAnalysisQueryValue query) {
         query.clear();
       } else if (functionName.equals(SkyFunctions.CONFIGURED_TARGET)) {
@@ -4584,7 +4590,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     private static final int BATCH_SIZE = 64;
     private final MemoizingEvaluator evaluator;
     private final ActionLookupValuesTraversal traversal;
-    private final Set<ActionLookupKey> seen = Sets.newConcurrentHashSet();
+    private final Set<SkyKey> seen = Sets.newConcurrentHashSet();
 
     private TransitiveActionLookupKeysCollector(
         MemoizingEvaluator evaluator, ActionLookupValuesTraversal traversal) {
@@ -4598,7 +4604,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
               "find-action-lookup-values-in-build", Runtime.getRuntime().availableProcessors());
       try {
         List<Future<?>> futures = new ArrayList<>();
-        ArrayList<ActionLookupKey> batch = new ArrayList<>(BATCH_SIZE);
+        ArrayList<SkyKey> batch = new ArrayList<>(BATCH_SIZE);
         for (ActionLookupKey key : roots) {
           if (seen.add(key)) {
             batch.add(key);
@@ -4626,9 +4632,9 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     // Walk short chains locally. Split wide frontiers into independently stealable batches
     // without allocating a task and a list of children for every configured target.
     private final class VisitBatch extends CountedCompleter<Void> {
-      private final ArrayList<ActionLookupKey> pending;
+      private final ArrayList<SkyKey> pending;
 
-      private VisitBatch(@Nullable VisitBatch parent, ArrayList<ActionLookupKey> pending) {
+      private VisitBatch(@Nullable VisitBatch parent, ArrayList<SkyKey> pending) {
         super(parent);
         this.pending = pending;
       }
@@ -4637,7 +4643,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       public void compute() {
         try {
           while (!pending.isEmpty()) {
-            ActionLookupKey key = pending.removeLast();
+            SkyKey key = pending.removeLast();
             NodeEntry entry = evaluator.getExistingEntryAtCurrentlyEvaluatingVersion(key);
             if (entry == null || !entry.isDone()) {
               continue;
@@ -4646,14 +4652,18 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
             if (value == null) {
               continue;
             }
-            traversal.accumulate(key, value);
+            if (key instanceof ActionLookupKey owner) {
+              traversal.accumulate(owner, value);
+            }
             for (SkyKey dep : entry.getDirectDeps()) {
               // Query scope nodes do not contribute actions. Platform edges do.
               if (dep.functionName().equals(SkyFunctions.PLATFORM)) {
                 dep = PlatformFunction.configuredTargetDep((PlatformValue.Key) dep.argument());
               }
-              if (dep instanceof ActionLookupKey depKey && seen.add(depKey)) {
-                pending.add(depKey);
+              // Visit leaf sources in groups too so analysis metrics still count each target.
+              if ((dep instanceof ActionLookupKey || dep instanceof SourceFileGroup.Key)
+                  && seen.add(dep)) {
+                pending.add(dep);
                 if (pending.size() == 2 * BATCH_SIZE) {
                   var split = pending.subList(BATCH_SIZE, 2 * BATCH_SIZE);
                   VisitBatch child = new VisitBatch(this, new ArrayList<>(split));

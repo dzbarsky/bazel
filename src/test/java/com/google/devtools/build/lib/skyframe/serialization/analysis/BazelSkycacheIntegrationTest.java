@@ -179,8 +179,7 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
                           PackedFingerprint.readFrom(input);
                       default -> throw new IOException("Unexpected cache entry header");
                     };
-                if (dataType == DataType.DATA_TYPE_ANALYSIS_NODE
-                    && !failingStore.changedFiles.isEmpty()) {
+                if (invalidationFingerprint != null && !failingStore.changedFiles.isEmpty()) {
                   var deserializer =
                       new FileDependencyDeserializer(
                           commandExecutor, FingerprintValueService.NONPROD_FINGERPRINTER);
@@ -199,7 +198,11 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
                         case NestedMatchResult value -> value;
                         case FutureNestedMatchResult future -> future.get();
                       };
-                  if (match instanceof MatchIndicator indicator && indicator.isMatch()) {
+                  boolean executionInputChanged =
+                      dataType == DataType.DATA_TYPE_EXECUTION_NODE
+                          && match instanceof NestedMatchResultTypes.SourceMatch;
+                  if (executionInputChanged
+                      || (match instanceof MatchIndicator indicator && indicator.isMatch())) {
                     return immediateFuture(
                         LookupResult.forMiss(MissReason.MISS_REASON_INVALIDATED));
                   }
@@ -634,6 +637,58 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
         .isEqualTo("second\n");
   }
 
+  @Test
+  public void cachedSourceListPreservesQueryEdgesAndReadsEditedInputs() throws Exception {
+    for (int i = 0; i < 100; i++) {
+      write("p/" + i + ".src", "original");
+    }
+    write(
+        "p/defs.bzl",
+        """
+        def _impl(ctx):
+            out = ctx.actions.declare_file("out")
+            ctx.actions.expand_template(template = ctx.files.srcs[1], output = out, substitutions = {})
+            return [DefaultInfo(files = depset([out]))]
+        render = rule(implementation = _impl, attrs = {"srcs": attr.label_list(allow_files = True)})
+        """);
+    write(
+        "p/BUILD",
+        """
+        load(":defs.bzl", "render")
+        render(name = "render", srcs = ["%d.src" % i for i in range(100)],
+               visibility = ["//visibility:public"])
+        """);
+    write(
+        "queries/BUILD",
+        """
+        gencquery(name = "report", expression = "rdeps(deps(//p:render), //p:1.src, 1)",
+                  scope = ["//p:render"], output = "starlark")
+        """);
+    addOptions("--trim_configured_targets", "--experimental_active_directories=");
+    assertUploadSuccess("//p:render");
+
+    getSkyframeExecutor().resetEvaluator();
+    failingStore.changedFiles = ImmutableList.of("unrelated/file");
+    assertDownloadSuccess("//queries:report");
+    assertThat(
+            getLabels(filterKeys(getSkycacheListener().getCacheHits(), ConfiguredTargetKey.class)))
+        .contains(parseCanonicalUnchecked("//p:render"));
+    assertThat(
+            readContentAsByteArray(getArtifacts("//queries:report").iterator().next())
+                .toStringUtf8())
+        .isEqualTo("@@//p:1.src\n@@//p:render\n");
+
+    write("p/1.src", "edited");
+    getSkyframeExecutor().resetEvaluator();
+    failingStore.changedFiles = ImmutableList.of("p/1.src");
+    buildTarget("//p:render");
+    assertThat(
+            getLabels(filterKeys(getSkycacheListener().getCacheHits(), ConfiguredTargetKey.class)))
+        .contains(parseCanonicalUnchecked("//p:render"));
+    assertThat(readContentAsByteArray(getArtifacts("//p:render").iterator().next()).toStringUtf8())
+        .isEqualTo("edited\n");
+  }
+
   private enum InvalidAnalysisEntry {
     BARE_VALUE,
     MISSING_EDGES,
@@ -694,7 +749,8 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
             parseCanonicalUnchecked("@@bazel_tools//tools/jdk:toolchain_type"),
             parseCanonicalUnchecked("@@bazel_tools//tools/jdk:dummy_java_toolchain"));
     assertThat(getLabels(filterKeys(serializedKeys, AspectKey.class)))
-        .containsAtLeast(parseCanonicalUnchecked("//bar:one"), parseCanonicalUnchecked("//bar:two"));
+        .containsAtLeast(
+            parseCanonicalUnchecked("//bar:one"), parseCanonicalUnchecked("//bar:two"));
   }
 
   @Test

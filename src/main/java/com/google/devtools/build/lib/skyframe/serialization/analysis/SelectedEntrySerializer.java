@@ -43,8 +43,8 @@ import com.google.devtools.build.lib.profiler.CounterSeriesCollector;
 import com.google.devtools.build.lib.profiler.CounterSeriesTask;
 import com.google.devtools.build.lib.profiler.CounterSeriesTask.Color;
 import com.google.devtools.build.lib.profiler.Profiler;
-import com.google.devtools.build.lib.rules.genquery.GenAnalysisQueryKey;
 import com.google.devtools.build.lib.rules.genquery.GenAqueryDirectoryInfo;
+import com.google.devtools.build.lib.skyframe.ConfiguredTargetDependencyGroup;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.EmptyFileOpNode;
@@ -636,7 +636,7 @@ final class SelectedEntrySerializer {
     if (!excluded.isEmpty()) {
       directDeps = Iterables.filter(directDeps, dependency -> !excluded.contains(dependency));
     }
-    return GenAnalysisQueryKey.queryDependencies(directDeps);
+    return ConfiguredTargetDependencyGroup.queryDependencies(directDeps);
   }
 
   @Nullable

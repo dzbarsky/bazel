@@ -231,8 +231,6 @@ public final class ConfiguredTargetFactory {
       @Nullable NestedSet<Package.Metadata> transitivePackages,
       ExecGroupCollection.Builder execGroupCollectionBuilder,
       @Nullable StarlarkAttributeTransitionProvider starlarkExecTransition,
-      @Nullable RequiredConfigFragmentsProvider requiredConfigFragments,
-      boolean isExemptFromTrimming,
       boolean dependsOnFileKey)
       throws IOException,
           InterruptedException,
@@ -255,9 +253,7 @@ public final class ConfiguredTargetFactory {
             toolchainContexts,
             transitivePackages,
             execGroupCollectionBuilder,
-            starlarkExecTransition,
-            requiredConfigFragments,
-            isExemptFromTrimming);
+            starlarkExecTransition);
       } finally {
         CurrentRuleTracker.endConfiguredTarget();
       }
@@ -416,9 +412,7 @@ public final class ConfiguredTargetFactory {
       @Nullable ToolchainCollection<ResolvedToolchainContext> toolchainContexts,
       @Nullable NestedSet<Package.Metadata> transitivePackages,
       ExecGroupCollection.Builder execGroupCollectionBuilder,
-      @Nullable StarlarkAttributeTransitionProvider starlarkExecTransition,
-      @Nullable RequiredConfigFragmentsProvider requiredConfigFragments,
-      boolean isExemptFromTrimming)
+      @Nullable StarlarkAttributeTransitionProvider starlarkExecTransition)
       throws IOException,
           InterruptedException,
           ActionConflictException,
@@ -445,18 +439,15 @@ public final class ConfiguredTargetFactory {
                     prerequisiteMap, env.getEventHandler(), rule))
             .setExecGroupCollectionBuilder(execGroupCollectionBuilder)
             .setRequiredConfigFragments(
-                requiredConfigFragments != null
-                    ? requiredConfigFragments
-                    : RequiredFragmentsUtil.getRuleRequiredFragmentsIfEnabled(
-                        rule,
-                        configuration,
-                        ruleClassProvider.getFragmentRegistry().getUniversalFragments(),
-                        configConditions,
-                        Iterables.transform(
-                            prerequisiteMap.values(), ConfiguredTargetAndData::getConfiguredTarget),
-                        toolchainContexts,
-                        starlarkExecTransition))
-            .setExemptFromTrimming(isExemptFromTrimming)
+                RequiredFragmentsUtil.getRuleRequiredFragmentsIfEnabled(
+                    rule,
+                    configuration,
+                    ruleClassProvider.getFragmentRegistry().getUniversalFragments(),
+                    configConditions,
+                    Iterables.transform(
+                        prerequisiteMap.values(), ConfiguredTargetAndData::getConfiguredTarget),
+                    toolchainContexts,
+                    starlarkExecTransition))
             .setTransitivePackagesForRunfileRepoMappingManifest(transitivePackages)
             .setConflictFinder(conflictFinder)
             .setAllowMaterializerRuleRealDeps(ruleClass.materializerRuleAllowsRealDeps())
@@ -723,8 +714,7 @@ public final class ConfiguredTargetFactory {
       BuildConfigurationValue aspectConfiguration,
       @Nullable NestedSet<Package.Metadata> transitivePackages,
       AspectKeyCreator.AspectKey aspectKey,
-      StarlarkAttributeTransitionProvider starlarkExecTransition,
-      @Nullable RequiredConfigFragmentsProvider requiredConfigFragments)
+      StarlarkAttributeTransitionProvider starlarkExecTransition)
       throws IOException,
           InterruptedException,
           ActionConflictException,
@@ -745,22 +735,19 @@ public final class ConfiguredTargetFactory {
             .setExecGroupCollectionBuilder(execGroupCollectionBuilder)
             .setExecProperties(ImmutableMap.of())
             .setRequiredConfigFragments(
-                requiredConfigFragments != null
-                    ? requiredConfigFragments
-                    : RequiredFragmentsUtil.getAspectRequiredFragmentsIfEnabled(
-                        aspect,
-                        aspectFactory,
-                        associatedTarget.getAssociatedRule(),
-                        aspectConfiguration,
-                        ruleClassProvider.getFragmentRegistry().getUniversalFragments(),
-                        configConditions,
-                        Iterables.concat(
-                            Iterables.transform(
-                                prerequisiteMap.values(),
-                                ConfiguredTargetAndData::getConfiguredTarget),
-                            ImmutableList.of(configuredTarget)),
-                        toolchainContexts,
-                        starlarkExecTransition))
+                RequiredFragmentsUtil.getAspectRequiredFragmentsIfEnabled(
+                    aspect,
+                    aspectFactory,
+                    associatedTarget.getAssociatedRule(),
+                    aspectConfiguration,
+                    ruleClassProvider.getFragmentRegistry().getUniversalFragments(),
+                    configConditions,
+                    Iterables.concat(
+                        Iterables.transform(
+                            prerequisiteMap.values(), ConfiguredTargetAndData::getConfiguredTarget),
+                        ImmutableList.of(configuredTarget)),
+                    toolchainContexts,
+                    starlarkExecTransition))
             .setTransitivePackagesForRunfileRepoMappingManifest(transitivePackages)
             .setConflictFinder(conflictFinder)
             .build();

@@ -876,7 +876,10 @@ java_library(
 
 java_library(
     name = "configured_target_key",
-    srcs = ["ConfiguredTargetKey.java"],
+    srcs = [
+        "ConfiguredTargetDependencyGroup.java",
+        "ConfiguredTargetKey.java",
+    ],
     deps = [
         ":sky_functions",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_key",
@@ -890,6 +893,7 @@ java_library(
         "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
         "//third_party/java/error_prone:annotations",
         "//third_party/java/guava:base",
+        "//third_party/java/guava:collect",
         "//third_party/java/jsr305_annotations",
         "//third_party/java/protobuf:protobuf_lite",
     ],
@@ -4068,6 +4072,7 @@ java_library(
         ":skyframe_package_manager",
         ":skyframe_stats",
         ":skyvalue_retriever_utils",
+        ":source_file_group",
         ":starlark_aspect_factory",
         ":starlark_build_settings_details_function",
         ":starlark_builtins_value",
@@ -4132,8 +4137,6 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/analysis:inconsistent_aspect_order_exception",
         "//src/main/java/com/google/devtools/build/lib/analysis:inconsistent_null_config_exception",
         "//src/main/java/com/google/devtools/build/lib/analysis:platform_options",
-        "//src/main/java/com/google/devtools/build/lib/analysis:required_config_fragments_provider",
-        "//src/main/java/com/google/devtools/build/lib/analysis:required_fragments_util",
         "//src/main/java/com/google/devtools/build/lib/analysis:resolved_toolchain_context",
         "//src/main/java/com/google/devtools/build/lib/analysis:starlark/starlark_attribute_transition_provider",
         "//src/main/java/com/google/devtools/build/lib/analysis:starlark/starlark_build_settings_details_value",
@@ -4438,5 +4441,24 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/vfs",
         "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
         "//third_party/java/guava:collect",
+    ],
+)
+
+java_library(
+    name = "source_file_group",
+    srcs = ["SourceFileGroup.java"],
+    deps = [
+        ":configured_target_key",
+        ":configured_value_creation_exception",
+        ":sky_functions",
+        "//src/main/java/com/google/devtools/build/lib/analysis:configured_target_value",
+        "//src/main/java/com/google/devtools/build/lib/analysis:inconsistent_null_config_exception",
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/packages:no_such_package_exception",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization/autocodec",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization:visible-for-serialization",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//third_party/java/guava:collect",
+        "//third_party/java/jsr305_annotations",
     ],
 )

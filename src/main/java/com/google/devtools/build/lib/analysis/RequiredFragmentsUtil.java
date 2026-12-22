@@ -17,12 +17,8 @@ package com.google.devtools.build.lib.analysis;
 import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.common.collect.Collections2;
-import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Sets;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
 import com.google.devtools.build.lib.analysis.config.BuildOptionDetails;
-import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.analysis.config.ConfigConditions;
 import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.analysis.config.CoreOptions.IncludeConfigFragmentsEnum;
@@ -42,11 +38,8 @@ import com.google.devtools.build.lib.packages.Rule;
 import com.google.devtools.build.lib.packages.RuleClass;
 import com.google.devtools.build.lib.packages.RuleTransitionData;
 import com.google.devtools.build.lib.packages.Type;
-import com.google.devtools.build.lib.rules.config.FeatureFlagValue;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetAndData;
-import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
 
 /**
@@ -59,84 +52,6 @@ import javax.annotation.Nullable;
  * com.google.devtools.build.lib.query2.cquery.CqueryOptions#showRequiredConfigFragments}.
  */
 public final class RequiredFragmentsUtil {
-
-  private record ReplacedConfigKey(
-      BuildConfigurationKey configuration,
-      @Nullable BuildOptions fallbackOptions,
-      ImmutableSet<Label> requiredStarlarkOptions) {}
-
-  private static volatile ConcurrentHashMap<ReplacedConfigKey, BuildConfigurationKey>
-      replacedConfigCache = new ConcurrentHashMap<>();
-
-  public static void clearCaches() {
-    replacedConfigCache = new ConcurrentHashMap<>();
-  }
-
-  /**
-   * Returns {@code configuration} with every Starlark build setting not in {@code
-   * requiredStarlarkOptions} removed. Native options are preserved unchanged.
-   */
-  public static BuildConfigurationKey removeUnrequiredStarlarkOptions(
-      BuildConfigurationKey configuration, ImmutableSet<Label> requiredStarlarkOptions) {
-    return replaceUnrequiredStarlarkOptions(
-        configuration, requiredStarlarkOptions, /* fallbackOptions= */ null);
-  }
-
-  /**
-   * Returns {@code configuration} with every Starlark build setting not in {@code
-   * requiredStarlarkOptions} replaced by its value in {@code fallbackOptions} (or removed if {@code
-   * fallbackOptions} is null or does not set it). Native options and {@code config_feature_flag}
-   * entries are preserved from {@code configuration} unchanged.
-   */
-  public static BuildConfigurationKey replaceUnrequiredStarlarkOptions(
-      BuildConfigurationKey configuration,
-      ImmutableSet<Label> requiredStarlarkOptions,
-      @Nullable BuildOptions fallbackOptions) {
-    if (fallbackOptions != null && configuration.getOptions().equals(fallbackOptions)) {
-      return configuration;
-    }
-    if (configuration.getOptions().getStarlarkOptions().isEmpty()
-        && (fallbackOptions == null || fallbackOptions.getStarlarkOptions().isEmpty())) {
-      return configuration;
-    }
-    return replacedConfigCache.computeIfAbsent(
-        new ReplacedConfigKey(configuration, fallbackOptions, requiredStarlarkOptions),
-        RequiredFragmentsUtil::computeReplacedStarlarkOptions);
-  }
-
-  private static BuildConfigurationKey computeReplacedStarlarkOptions(ReplacedConfigKey key) {
-    BuildConfigurationKey configuration = key.configuration();
-    ImmutableSet<Label> requiredStarlarkOptions = key.requiredStarlarkOptions();
-    BuildOptions keyOptions = configuration.getOptions();
-    ImmutableMap<Label, Object> starlarkOptions = keyOptions.getStarlarkOptions();
-    ImmutableMap<Label, Object> fallbackStarlarkOptions =
-        key.fallbackOptions() == null
-            ? ImmutableMap.of()
-            : key.fallbackOptions().getStarlarkOptions();
-    BuildOptions.Builder options = null;
-    for (Label setting : Sets.union(starlarkOptions.keySet(), fallbackStarlarkOptions.keySet())) {
-      Object currentValue = starlarkOptions.get(setting);
-      Object fallbackValue = fallbackStarlarkOptions.get(setting);
-      if (requiredStarlarkOptions.contains(setting)
-          || currentValue instanceof FeatureFlagValue
-          || fallbackValue instanceof FeatureFlagValue
-          || Objects.equals(currentValue, fallbackValue)) {
-        continue;
-      }
-      if (options == null) {
-        options = keyOptions.toBuilder();
-      }
-      if (fallbackValue != null) {
-        options.addStarlarkOption(setting, fallbackValue);
-      } else {
-        options.removeStarlarkOption(setting);
-      }
-    }
-    if (options == null) {
-      return configuration;
-    }
-    return BuildConfigurationKey.create(options.build());
-  }
 
   /**
    * Returns a {@link RequiredConfigFragmentsProvider} identifying all pieces of configuration a

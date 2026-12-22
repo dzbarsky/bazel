@@ -39,6 +39,7 @@ import com.google.devtools.build.lib.analysis.config.transitions.ConfigurationTr
 import com.google.devtools.build.lib.analysis.config.transitions.NoTransition;
 import com.google.devtools.build.lib.analysis.config.transitions.TransitionCollector;
 import com.google.devtools.build.lib.analysis.config.transitions.TransitionFactory.TransitionCreationException;
+import com.google.devtools.build.lib.analysis.producers.ConfiguredTargetAndDataProducer.SourceLookups;
 import com.google.devtools.build.lib.analysis.producers.DependencyMapProducer.MaterializerException;
 import com.google.devtools.build.lib.analysis.starlark.StarlarkTransition.TransitionException;
 import com.google.devtools.build.lib.analysis.test.AnalysisFailureInfo;
@@ -276,9 +277,10 @@ final class DependencyProducer
     }
 
     private StateMachine resume(Tasks tasks) {
+      var sources = SourceLookups.create(edges.size(), edges.getFirst().parameters);
       for (var edge : edges) {
         StateMachine next = edge.processTransitionResult(tasks);
-        if (next != DONE) {
+        if (next != DONE && (sources == null || !sources.collect(tasks, edge.kind, next))) {
           tasks.enqueue(next);
         }
       }

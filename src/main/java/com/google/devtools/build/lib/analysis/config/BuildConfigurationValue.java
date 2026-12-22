@@ -31,7 +31,6 @@ import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.BuildConfigurationEvent;
 import com.google.devtools.build.lib.actions.CommandLineLimits;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
-import com.google.devtools.build.lib.analysis.config.CoreOptions.IncludeConfigFragmentsEnum;
 import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
 import com.google.devtools.build.lib.analysis.starlark.StarlarkBuildSettingsDetailsValue;
 import com.google.devtools.build.lib.analysis.test.TestConfiguration.TestOptions;
@@ -185,17 +184,6 @@ public class BuildConfigurationValue
                     coreOptions.getCpu(),
                     Joiner.on(", ").join(coreOptions.getAllowedCpuValues()))));
       }
-    }
-    if (coreOptions.getTrimConfiguredTargets()
-        && coreOptions.getIncludeRequiredConfigFragmentsProvider()
-            != IncludeConfigFragmentsEnum.TRANSITIVE
-        && coreOptions.getIncludeRequiredConfigFragmentsProvider()
-            != IncludeConfigFragmentsEnum.TRANSITIVE_STARLARK_ONLY) {
-      reporter.handle(
-          Event.error(
-              "--trim_configured_targets requires"
-                  + " --include_config_fragments_provider=transitive or"
-                  + " --include_config_fragments_provider=transitive_starlark_only"));
     }
 
     for (Fragment fragment : fragments.values()) {

@@ -75,9 +75,7 @@ public final class RuleConfiguredTarget extends AbstractConfiguredTarget {
   /** A set of this target's implicitDeps. */
   private final ImmutableList<ConfiguredTargetKey> implicitDeps;
 
-  /**
-   * Many configured targets share the same implicit dependencies.
-   */
+  /** Many configured targets share the same implicit dependencies. */
   private static final Interner<ImmutableList<ConfiguredTargetKey>> IMPLICIT_DEPS_INTERNER =
       BlazeInterners.newWeakInterner();
 
@@ -95,7 +93,6 @@ public final class RuleConfiguredTarget extends AbstractConfiguredTarget {
       ActionLookupKey actionLookupKey,
       NestedSet<PackageGroupContents> visibility,
       boolean isCreatedInSymbolicMacro,
-      boolean isExemptFromTrimming,
       boolean hasOversizedTransitiveClosureTag,
       TransitiveInfoProviderMap providers,
       ImmutableMap<Label, ConfigMatchingProvider> configConditions,
@@ -109,13 +106,10 @@ public final class RuleConfiguredTarget extends AbstractConfiguredTarget {
     checkState(providers.getProvider(FilesToRunProvider.class) != null, actionLookupKey);
 
     // The incoming map is already immutable. Only markers require another snapshot.
-    if (isCreatedInSymbolicMacro || isExemptFromTrimming || hasOversizedTransitiveClosureTag) {
+    if (isCreatedInSymbolicMacro || hasOversizedTransitiveClosureTag) {
       var builder = new TransitiveInfoProviderMapBuilder().addAll(providers);
       if (isCreatedInSymbolicMacro) {
         builder.add(CreatedInSymbolicMacroMarker.INSTANCE);
-      }
-      if (isExemptFromTrimming) {
-        builder.add(TrimmingExemptMarker.INSTANCE);
       }
       if (hasOversizedTransitiveClosureTag) {
         builder.add(OversizedTransitiveClosureMarker.INSTANCE);
@@ -138,7 +132,6 @@ public final class RuleConfiguredTarget extends AbstractConfiguredTarget {
         ruleContext.getOwner(),
         ruleContext.getVisibility(),
         /* isCreatedInSymbolicMacro= */ ruleContext.getRule().isCreatedInSymbolicMacro(),
-        /* isExemptFromTrimming= */ ruleContext.isExemptFromTrimming(),
         /* hasOversizedTransitiveClosureTag= */ TargetUtils.hasOversizedTransitiveClosureTag(
             ruleContext.getRule()),
         providers,
@@ -169,7 +162,6 @@ public final class RuleConfiguredTarget extends AbstractConfiguredTarget {
         actionLookupKey,
         visibility,
         isCreatedInSymbolicMacro,
-        /* isExemptFromTrimming= */ false,
         /* hasOversizedTransitiveClosureTag= */ false,
         providers,
         configConditions,
@@ -227,18 +219,6 @@ public final class RuleConfiguredTarget extends AbstractConfiguredTarget {
   }
 
   /**
-   * Marker provider indicating this pass-through wrapper target is exempted from {@code
-   * --trim_configured_targets} because it wraps an exempt prerequisite.
-   */
-  @VisibleForSerialization
-  static final class TrimmingExemptMarker implements TransitiveInfoProvider {
-    @SerializationConstant @VisibleForSerialization
-    static final TrimmingExemptMarker INSTANCE = new TrimmingExemptMarker();
-
-    private TrimmingExemptMarker() {}
-  }
-
-  /**
    * Marker provider indicating this rule has the {@link
    * TargetUtils#OVERSIZED_TRANSITIVE_CLOSURE_TAG} tag.
    */
@@ -253,14 +233,6 @@ public final class RuleConfiguredTarget extends AbstractConfiguredTarget {
   @Override
   public boolean isCreatedInSymbolicMacro() {
     return getProvider(CreatedInSymbolicMacroMarker.class) != null;
-  }
-
-  /**
-   * Returns whether this target was marked exempt from {@code --trim_configured_targets} as a
-   * pass-through wrapper around an exempt prerequisite.
-   */
-  public boolean isExemptFromTrimming() {
-    return getProvider(TrimmingExemptMarker.class) != null;
   }
 
   /** Returns whether this rule has the {@link TargetUtils#OVERSIZED_TRANSITIVE_CLOSURE_TAG} tag. */

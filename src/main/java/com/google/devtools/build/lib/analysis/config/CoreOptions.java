@@ -87,9 +87,9 @@ public abstract class CoreOptions extends FragmentOptions implements Cloneable {
       documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
       effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
       help =
-          "Enable trimming of unneeded Starlark options from configured targets. Requires"
-              + " --include_config_fragments_provider=transitive or"
-              + " --include_config_fragments_provider=transitive_starlark_only.")
+          "Reduce configured-target graph edges by sharing lookups of identical lists of source"
+              + " prerequisites. Each rule and aspect retains its requested configuration and"
+              + " actions.")
   public abstract boolean getTrimConfiguredTargets();
 
   @Option(
@@ -100,8 +100,8 @@ public abstract class CoreOptions extends FragmentOptions implements Cloneable {
       documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
       effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
       help =
-          "Comma-separated list of rule names that are exempted from"
-              + " --trim_configured_targets.")
+          "Comma-separated list of rule classes whose prerequisites are resolved individually"
+              + " under --trim_configured_targets.")
   public abstract List<String> getTrimConfiguredTargetsExemptRules();
 
   public abstract void setTrimConfiguredTargetsExemptRules(List<String> value);

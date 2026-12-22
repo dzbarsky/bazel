@@ -22,6 +22,7 @@ import com.google.devtools.build.lib.analysis.ConfiguredObjectValue;
 import com.google.devtools.build.lib.analysis.ConfiguredTargetValue;
 import com.google.devtools.build.lib.cmdline.RepositoryMapping;
 import com.google.devtools.build.lib.rules.genquery.GenQueryOutputStream.GenQueryResult;
+import com.google.devtools.build.lib.skyframe.ConfiguredTargetDependencyGroup;
 import com.google.devtools.build.lib.skyframe.PackageValue;
 import com.google.devtools.build.lib.skyframe.PrecomputedValue;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
@@ -148,7 +149,7 @@ public final class GenAnalysisQueryFunction implements SkyFunction {
                     Iterables.filter(directDeps, dependency -> !excluded.contains(dependency));
               }
             }
-            deps = GenAnalysisQueryKey.queryDependencies(directDeps);
+            deps = ConfiguredTargetDependencyGroup.queryDependencies(directDeps);
           }
           state.directDeps.put(key, deps);
           next.addAll(deps);

@@ -90,6 +90,8 @@ public final class SkyFunctions {
   public static final SkyFunctionName TARGET_PATTERN_PHASE =
       SkyFunctionName.createNonHermetic("TARGET_PATTERN_PHASE");
   static final SkyFunctionName RECURSIVE_PKG = SkyFunctionName.createHermetic("RECURSIVE_PKG");
+  public static final SkyFunctionName SOURCE_FILE_GROUP =
+      SkyFunctionName.createHermetic("SOURCE_FILE_GROUP");
   public static final SkyFunctionName CONFIGURED_TARGET =
       SkyFunctionName.createHermetic("CONFIGURED_TARGET");
   static final SkyFunctionName ACTION_LOOKUP_CONFLICT_FINDING =

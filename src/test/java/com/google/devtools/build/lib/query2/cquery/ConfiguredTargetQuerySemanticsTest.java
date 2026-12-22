@@ -107,6 +107,36 @@ public class ConfiguredTargetQuerySemanticsTest extends ConfiguredTargetQueryTes
   }
 
   @Test
+  public void sharedSourcesAreDepthOneDependenciesOfOnlyTheirCurrentConsumers() throws Exception {
+    ((PostAnalysisQueryHelper<CqueryNode>) helper).useConfiguration("--trim_configured_targets");
+    var expected = ImmutableList.<String>builder().add("//p:a");
+    for (int i = 0; i < 100; i++) {
+      writeFile("p/" + i + ".src");
+      expected.add("//p:" + i + ".src");
+    }
+    String otherConsumers =
+        """
+        filegroup(name = "b", srcs = glob(["*.src"]))
+        filegroup(name = "c", srcs = glob(["*.src"], exclude = ["99.src"]))
+        filegroup(name = "unrelated", srcs = ["99.src"])
+        """;
+    writeFile("p/BUILD", "filegroup(name = 'a', srcs = glob(['*.src']))", otherConsumers);
+    helper.setUniverseScope("//p:all");
+    helper.setQuerySettings(Setting.NO_IMPLICIT_DEPS);
+    assertThat(evalToListOfStrings("deps(//p:a, 1)")).containsExactlyElementsIn(expected.build());
+    helper.setQuerySettings();
+    String reverse = "rdeps(deps(//p:all), //p:1.src, 1)";
+    assertThat(evalToListOfStrings(reverse))
+        .containsExactly("//p:1.src", "//p:a", "//p:b", "//p:c");
+
+    overwriteFile(
+        "p/BUILD",
+        "filegroup(name = 'a', srcs = glob(['*.src'], exclude = ['1.src']))",
+        otherConsumers);
+    assertThat(evalToListOfStrings(reverse)).containsExactly("//p:1.src", "//p:b", "//p:c");
+  }
+
+  @Test
   public void testGenCqueryScopePreservesRuleTransitionInstances() throws Exception {
     ((PostAnalysisQueryHelper<CqueryNode>) helper)
         .useConfiguration("--platform_suffix=one", "--notrim_test_configuration");

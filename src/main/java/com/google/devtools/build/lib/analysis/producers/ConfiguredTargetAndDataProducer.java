@@ -14,15 +14,20 @@
 package com.google.devtools.build.lib.analysis.producers;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
 import com.google.devtools.build.lib.analysis.ConfiguredTarget;
 import com.google.devtools.build.lib.analysis.ConfiguredTargetValue;
+import com.google.devtools.build.lib.analysis.DependencyKind;
 import com.google.devtools.build.lib.analysis.InconsistentNullConfigException;
 import com.google.devtools.build.lib.analysis.TransitiveDependencyState;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
+import com.google.devtools.build.lib.analysis.config.CoreOptions;
+import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.packages.InputFile;
 import com.google.devtools.build.lib.packages.NoSuchTargetException;
 import com.google.devtools.build.lib.packages.NoSuchThingException;
 import com.google.devtools.build.lib.packages.Package;
+import com.google.devtools.build.lib.packages.Rule;
 import com.google.devtools.build.lib.packages.Target;
 import com.google.devtools.build.lib.skyframe.BaseTargetPrerequisitesSupplier;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetAndData;
@@ -30,8 +35,10 @@ import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.ConfiguredValueCreationException;
 import com.google.devtools.build.lib.skyframe.PackageValue;
 import com.google.devtools.build.lib.skyframe.RemoteConfiguredTargetValue;
+import com.google.devtools.build.lib.skyframe.SourceFileGroup;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.state.StateMachine;
+import java.util.ArrayList;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
 
@@ -266,5 +273,86 @@ public final class ConfiguredTargetAndDataProducer
         new ConfiguredTargetAndData(configuredTarget, target, configurationValue, transitionKeys),
         outputIndex);
     return next;
+  }
+
+  /**
+   * Batches resolved lookups of same-package leaf sources during rule analysis. Each edge has
+   * already applied its transition and requested an unconfigured file. Keep dependencies with
+   * visibility edges on the direct path so that cycles still report the individual target edge.
+   */
+  static final class SourceLookups {
+    private static final int MIN_SIZE = 64;
+    private DependencyKind currentAttribute;
+    private Batch currentBatch;
+
+    @Nullable
+    static SourceLookups create(int edgeCount, PrerequisiteParameters parameters) {
+      if (edgeCount < MIN_SIZE
+          || !parameters.aspects().isEmpty()
+          || !(parameters.target() instanceof Rule rule)
+          || !(rule.getPackageoid() instanceof Package pkg)
+          || pkg.containsErrors()
+          || rule.getTransitiveVisibility() != null) {
+        return null;
+      }
+      var options = parameters.configurationKey().getOptions().get(CoreOptions.class);
+      return options != null
+              && options.getTrimConfiguredTargets()
+              && !options.getTrimConfiguredTargetsExemptRulesSet().contains(rule.getRuleClass())
+          ? new SourceLookups()
+          : null;
+    }
+
+    boolean collect(Tasks tasks, DependencyKind kind, StateMachine next) {
+      if (!(next instanceof ConfiguredTargetAndDataProducer lookup)
+          || !(lookup.localTarget instanceof InputFile file)
+          || !Iterables.isEmpty(file.getVisibilityDependencyLabels())) {
+        return false;
+      }
+      // Keep attributes separate: a select changing another attribute's sources
+      // shouldn't prevent this one's list from being shared.
+      if (!kind.equals(currentAttribute)) {
+        currentAttribute = kind;
+        currentBatch = new Batch();
+        tasks.enqueue(currentBatch);
+      }
+      currentBatch.lookups.add(lookup);
+      return true;
+    }
+
+    private static final class Batch implements StateMachine {
+      private final ArrayList<ConfiguredTargetAndDataProducer> lookups = new ArrayList<>();
+      private SourceFileGroup result;
+
+      @Override
+      public StateMachine step(Tasks tasks) {
+        if (lookups.size() < MIN_SIZE) {
+          return individualLookups(tasks);
+        }
+        var labels = ImmutableList.<Label>builderWithExpectedSize(lookups.size());
+        lookups.forEach(lookup -> labels.add(lookup.key.getLabel()));
+        tasks.lookUp(
+            SourceFileGroup.Key.create(labels.build()),
+            (Consumer<SkyValue>) v -> result = (SourceFileGroup) v);
+        return this::resume;
+      }
+
+      private StateMachine individualLookups(Tasks tasks) {
+        lookups.forEach(tasks::enqueue);
+        return DONE;
+      }
+
+      private StateMachine resume(Tasks tasks) {
+        if (result == SourceFileGroup.USE_INDIVIDUAL_LOOKUPS) {
+          return individualLookups(tasks);
+        }
+        for (int i = 0; i < lookups.size(); i++) {
+          var lookup = lookups.get(i);
+          lookup.acceptValue(result.files().get(i));
+          tasks.enqueue(lookup::fetchConfigurationAndPackage);
+        }
+        return DONE;
+      }
+    }
   }
 }

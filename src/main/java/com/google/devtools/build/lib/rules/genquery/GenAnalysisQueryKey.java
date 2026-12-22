@@ -19,8 +19,8 @@ import com.google.common.collect.ImmutableSet;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
+import com.google.devtools.build.lib.skyframe.ConfiguredTargetDependencyGroup;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
-import com.google.devtools.build.lib.skyframe.SkyFunctions;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.lib.skyframe.serialization.VisibleForSerialization;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
@@ -38,7 +38,8 @@ import javax.annotation.Nullable;
  */
 @AutoCodec
 public final class GenAnalysisQueryKey
-    extends AbstractSkyKey.WithCachedHashCode<GenAnalysisQueryKey.Request> {
+    extends AbstractSkyKey.WithCachedHashCode<GenAnalysisQueryKey.Request>
+    implements ConfiguredTargetDependencyGroup {
   public static final SkyFunctionName FUNCTION_NAME =
       SkyFunctionName.createHermetic("GEN_ANALYSIS_QUERY");
   private static final SkyKeyInterner<GenAnalysisQueryKey> interner = SkyKey.newInterner();
@@ -98,30 +99,16 @@ public final class GenAnalysisQueryKey
     return interner.intern(new GenAnalysisQueryKey(argument));
   }
 
+  @Override
   public ImmutableList<ConfiguredTargetKey> roots() {
     return argument().roots();
   }
 
   /** Tests the original root key, before configuration trimming or rule transitions. */
-  public boolean containsRoot(SkyKey key) {
+  @Override
+  public boolean exposesDirectDependency(SkyKey key) {
     return key instanceof ConfiguredTargetKey configuredKey
         && Collections.binarySearch(roots(), configuredKey, ROOT_ORDER) >= 0;
-  }
-
-  /** Collects logical query edges for both local scope snapshots and cached analysis values. */
-  public static ImmutableList<SkyKey> queryDependencies(Iterable<SkyKey> dependencies) {
-    ImmutableSet.Builder<SkyKey> result = ImmutableSet.builder();
-    for (SkyKey dependency : dependencies) {
-      if (dependency instanceof GenAnalysisQueryKey scope) {
-        result.addAll(scope.roots());
-      } else if (dependency.functionName().equals(SkyFunctions.CONFIGURED_TARGET)
-          || dependency.functionName().equals(SkyFunctions.ASPECT)
-          || dependency.functionName().equals(SkyFunctions.TOOLCHAIN_RESOLUTION)) {
-        result.add(dependency);
-      }
-    }
-    // Retain the adjacency list without the temporary set's lookup table.
-    return ImmutableList.copyOf(result.build().iterator());
   }
 
   @Override

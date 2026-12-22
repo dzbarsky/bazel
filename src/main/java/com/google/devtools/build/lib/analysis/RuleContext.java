@@ -222,7 +222,6 @@ public class RuleContext extends TargetContext
   @Nullable private final ToolchainCollection<ResolvedToolchainContext> toolchainContexts;
   private final ExecGroupCollection execGroupCollection;
   @Nullable private final RequiredConfigFragmentsProvider requiredConfigFragments;
-  private final boolean exemptFromTrimming;
 
   @Nullable
   private final NestedSet<Package.Metadata> transitivePackagesForRunfileRepoMappingManifest;
@@ -282,7 +281,6 @@ public class RuleContext extends TargetContext
     this.toolchainContexts = builder.toolchainContexts;
     this.execGroupCollection = execGroupCollection;
     this.requiredConfigFragments = builder.requiredConfigFragments;
-    this.exemptFromTrimming = builder.exemptFromTrimming;
     this.transitivePackagesForRunfileRepoMappingManifest =
         builder.transitivePackagesForRunfileRepoMappingManifest;
     this.analysisMutability = builder.mutability;
@@ -386,7 +384,6 @@ public class RuleContext extends TargetContext
     return getConfiguration().getBinDirectory();
   }
 
-  @Override
   public ArtifactRoot getGenfilesDirectory() {
     return getConfiguration().getGenfilesDirectory();
   }
@@ -743,7 +740,6 @@ public class RuleContext extends TargetContext
    * Creates an artifact in a directory that is unique to the package that contains the rule, thus
    * guaranteeing that it never clashes with artifacts created by rules in other packages.
    */
-  @Override
   public Artifact getPackageRelativeArtifact(String relative, ArtifactRoot root) {
     return getPackageRelativeArtifact(PathFragment.create(relative), root);
   }
@@ -1228,14 +1224,6 @@ public class RuleContext extends TargetContext
   }
 
   /**
-   * Returns whether this target is a pass-through wrapper exempted from {@code
-   * --trim_configured_targets} because it wraps an exempt prerequisite.
-   */
-  public boolean isExemptFromTrimming() {
-    return exemptFromTrimming;
-  }
-
-  /**
    * Returns the configuration fragments this rule uses if it should be included for this rule.
    * Otherwise it returns null.
    */
@@ -1609,7 +1597,6 @@ public class RuleContext extends TargetContext
 
     private Supplier<IncrementalArtifactConflictFinder> conflictFinder = () -> null;
     @Nullable private RequiredConfigFragmentsProvider requiredConfigFragments;
-    private boolean exemptFromTrimming;
 
     @Nullable private NestedSet<Package.Metadata> transitivePackagesForRunfileRepoMappingManifest;
 
@@ -1841,12 +1828,6 @@ public class RuleContext extends TargetContext
     public Builder setRequiredConfigFragments(
         @Nullable RequiredConfigFragmentsProvider requiredConfigFragments) {
       this.requiredConfigFragments = requiredConfigFragments;
-      return this;
-    }
-
-    @CanIgnoreReturnValue
-    public Builder setExemptFromTrimming(boolean exemptFromTrimming) {
-      this.exemptFromTrimming = exemptFromTrimming;
       return this;
     }
 
