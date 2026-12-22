@@ -214,6 +214,27 @@ public final class ArtifactTest {
   }
 
   @Test
+  public void outputsInDifferentRootsReuseExactPathNames() throws Exception {
+    var factory = new ArtifactFactory(execDir.getParentDirectory(), "blaze-out");
+    var owner = ActionsTestUtil.NULL_ARTIFACT_OWNER;
+    var pkg = PathFragment.create("pkg");
+    var otherRoot = ArtifactRoot.asDerivedRoot(execDir, RootType.OUTPUT, "other");
+    ArtifactPathInterner.clear();
+
+    var first = factory.getDerivedArtifact(pkg.getRelative("Aa"), rootDir, owner);
+    var second = factory.getDerivedArtifact(pkg.getRelative("Aa"), otherRoot, owner);
+    assertThat(second.getRootRelativePath().getPathString())
+        .isSameInstanceAs(first.getRootRelativePath().getPathString());
+
+    // "Aa" and "BB" collide in the cache. A hit must compare the path's exact spelling.
+    var collision = factory.getDerivedArtifact(pkg.getRelative("BB"), otherRoot, owner);
+    ArtifactPathInterner.clear();
+    assertThat(first.getExecPathString()).isEqualTo("root/pkg/Aa");
+    assertThat(second.getExecPathString()).isEqualTo("other/pkg/Aa");
+    assertThat(collision.getExecPathString()).isEqualTo("other/pkg/BB");
+  }
+
+  @Test
   public void derivedArtifactCodecs(
       @TestParameter boolean includeGeneratingActionKey, @TestParameter boolean useSharedValues)
       throws Exception {

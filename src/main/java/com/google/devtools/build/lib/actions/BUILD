@@ -585,6 +585,7 @@ java_library(
         "Artifact.java",
         "ArtifactCodecs.java",
         "ArtifactFactory.java",
+        "ArtifactPathInterner.java",
         "ArtifactPathResolver.java",
         "ArtifactResolver.java",
         "ArtifactRoot.java",

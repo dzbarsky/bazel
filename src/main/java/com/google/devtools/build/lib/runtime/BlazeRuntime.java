@@ -36,6 +36,7 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.devtools.build.lib.actions.ActionKeyContext;
+import com.google.devtools.build.lib.actions.ArtifactPathInterner;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.BlazeVersionInfo;
 import com.google.devtools.build.lib.analysis.ConfiguredRuleClassProvider;
@@ -904,6 +905,7 @@ public final class BlazeRuntime implements BugReport.BlazeRuntimeInterface {
     }
     env.getSkyframeExecutor().setEventBus(null);
     env.getSkyframeExecutor().setOutputService(null);
+    ArtifactPathInterner.clear();
     NestedSetInterner.clear();
     LabelNameDeduper.clear();
     UnsafeStringCodec.clearDeduplicationCache();

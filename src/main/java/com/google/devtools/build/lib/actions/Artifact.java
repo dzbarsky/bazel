@@ -309,7 +309,7 @@ public abstract sealed class Artifact
             && path.length() == prefix.length() + name.length()
             && path.startsWith(prefix)
             && path.endsWith(name)) {
-          return name;
+          return ArtifactPathInterner.intern(name);
         }
       }
       return full;
