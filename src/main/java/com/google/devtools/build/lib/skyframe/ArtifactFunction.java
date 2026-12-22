@@ -135,7 +135,8 @@ public final class ArtifactFunction implements SkyFunction {
     if (remoteCachingDependencies.mode().isRetrievalEnabled()
         && !remoteCachingDependencies.getSkycacheAnalysisOnly()
         && !actionExecutor.shouldSkipRetrieval(derivedArtifact.getGeneratingActionKey())) {
-      switch (retrieveRemoteSkyValue(artifact, env, remoteCachingDependencies)) {
+      switch (retrieveRemoteSkyValue(
+          artifact, env, remoteCachingDependencies, /* requirePackages= */ false)) {
         case SkyValueRetriever.Restart _ -> {
           return null;
         }

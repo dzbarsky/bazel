@@ -51,7 +51,10 @@ import com.google.devtools.build.skyframe.Version;
 public final class SkyValueRetrieverUtils {
 
   public static RetrievalResult retrieveRemoteSkyValue(
-      SkyKey key, Environment env, SkycacheReaderDepsProvider analysisCachingDeps)
+      SkyKey key,
+      Environment env,
+      SkycacheReaderDepsProvider analysisCachingDeps,
+      boolean requirePackages)
       throws InterruptedException {
     if (env.inErrorBubbling()) {
       // Remote retrieval during error bubbling causes incorrect error propagation. See b/449016469.
@@ -112,13 +115,21 @@ public final class SkyValueRetrieverUtils {
         if (!(value instanceof AnalysisCacheEntry entry) || entry.queryDependencies() == null) {
           throw new SerializationException("Analysis cache entry is missing query dependencies");
         }
+        if (requirePackages
+            && (entry.packages() == null
+                || (key instanceof AspectKey && entry.aspectPackageKey() == null))) {
+          throw new SerializationException("Analysis cache entry is missing transitive packages");
+        }
         if (key instanceof ConfiguredTargetKey
             && entry.value() instanceof RemoteConfiguredTargetValue target) {
           retrievalResult =
-              new RetrievedValue(target.withQueryDependencies(key, entry.queryDependencies()));
+              new RetrievedValue(
+                  target.withCacheMetadata(key, entry.queryDependencies(), entry.packages()));
         } else if (key instanceof AspectKey && entry.value() instanceof AspectValue aspect) {
           retrievalResult =
-              new RetrievedValue(aspect.withQueryDependencies(key, entry.queryDependencies()));
+              new RetrievedValue(
+                  aspect.withCacheMetadata(
+                      key, entry.queryDependencies(), entry.packages(), entry.aspectPackageKey()));
         } else {
           throw new SerializationException("Analysis cache entry has an incompatible value");
         }

@@ -746,6 +746,7 @@ java_library(
     srcs = ["RemoteAnalysisCacheFactory.java"],
     visibility = [
         "//src/main/java/com/google/devtools/build/lib/buildtool:__pkg__",
+        "//src/main/java/com/google/devtools/build/lib/runtime/commands:__pkg__",
         "//src/test/java/com/google/devtools/build/lib/analysis/util:__pkg__",
         "//src/test/java/com/google/devtools/build/lib/skyframe:__pkg__",
     ],
@@ -856,8 +857,14 @@ java_library(
         "//src/test/java/com/google/devtools/build/lib/skyframe/serialization/analysis:__pkg__",
     ],
     deps = [
+        "//src/main/java/com/google/devtools/build/lib/analysis:aspect_value",
+        "//src/main/java/com/google/devtools/build/lib/analysis:configured_object_value",
+        "//src/main/java/com/google/devtools/build/lib/collect/nestedset",
+        "//src/main/java/com/google/devtools/build/lib/packages",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:aspect_key_creator",
         "//src/main/java/com/google/devtools/build/lib/skyframe/serialization/autocodec",
         "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//third_party:jsr305",
         "//third_party/java/guava:collect",
     ],
 )

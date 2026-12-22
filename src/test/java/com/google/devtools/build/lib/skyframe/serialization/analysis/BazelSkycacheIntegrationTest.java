@@ -25,6 +25,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.ActionLookupKey;
@@ -32,8 +33,13 @@ import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
 import com.google.devtools.build.lib.actions.FileStateValue;
 import com.google.devtools.build.lib.analysis.AnalysisProtosV2.ActionGraphContainer;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
+import com.google.devtools.build.lib.analysis.ConfiguredObjectValue;
+import com.google.devtools.build.lib.analysis.ConfiguredTarget;
+import com.google.devtools.build.lib.analysis.FilesToRunProvider;
+import com.google.devtools.build.lib.analysis.RunfilesProvider;
 import com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutor;
 import com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutorOwner;
+import com.google.devtools.build.lib.packages.Package;
 import com.google.devtools.build.lib.runtime.BlazeRuntime;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.runtime.MemoryPressureEvent;
@@ -634,9 +640,116 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
         .isEqualTo("second\n");
   }
 
+  private void writeAppWithExternalAspectData() throws Exception {
+    write(
+        "MODULE.bazel",
+        "bazel_dep(name = 'aspect_data', repo_name = 'assets')",
+        "local_path_override(module_name = 'aspect_data', path = 'fixture')");
+    write("fixture/MODULE.bazel", "module(name = 'aspect_data')");
+    write("fixture/only_aspect/BUILD", "exports_files(['data'])");
+    write("fixture/only_aspect/data", "via the aspect");
+    write(
+        "lib/BUILD",
+        """
+        package(default_visibility = ["//visibility:public"])
+        filegroup(name = "a")
+        filegroup(name = "b")
+        alias(name = "alias_b", actual = ":b")
+        """);
+    write(
+        "app/defs.bzl",
+        """
+        Data = provider()
+        def _aspect_impl(target, ctx):
+            return [Data(file = ctx.file._data)]
+        data_aspect = aspect(implementation = _aspect_impl, attrs = {
+            "_data": attr.label(allow_single_file = True, default = "@assets//only_aspect:data"),
+        })
+        def _impl(ctx):
+            out = ctx.outputs.executable
+            ctx.actions.expand_template(output = out, template = ctx.attr.deps[1][Data].file,
+                                        substitutions = {}, is_executable = True)
+            return [DefaultInfo(executable = out, runfiles = ctx.runfiles([ctx.attr.deps[1][Data].file]))]
+        app = rule(executable = True, implementation = _impl, attrs = {
+            "deps": attr.label_list(aspects = [data_aspect]),
+        })
+        """);
+    write(
+        "app/BUILD",
+        """
+        load(":defs.bzl", "app")
+        app(name = "seed", deps = ["//lib:a", "//lib:alias_b"])
+        app(name = "fresh", deps = ["//lib:a", "//lib:alias_b"])
+        """);
+  }
+
+  @Test
+  public void newAppGetsTransitivePackagesOfCachedLibrariesAndAspects(
+      @TestParameter boolean mergedExecution) throws Exception {
+    writeAppWithExternalAspectData();
+    addOptions(
+        "--experimental_active_directories=",
+        "--experimental_merged_skyframe_analysis_execution=" + mergedExecution);
+    assertUploadSuccess("//app:seed");
+
+    outputBaseName = "relocatedOutputBase";
+    reinitializeAndPreserveOptions();
+    writeAppWithExternalAspectData();
+    assertThat(outputBase.getRelative("external/aspect_data+").exists()).isFalse();
+    assertDownloadSuccess("//app:fresh");
+    var hits = getSkycacheListener().getCacheHits();
+    var libraries =
+        ImmutableList.of(
+            parseCanonicalUnchecked("//lib:a"), parseCanonicalUnchecked("//lib:alias_b"));
+    assertThat(getLabels(filterKeys(hits, ConfiguredTargetKey.class)))
+        .containsAtLeastElementsIn(libraries);
+    assertThat(getLabels(filterKeys(hits, AspectKey.class))).containsAtLeastElementsIn(libraries);
+    var app = Iterables.getOnlyElement(getBuildResultListener().getAnalyzedTargets());
+    var mixed = transitivePackages(app);
+    var external =
+        Iterables.getOnlyElement(Iterables.filter(mixed, p -> p.getName().equals("only_aspect")));
+    assertThat(external.sourceRoot().asPath().startsWith(outputBase)).isTrue();
+    var runfiles = app.getProvider(RunfilesProvider.class).getDefaultRunfiles();
+    var data =
+        Iterables.getOnlyElement(
+            Iterables.filter(
+                runfiles.getAllArtifacts().toList(),
+                a -> a.isSourceArtifact() && a.getFilename().equals("data")));
+    assertThat(data.getRoot().getRoot()).isEqualTo(external.sourceRoot());
+    var manifest = repoMappings(app);
+    assertThat(manifest).contains(",assets,aspect_data+");
+    var executable = app.getProvider(FilesToRunProvider.class).getExecutable();
+    assertThat(readContentAsByteArray(executable).toStringUtf8()).isEqualTo("via the aspect\n");
+
+    write("fixture/only_aspect/data", "edited");
+    failingStore.changedFiles = ImmutableList.of("fixture/only_aspect/data");
+    buildTarget("//app:fresh");
+    assertThat(readContentAsByteArray(executable).toStringUtf8()).isEqualTo("edited\n");
+
+    addOptions(OFF_MODE_OPTION);
+    getSkyframeExecutor().resetEvaluator();
+    buildTarget("//app:fresh");
+    var control = Iterables.getOnlyElement(getBuildResultListener().getAnalyzedTargets());
+    assertThat(mixed).containsExactlyElementsIn(transitivePackages(control)).inOrder();
+    assertThat(manifest).isEqualTo(repoMappings(control));
+  }
+
+  private String repoMappings(ConfiguredTarget target) throws Exception {
+    var runfiles = target.getProvider(FilesToRunProvider.class).getRunfilesSupport();
+    return readContentAsByteArray(runfiles.getRepoMappingManifest()).toStringUtf8();
+  }
+
+  private ImmutableList<Package.Metadata> transitivePackages(ConfiguredTarget target)
+      throws Exception {
+    var key = target.getLookupKey();
+    var value = (ConfiguredObjectValue) getSkyframeExecutor().getEvaluator().getExistingValue(key);
+    return value.getTransitivePackages().toList();
+  }
+
   private enum InvalidAnalysisEntry {
     BARE_VALUE,
     MISSING_EDGES,
+    MISSING_PACKAGES,
     WRONG_KIND
   }
 
@@ -654,10 +767,15 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     var malformed =
         switch (damage) {
           case BARE_VALUE -> value;
-          case MISSING_EDGES -> new AnalysisCacheEntry(value, null);
+          case MISSING_EDGES -> new AnalysisCacheEntry(value, null, null, null);
+          case MISSING_PACKAGES -> new AnalysisCacheEntry(value, ImmutableList.of(), null, null);
           case WRONG_KIND ->
               new AnalysisCacheEntry(
-                  FileStateValue.NONEXISTENT_FILE_STATE_NODE, ImmutableList.of());
+                  FileStateValue.NONEXISTENT_FILE_STATE_NODE,
+                  ImmutableList.of(),
+                  AnalysisCacheEntry.create((ConfiguredObjectValue) value, ImmutableList.of())
+                      .packages(),
+                  null);
         };
     var serialized = codecs.serializeMemoizedAndBlocking(service, malformed);
     if (serialized.getFutureToBlockWritesOn() != null) {

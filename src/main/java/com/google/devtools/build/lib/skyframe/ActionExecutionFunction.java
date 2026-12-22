@@ -185,7 +185,8 @@ public class ActionExecutionFunction implements SkyFunction {
     if (remoteCachingDependencies.mode().isRetrievalEnabled()
         && !remoteCachingDependencies.getSkycacheAnalysisOnly()
         && !skyframeActionExecutor.shouldSkipRetrieval(actionLookupData)) {
-      switch (retrieveRemoteSkyValue(actionLookupData, env, remoteCachingDependencies)) {
+      switch (retrieveRemoteSkyValue(
+          actionLookupData, env, remoteCachingDependencies, /* requirePackages= */ false)) {
         case SkyValueRetriever.Restart _ -> {
           return null;
         }

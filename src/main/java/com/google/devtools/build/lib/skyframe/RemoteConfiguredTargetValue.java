@@ -58,26 +58,32 @@ public sealed class RemoteConfiguredTargetValue
   @Nullable // Null after clearing.
   private TargetData targetData;
 
+  @Nullable private NestedSet<Package.Metadata> transitivePackages;
   @Nullable private final SkyKey queryKey;
   @Nullable private ImmutableList<SkyKey> queryDependencies;
 
   private RemoteConfiguredTargetValue(
       ConfiguredTarget configuredTarget,
       TargetData targetData,
+      @Nullable NestedSet<Package.Metadata> transitivePackages,
       @Nullable SkyKey queryKey,
       @Nullable ImmutableList<SkyKey> queryDependencies) {
     this.configuredTarget = configuredTarget;
     this.targetData = targetData;
+    this.transitivePackages = transitivePackages;
     this.queryKey = queryKey;
     this.queryDependencies = queryDependencies;
   }
 
-  /** Attaches the edges belonging to this cache entry without modifying a shared decoded value. */
-  RemoteConfiguredTargetValue withQueryDependencies(
-      SkyKey key, ImmutableList<SkyKey> dependencies) {
-    return configuredTarget instanceof RuleConfiguredTarget ruleConfiguredTarget
-        ? new RemoteRuleConfiguredTargetValue(ruleConfiguredTarget, targetData, key, dependencies)
-        : new RemoteConfiguredTargetValue(configuredTarget, targetData, key, dependencies);
+  /** Attaches per-entry metadata without modifying a shared decoded value. */
+  RemoteConfiguredTargetValue withCacheMetadata(
+      SkyKey key,
+      ImmutableList<SkyKey> dependencies,
+      @Nullable NestedSet<Package.Metadata> packages) {
+    return configuredTarget instanceof RuleConfiguredTarget rule
+        ? new RemoteRuleConfiguredTargetValue(rule, targetData, packages, key, dependencies)
+        : new RemoteConfiguredTargetValue(
+            configuredTarget, targetData, packages, key, dependencies);
   }
 
   @Override
@@ -92,14 +98,15 @@ public sealed class RemoteConfiguredTargetValue
     return configuredTarget;
   }
 
-  @Nullable // Never serialized.
+  @Nullable
   @Override
   public final NestedSet<Package.Metadata> getTransitivePackages() {
-    return null;
+    return transitivePackages;
   }
 
   @Override
   public final void clear(boolean clearEverything) {
+    transitivePackages = null;
     if (clearEverything) {
       configuredTarget = null;
       targetData = null;
@@ -133,9 +140,10 @@ public sealed class RemoteConfiguredTargetValue
     RemoteRuleConfiguredTargetValue(
         RuleConfiguredTarget ruleConfiguredTarget,
         TargetData targetData,
+        @Nullable NestedSet<Package.Metadata> transitivePackages,
         @Nullable SkyKey queryKey,
         @Nullable ImmutableList<SkyKey> queryDependencies) {
-      super(ruleConfiguredTarget, targetData, queryKey, queryDependencies);
+      super(ruleConfiguredTarget, targetData, transitivePackages, queryKey, queryDependencies);
       this.actions = ruleConfiguredTarget.getActions();
     }
 
@@ -249,8 +257,9 @@ public sealed class RemoteConfiguredTargetValue
         checkNotNull(configuredTarget);
         checkNotNull(targetData);
         return configuredTarget instanceof RuleConfiguredTarget ruleConfiguredTarget
-            ? new RemoteRuleConfiguredTargetValue(ruleConfiguredTarget, targetData, null, null)
-            : new RemoteConfiguredTargetValue(configuredTarget, targetData, null, null);
+            ? new RemoteRuleConfiguredTargetValue(
+                ruleConfiguredTarget, targetData, null, null, null)
+            : new RemoteConfiguredTargetValue(configuredTarget, targetData, null, null, null);
       }
 
       private static void setConfiguredTarget(DeserializationBuilder builder, Object value) {

@@ -734,7 +734,9 @@ final class SelectedEntrySerializer {
           fingerprintValueService.getExecutor().execute(keyResultTask);
 
           SkyValue valueToSerialize =
-              queryDependencies == null ? value : new AnalysisCacheEntry(value, queryDependencies);
+              queryDependencies == null
+                  ? value
+                  : AnalysisCacheEntry.create((ConfiguredObjectValue) value, queryDependencies);
           if (mtsv != null && key instanceof ActionLookupKey) {
             valueToSerialize = new AnalysisValueWithMtsv(valueToSerialize, mtsv);
           }

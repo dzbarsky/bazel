@@ -22,7 +22,10 @@ java_library(
 
 java_library(
     name = "serialization_registry_setup_helpers",
-    srcs = ["SerializationRegistrySetupHelpers.java"],
+    srcs = [
+        "PackageMetadataCodec.java",
+        "SerializationRegistrySetupHelpers.java",
+    ],
     runtime_deps = [
         ":builtin_manager_codec",
         ":starlark_collection_codecs",
@@ -121,6 +124,7 @@ java_library(
             "FrontierNodeVersion.java",
             "KeyBytesProvider.java",
             "ModuleCodec.java",
+            "PackageMetadataCodec.java",
             "SerializationRegistrySetupHelpers.java",
             "SerializationConstants.java",
             "SerializationModule.java",

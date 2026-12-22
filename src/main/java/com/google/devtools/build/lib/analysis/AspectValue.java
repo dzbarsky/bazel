@@ -43,7 +43,12 @@ public class AspectValue extends BasicActionLookupValue
       @Nullable NestedSet<Package.Metadata> transitivePackages) {
     return transitivePackages == null
         ? new AspectValue(aspect, configuredAspect)
-        : new AspectValueWithTransitivePackages(key, aspect, configuredAspect, transitivePackages);
+        : new AspectValueWithTransitivePackages(
+            checkNotNull(key),
+            aspect,
+            configuredAspect,
+            transitivePackages,
+            writesOutputToMasterLog(aspect));
   }
 
   /** Returns the underlying real {@link AspectValue}, unwrapping {@link AspectValueForAlias}. */
@@ -62,7 +67,11 @@ public class AspectValue extends BasicActionLookupValue
     return transitivePackages == null
         ? new AspectValueForAlias(aspect, unwrappedReal)
         : new AspectValueWithTransitivePackagesForAlias(
-            key, aspect, unwrappedReal, transitivePackages);
+            checkNotNull(key),
+            aspect,
+            unwrappedReal,
+            transitivePackages,
+            writesOutputToMasterLog(aspect));
   }
 
   // These variables are only non-final because they may be clear()ed to save memory. They are null
@@ -92,12 +101,16 @@ public class AspectValue extends BasicActionLookupValue
   // save memory.
   private final boolean writesOutputToMasterLog;
 
+  private static boolean writesOutputToMasterLog(Aspect aspect) {
+    return aspect.getDefinition().getAttributes().containsKey("$print_to_master_log");
+  }
+
   private AspectValue(Aspect aspect, ConfiguredAspect configuredAspect) {
     this(
         configuredAspect.getActions(),
         checkNotNull(aspect),
         configuredAspect.getProviders(),
-        aspect.getDefinition().getAttributes().containsKey("$print_to_master_log"));
+        writesOutputToMasterLog(aspect));
   }
 
   @AutoCodec.Instantiator
@@ -176,13 +189,14 @@ public class AspectValue extends BasicActionLookupValue
     @Nullable private AspectKey key;
 
     private AspectValueWithTransitivePackages(
-        AspectKey key,
+        @Nullable AspectKey key,
         Aspect aspect,
-        ConfiguredAspect configuredAspect,
-        NestedSet<Package.Metadata> transitivePackages) {
-      super(aspect, configuredAspect);
-      this.transitivePackages = checkNotNull(transitivePackages);
-      this.key = checkNotNull(key);
+        ConfiguredAspect configured,
+        @Nullable NestedSet<Package.Metadata> transitivePackages,
+        boolean writesOutputToMasterLog) {
+      super(configured.getActions(), aspect, configured.getProviders(), writesOutputToMasterLog);
+      this.key = key;
+      this.transitivePackages = transitivePackages;
     }
 
     @Override
@@ -221,10 +235,7 @@ public class AspectValue extends BasicActionLookupValue
     @Nullable private AspectValue real;
 
     private AspectValueForAlias(Aspect aspect, AspectValue real) {
-      this(
-          checkNotNull(aspect),
-          aspect.getDefinition().getAttributes().containsKey("$print_to_master_log"),
-          checkNotNull(real));
+      this(checkNotNull(aspect), writesOutputToMasterLog(aspect), checkNotNull(real));
     }
 
     @AutoCodec.Instantiator
@@ -256,20 +267,21 @@ public class AspectValue extends BasicActionLookupValue
     }
   }
 
-  private static final class AspectValueWithTransitivePackagesForAlias extends AspectValueForAlias {
+  private static class AspectValueWithTransitivePackagesForAlias extends AspectValueForAlias {
     @Nullable
     private transient NestedSet<Package.Metadata> transitivePackages; // Null after clear().
 
     @Nullable private AspectKey key;
 
     private AspectValueWithTransitivePackagesForAlias(
-        AspectKey key,
+        @Nullable AspectKey key,
         Aspect aspect,
         AspectValue real,
-        NestedSet<Package.Metadata> transitivePackages) {
-      super(aspect, real);
-      this.transitivePackages = checkNotNull(transitivePackages);
-      this.key = checkNotNull(key);
+        @Nullable NestedSet<Package.Metadata> transitivePackages,
+        boolean writesOutputToMasterLog) {
+      super(aspect, writesOutputToMasterLog, real);
+      this.key = key;
+      this.transitivePackages = transitivePackages;
     }
 
     @Override
@@ -299,23 +311,29 @@ public class AspectValue extends BasicActionLookupValue
     return aspectValue instanceof AspectValueForAlias;
   }
 
-  /** Attaches the edges belonging to this cache entry without modifying a shared decoded value. */
-  public final AspectValue withQueryDependencies(SkyKey key, ImmutableList<SkyKey> dependencies) {
+  /** Attaches per-entry metadata without modifying a shared decoded value. */
+  public final AspectValue withCacheMetadata(
+      SkyKey key,
+      ImmutableList<SkyKey> dependencies,
+      @Nullable NestedSet<Package.Metadata> packages,
+      @Nullable AspectKey packageKey) {
     return isForAliasTarget(this)
-        ? new RemoteAspectValueForAlias(this, key, dependencies)
-        : new RemoteAspectValue(this, key, dependencies);
+        ? new RemoteAspectValueForAlias(this, key, dependencies, packages, packageKey)
+        : new RemoteAspectValue(this, key, dependencies, packages, packageKey);
   }
 
-  private static final class RemoteAspectValue extends AspectValue implements DeserializedSkyValue {
+  private static final class RemoteAspectValue extends AspectValueWithTransitivePackages
+      implements DeserializedSkyValue {
     private final SkyKey queryKey;
     @Nullable private ImmutableList<SkyKey> queryDependencies;
 
-    private RemoteAspectValue(AspectValue value, SkyKey key, ImmutableList<SkyKey> dependencies) {
-      super(
-          value.getActions(),
-          value.getAspect(),
-          value.getProviders(),
-          value.writesOutputToMasterLog);
+    private RemoteAspectValue(
+        AspectValue value,
+        SkyKey key,
+        ImmutableList<SkyKey> dependencies,
+        @Nullable NestedSet<Package.Metadata> packages,
+        @Nullable AspectKey packageKey) {
+      super(packageKey, value.getAspect(), value, packages, value.getWritesOutputToMasterLog());
       this.queryKey = key;
       this.queryDependencies = dependencies;
     }
@@ -335,14 +353,23 @@ public class AspectValue extends BasicActionLookupValue
     }
   }
 
-  private static final class RemoteAspectValueForAlias extends AspectValueForAlias
-      implements DeserializedSkyValue {
+  private static final class RemoteAspectValueForAlias
+      extends AspectValueWithTransitivePackagesForAlias implements DeserializedSkyValue {
     private final SkyKey queryKey;
     @Nullable private ImmutableList<SkyKey> queryDependencies;
 
     private RemoteAspectValueForAlias(
-        AspectValue value, SkyKey key, ImmutableList<SkyKey> dependencies) {
-      super(value.getAspect(), value.getWritesOutputToMasterLog(), unwrapAlias(value));
+        AspectValue value,
+        SkyKey key,
+        ImmutableList<SkyKey> dependencies,
+        @Nullable NestedSet<Package.Metadata> packages,
+        @Nullable AspectKey packageKey) {
+      super(
+          packageKey,
+          value.getAspect(),
+          unwrapAlias(value),
+          packages,
+          value.getWritesOutputToMasterLog());
       this.queryKey = key;
       this.queryDependencies = dependencies;
     }
