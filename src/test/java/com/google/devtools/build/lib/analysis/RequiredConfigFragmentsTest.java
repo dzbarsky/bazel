@@ -699,6 +699,42 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
         .containsExactly(selectFlag, listDepsFlag);
   }
 
+  @Test
+  public void incompatibleTargetRequirements(@TestParameter({"direct", "transitive"}) String mode)
+      throws Exception {
+    writeTrimmingRules();
+    scratch.file(
+        "a/BUILD",
+        """
+        load(":defs.bzl", "string_flag", "with_flag")
+        string_flag(name = "flag", build_setting_default = "unused")
+        string_flag(name = "feature", build_setting_default = "off")
+        config_setting(name = "enabled", flag_values = {":feature": "on"})
+        with_flag(
+            name = "leaf",
+            flag_val = "incoming",
+            deps = ["//absent:dep"],
+            target_compatible_with = [":enabled"],
+        )
+        genrule(name = "parent", srcs = [":leaf"], outs = ["output"], cmd = "true")
+        filegroup(
+            name = "select",
+            target_compatible_with = select({":enabled": [], "//conditions:default": [":enabled"]}),
+        )
+        """);
+    useConfiguration("--include_config_fragments_provider=" + mode);
+
+    var feature = Label.parseCanonicalUnchecked("//a:feature");
+    assertThat(getRequiredStarlarkOptions("//a:select")).containsExactly(feature);
+    var incoming = Label.parseCanonicalUnchecked("//a:flag");
+    var both = ImmutableSet.of(incoming, feature);
+    boolean transitive = mode.equals("transitive");
+    assertThat(getRequiredStarlarkOptions("//a:leaf"))
+        .isEqualTo(transitive ? both : ImmutableSet.of(incoming));
+    assertThat(getRequiredStarlarkOptions("//a:output"))
+        .isEqualTo(transitive ? both : ImmutableSet.of());
+  }
+
   private ImmutableSet<Label> getRequiredStarlarkOptions(String label) throws Exception {
     return getConfiguredTarget(label)
         .getProvider(RequiredConfigFragmentsProvider.class)

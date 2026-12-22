@@ -17,15 +17,19 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.util.stream.Collectors.joining;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
 import com.google.devtools.build.lib.analysis.ConfiguredTarget;
 import com.google.devtools.build.lib.analysis.ConfiguredTargetValue;
 import com.google.devtools.build.lib.analysis.DependencyKind;
 import com.google.devtools.build.lib.analysis.FileProvider;
 import com.google.devtools.build.lib.analysis.FilesToRunProvider;
 import com.google.devtools.build.lib.analysis.IncompatiblePlatformProvider;
+import com.google.devtools.build.lib.analysis.RequiredConfigFragmentsProvider;
+import com.google.devtools.build.lib.analysis.RequiredFragmentsUtil;
 import com.google.devtools.build.lib.analysis.Runfiles;
 import com.google.devtools.build.lib.analysis.RunfilesProvider;
 import com.google.devtools.build.lib.analysis.TargetAndConfiguration;
+import com.google.devtools.build.lib.analysis.ToolchainCollection;
 import com.google.devtools.build.lib.analysis.TransitiveDependencyState;
 import com.google.devtools.build.lib.analysis.TransitiveInfoProviderMapBuilder;
 import com.google.devtools.build.lib.analysis.VisibilityProvider;
@@ -33,11 +37,13 @@ import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
 import com.google.devtools.build.lib.analysis.config.ConfigConditions;
 import com.google.devtools.build.lib.analysis.config.ConfigMatchingProvider;
 import com.google.devtools.build.lib.analysis.config.ConfigMatchingProvider.AccumulateResults;
+import com.google.devtools.build.lib.analysis.config.FragmentClassSet;
 import com.google.devtools.build.lib.analysis.configuredtargets.RuleConfiguredTarget;
 import com.google.devtools.build.lib.analysis.platform.ConstraintCollection;
 import com.google.devtools.build.lib.analysis.platform.ConstraintValueInfo;
 import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
 import com.google.devtools.build.lib.analysis.platform.PlatformProviderUtils;
+import com.google.devtools.build.lib.analysis.starlark.StarlarkAttributeTransitionProvider;
 import com.google.devtools.build.lib.analysis.test.TestActionBuilder;
 import com.google.devtools.build.lib.analysis.test.TestConfiguration;
 import com.google.devtools.build.lib.analysis.test.TestProvider;
@@ -46,9 +52,9 @@ import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.packages.BuildType;
 import com.google.devtools.build.lib.packages.ConfiguredAttributeMapper;
 import com.google.devtools.build.lib.packages.ConfiguredAttributeMapper.ValidationException;
+import com.google.devtools.build.lib.packages.OutputFile;
 import com.google.devtools.build.lib.packages.PackageSpecification.PackageGroupContents;
 import com.google.devtools.build.lib.packages.Rule;
-import com.google.devtools.build.lib.packages.RuleClassId;
 import com.google.devtools.build.lib.packages.Target;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetAndData;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
@@ -56,6 +62,7 @@ import com.google.devtools.build.lib.skyframe.RuleConfiguredTargetValue;
 import com.google.devtools.build.lib.util.OrderedSetMultimap;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.state.StateMachine;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -105,6 +112,8 @@ public class IncompatibleTargetChecker {
     private final ConfigConditions configConditions;
     // Non-null when the target has an associated rule and does not opt out of toolchain resolution.
     @Nullable private final PlatformInfo platformInfo;
+    // Null when fragment reporting is disabled.
+    @Nullable private final FragmentClassSet universalFragments;
     private final TransitiveDependencyState transitiveState;
 
     private final ResultSink sink;
@@ -118,6 +127,8 @@ public class IncompatibleTargetChecker {
     private final ImmutableList.Builder<ConfigMatchingProvider> configSettingsBuilder =
         new ImmutableList.Builder<>();
 
+    @Nullable private ArrayList<ConfiguredTarget> fragmentDeps;
+
     /** Sink for the output of this state machine. */
     public interface ResultSink {
       void acceptIncompatibleTarget(Optional<RuleConfiguredTargetValue> incompatibleTarget);
@@ -130,6 +141,7 @@ public class IncompatibleTargetChecker {
         ConfiguredTargetKey configuredTargetKey,
         ConfigConditions configConditions,
         @Nullable PlatformInfo platformInfo,
+        @Nullable FragmentClassSet universalFragments,
         TransitiveDependencyState transitiveState,
         ResultSink sink,
         StateMachine runAfter) {
@@ -137,6 +149,7 @@ public class IncompatibleTargetChecker {
       this.configuredTargetKey = configuredTargetKey;
       this.configConditions = configConditions;
       this.platformInfo = platformInfo;
+      this.universalFragments = universalFragments;
       this.transitiveState = transitiveState;
       this.sink = sink;
       this.runAfter = runAfter;
@@ -178,6 +191,12 @@ public class IncompatibleTargetChecker {
     @Override
     public void accept(SkyValue value) {
       var configuredTarget = ((ConfiguredTargetValue) value).getConfiguredTarget();
+      if (universalFragments != null) {
+        if (fragmentDeps == null) {
+          fragmentDeps = new ArrayList<>();
+        }
+        fragmentDeps.add(configuredTarget);
+      }
       @Nullable ConstraintValueInfo info = PlatformProviderUtils.constraintValue(configuredTarget);
       if (info != null) {
         allConstraintValuesBuilder.add(info);
@@ -225,17 +244,20 @@ public class IncompatibleTargetChecker {
             Optional.of(
                 createIncompatibleRuleConfiguredTarget(
                     configuredTargetKey,
-                    targetAndConfiguration.getConfiguration(),
+                    targetAndConfiguration,
                     configConditions,
                     IncompatiblePlatformProvider.incompatibleDueToConstraintsAndConfigSettings(
                         platformInfo.label(),
                         invalidConstraintValues,
                         configSettingResults.nonMatching()),
-                    targetAndConfiguration
-                        .getTarget()
-                        .getAssociatedRule()
-                        .getRuleClassObject()
-                        .getRuleClassId(),
+                    universalFragments == null
+                        ? null
+                        : RequiredFragmentsUtil.getDirectIncompatibilityFragmentsIfEnabled(
+                            targetAndConfiguration.getTarget().getAssociatedRule(),
+                            targetAndConfiguration.getConfiguration(),
+                            universalFragments,
+                            configConditions,
+                            fragmentDeps == null ? ImmutableList.of() : fragmentDeps),
                     transitiveState)));
         return runAfter;
       }
@@ -279,7 +301,9 @@ public class IncompatibleTargetChecker {
       ConfiguredTargetKey configuredTargetKey,
       OrderedSetMultimap<DependencyKind, ConfiguredTargetAndData> depValueMap,
       ConfigConditions configConditions,
-      @Nullable PlatformInfo platformInfo,
+      @Nullable FragmentClassSet universalFragments,
+      @Nullable ToolchainCollection<?> toolchainContexts,
+      @Nullable StarlarkAttributeTransitionProvider execTransition,
       TransitiveDependencyState transitiveState) {
     Target target = targetAndConfiguration.getTarget();
     Rule rule = target.getAssociatedRule();
@@ -299,15 +323,36 @@ public class IncompatibleTargetChecker {
       return Optional.empty();
     }
 
-    BuildConfigurationValue configuration = targetAndConfiguration.getConfiguration();
+    RequiredConfigFragmentsProvider requiredFragments;
+    if (universalFragments == null) {
+      requiredFragments = null;
+    } else if (target instanceof OutputFile) {
+      // Like a regular output file, forward the generating rule's requirements.
+      requiredFragments =
+          Iterables.getOnlyElement(depValueMap.get(DependencyKind.OUTPUT_FILE_RULE_DEPENDENCY))
+              .getConfiguredTarget()
+              .getProvider(RequiredConfigFragmentsProvider.class);
+    } else {
+      requiredFragments =
+          RequiredFragmentsUtil.getRuleRequiredFragmentsIfEnabled(
+              rule,
+              targetAndConfiguration.getConfiguration(),
+              universalFragments,
+              configConditions,
+              Iterables.transform(
+                  depValueMap.values(), ConfiguredTargetAndData::getConfiguredTarget),
+              toolchainContexts,
+              execTransition);
+    }
+    var platformInfo = toolchainContexts != null ? toolchainContexts.getTargetPlatform() : null;
     Label platformLabel = platformInfo != null ? platformInfo.label() : null;
     return Optional.of(
         createIncompatibleRuleConfiguredTarget(
             configuredTargetKey,
-            configuration,
+            targetAndConfiguration,
             configConditions,
             IncompatiblePlatformProvider.incompatibleDueToTargets(platformLabel, incompatibleDeps),
-            rule.getRuleClassObject().getRuleClassId(),
+            requiredFragments,
             transitiveState));
   }
 
@@ -327,10 +372,10 @@ public class IncompatibleTargetChecker {
   /** Creates an incompatible target. */
   private static RuleConfiguredTargetValue createIncompatibleRuleConfiguredTarget(
       ConfiguredTargetKey configuredTargetKey,
-      BuildConfigurationValue configuration,
+      TargetAndConfiguration targetAndConfiguration,
       ConfigConditions configConditions,
       IncompatiblePlatformProvider incompatiblePlatformProvider,
-      RuleClassId ruleClassId,
+      @Nullable RequiredConfigFragmentsProvider requiredFragments,
       TransitiveDependencyState transitiveState) {
     // Create dummy instances of the necessary data for a configured target. None of this data will
     // actually be used because actions associated with incompatible targets must not be evaluated.
@@ -341,7 +386,10 @@ public class IncompatibleTargetChecker {
             .add(FileProvider.EMPTY)
             .add(FilesToRunProvider.EMPTY)
             .add(SupportedEnvironments.EMPTY);
-    if (configuration.hasFragment(TestConfiguration.class)) {
+    if (requiredFragments != null) {
+      providerBuilder.add(requiredFragments);
+    }
+    if (targetAndConfiguration.getConfiguration().hasFragment(TestConfiguration.class)) {
       // Create a dummy TestProvider instance so that other parts of the code base stay happy. Even
       // though this test will never execute, some code still expects the provider.
       TestProvider.TestParams testParams = TestActionBuilder.createEmptyTestParams();
@@ -355,7 +403,11 @@ public class IncompatibleTargetChecker {
             /* isCreatedInSymbolicMacro= */ false,
             providerBuilder.build(),
             configConditions.asProviders(),
-            ruleClassId);
+            targetAndConfiguration
+                .getTarget()
+                .getAssociatedRule()
+                .getRuleClassObject()
+                .getRuleClassId());
     return new RuleConfiguredTargetValue(configuredTarget, transitiveState.transitivePackages());
   }
 

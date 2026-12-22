@@ -30,6 +30,7 @@ import com.google.devtools.build.lib.analysis.DependencyResolutionHelpers;
 import com.google.devtools.build.lib.analysis.ExecGroupCollection;
 import com.google.devtools.build.lib.analysis.InvalidVisibilityDependencyException;
 import com.google.devtools.build.lib.analysis.PlatformConfiguration;
+import com.google.devtools.build.lib.analysis.RequiredFragmentsUtil;
 import com.google.devtools.build.lib.analysis.TargetAndConfiguration;
 import com.google.devtools.build.lib.analysis.ToolchainCollection;
 import com.google.devtools.build.lib.analysis.ToolchainContext;
@@ -40,6 +41,7 @@ import com.google.devtools.build.lib.analysis.config.BuildOptionsView;
 import com.google.devtools.build.lib.analysis.config.ConfigConditions;
 import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.analysis.config.DependencyEvaluationException;
+import com.google.devtools.build.lib.analysis.config.FragmentClassSet;
 import com.google.devtools.build.lib.analysis.config.StarlarkExecTransitionLoader;
 import com.google.devtools.build.lib.analysis.config.StarlarkExecTransitionLoader.StarlarkExecTransitionLoadingException;
 import com.google.devtools.build.lib.analysis.config.StarlarkTransitionCache;
@@ -47,6 +49,7 @@ import com.google.devtools.build.lib.analysis.config.transitions.ConfigurationTr
 import com.google.devtools.build.lib.analysis.config.transitions.PatchTransition;
 import com.google.devtools.build.lib.analysis.config.transitions.TransitionCollector;
 import com.google.devtools.build.lib.analysis.config.transitions.TransitionFactory.TransitionCreationException;
+import com.google.devtools.build.lib.analysis.constraints.IncompatibleTargetChecker;
 import com.google.devtools.build.lib.analysis.constraints.IncompatibleTargetChecker.IncompatibleTargetException;
 import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
 import com.google.devtools.build.lib.analysis.producers.DependencyContext;
@@ -275,6 +278,7 @@ public final class DependencyResolver {
   private ConfigConditions configConditions = null;
   private PlatformInfo platformInfo = null;
   @Nullable private ToolchainCollection<UnloadedToolchainContext> unloadedToolchainContexts = null;
+  @Nullable private StarlarkAttributeTransitionProvider execTransition;
 
   public DependencyResolver(TargetAndConfiguration targetAndConfiguration) {
     this.targetAndConfiguration = Preconditions.checkNotNull(targetAndConfiguration);
@@ -283,6 +287,19 @@ public final class DependencyResolver {
   /** Return this target's {@link TargetAndConfiguration}. */
   TargetAndConfiguration getTargetAndConfiguration() {
     return targetAndConfiguration;
+  }
+
+  Optional<RuleConfiguredTargetValue> createIndirectlyIncompatibleTarget(
+      ConfiguredTargetKey key, RuleClassProvider provider, TransitiveDependencyState state) {
+    return IncompatibleTargetChecker.createIndirectlyIncompatibleTarget(
+        targetAndConfiguration,
+        key,
+        getDepValueMap(),
+        getConfigConditions(),
+        universalFragmentsIfReporting(provider, targetAndConfiguration),
+        unloadedToolchainContexts,
+        execTransition,
+        state);
   }
 
   /**
@@ -457,6 +474,7 @@ public final class DependencyResolver {
       }
 
       this.materializerTargets = state.materializerTargets;
+      execTransition = starlarkExecTransition.orElse(null);
 
     } catch (DependencyEvaluationException
         | ConfiguredValueCreationException
@@ -468,6 +486,18 @@ public final class DependencyResolver {
       handleException(listener, targetAndConfiguration.getTarget(), e);
     }
     return true;
+  }
+
+  @Nullable
+  private static FragmentClassSet universalFragmentsIfReporting(
+      RuleClassProvider provider, TargetAndConfiguration targetAndConfiguration) {
+    var configuration = targetAndConfiguration.getConfiguration();
+    if (configuration == null
+        || targetAndConfiguration.getTarget().getAssociatedRule() == null
+        || !RequiredFragmentsUtil.isReportingEnabled(configuration)) {
+      return null;
+    }
+    return ((ConfiguredRuleClassProvider) provider).getFragmentRegistry().getUniversalFragments();
   }
 
   @VisibleForTesting
@@ -502,6 +532,7 @@ public final class DependencyResolver {
                   targetAndConfiguration,
                   configuredTargetKey,
                   unloadedToolchainContextsInputs,
+                  universalFragmentsIfReporting(ruleClassProvider, targetAndConfiguration),
                   state.transitiveState,
                   (DependencyContextProducer.ResultSink) state));
     }
