@@ -15,6 +15,7 @@
 package com.google.devtools.build.lib.analysis;
 
 import com.google.devtools.build.lib.packages.TargetData;
+import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import javax.annotation.Nullable;
 
 /** A {@link com.google.devtools.build.skyframe.SkyValue} for a {@link ConfiguredTarget}. */
@@ -23,6 +24,21 @@ public interface ConfiguredTargetValue extends ConfiguredObjectValue {
   /** Returns the configured target for this value. */
   @Nullable // May be null after clearing.
   ConfiguredTarget getConfiguredTarget();
+
+  /**
+   * Returns the key whose analysis was skipped by configuration trimming, or null if this value
+   * owns its analysis. The configured target itself retains its owner's key.
+   */
+  @Nullable
+  default ConfiguredTargetKey getKeyBeforeTrimming() {
+    return null;
+  }
+
+  /** Returns the key after applying rule transitions and before sharing configured targets. */
+  default ConfiguredTargetKey getPostTransitionKey() {
+    var key = getKeyBeforeTrimming();
+    return key != null ? key : ConfiguredTargetKey.fromConfiguredTarget(getConfiguredTarget());
+  }
 
   /**
    * Clears data from this value.

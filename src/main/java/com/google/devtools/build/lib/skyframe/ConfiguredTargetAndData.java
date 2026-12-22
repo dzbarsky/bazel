@@ -38,6 +38,7 @@ import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyframeLookupResult;
 import java.util.Comparator;
+import java.util.Objects;
 import java.util.Set;
 import javax.annotation.Nullable;
 import net.starlark.java.syntax.Location;
@@ -64,6 +65,9 @@ public class ConfiguredTargetAndData {
 
   private final ConfiguredTarget configuredTarget;
 
+  // Set on prerequisite edges whose configuration differs from that of the shared target.
+  @Nullable private final ConfiguredTargetKey keyBeforeTrimming;
+
   // TODO(b/297857068): Remove transient, serializing this by creating a projection of the
   // underlying target.
   /** A {@link Target} when locally derived but a lightweight projection when fetched remotely. */
@@ -79,7 +83,28 @@ public class ConfiguredTargetAndData {
       TargetData target,
       @Nullable BuildConfigurationValue configuration,
       ImmutableList<String> transitionKeys) {
-    this(configuredTarget, target, configuration, transitionKeys, /* checkConsistency= */ true);
+    this(
+        configuredTarget,
+        target,
+        configuration,
+        transitionKeys,
+        /* keyBeforeTrimming= */ null,
+        /* checkConsistency= */ true);
+  }
+
+  /** Constructs a prerequisite in the configuration of this dependency edge. */
+  public static ConfiguredTargetAndData forPrerequisite(
+      ConfiguredTargetValue value,
+      TargetData target,
+      @Nullable BuildConfigurationValue configuration,
+      ImmutableList<String> transitionKeys) {
+    return new ConfiguredTargetAndData(
+        value.getConfiguredTarget(),
+        target,
+        configuration,
+        transitionKeys,
+        value.getKeyBeforeTrimming(),
+        /* checkConsistency= */ true);
   }
 
   private ConfiguredTargetAndData(
@@ -87,7 +112,9 @@ public class ConfiguredTargetAndData {
       TargetData target,
       @Nullable BuildConfigurationValue configuration,
       ImmutableList<String> transitionKeys,
+      @Nullable ConfiguredTargetKey keyBeforeTrimming,
       boolean checkConsistency) {
+    this.keyBeforeTrimming = keyBeforeTrimming;
     this.configuredTarget = configuredTarget;
     this.target = target;
     this.configuration = configuration;
@@ -101,7 +128,7 @@ public class ConfiguredTargetAndData {
             + " ConfiguredTarget's label %s is not equal to Target's label %s",
         configuredTarget.getLabel(),
         target.getLabel());
-    BuildConfigurationKey innerConfigurationKey = configuredTarget.getConfigurationKey();
+    BuildConfigurationKey innerConfigurationKey = getConfigurationKey();
     if (configuration == null) {
       checkState(
           innerConfigurationKey == null,
@@ -179,7 +206,20 @@ public class ConfiguredTargetAndData {
     if (configuredTarget.equals(maybeNew)) {
       return this;
     }
-    return new ConfiguredTargetAndData(maybeNew, target, configuration, transitionKeys);
+    if (keyBeforeTrimming != null) {
+      checkState(
+          Objects.equals(configuredTarget.getConfigurationKey(), maybeNew.getConfigurationKey()),
+          "Merged target %s changed the owner configuration of %s",
+          maybeNew,
+          configuredTarget);
+    }
+    return new ConfiguredTargetAndData(
+        maybeNew,
+        target,
+        configuration,
+        transitionKeys,
+        keyBeforeTrimming,
+        /* checkConsistency= */ true);
   }
 
   /**
@@ -192,7 +232,13 @@ public class ConfiguredTargetAndData {
     if (configuredTarget.equals(maybeNew)) {
       return this;
     }
-    return new ConfiguredTargetAndData(maybeNew, target, configuration, transitionKeys, false);
+    return new ConfiguredTargetAndData(
+        maybeNew,
+        target,
+        configuration,
+        transitionKeys,
+        /* keyBeforeTrimming= */ null,
+        /* checkConsistency= */ false);
   }
 
   @Nullable
@@ -202,7 +248,16 @@ public class ConfiguredTargetAndData {
 
   @Nullable
   public BuildConfigurationKey getConfigurationKey() {
-    return configuredTarget.getConfigurationKey();
+    return keyBeforeTrimming != null
+        ? keyBeforeTrimming.getConfigurationKey()
+        : configuredTarget.getConfigurationKey();
+  }
+
+  /** Returns the prerequisite's key after applying its rule transition. */
+  public ConfiguredTargetKey getPostTransitionKey() {
+    return keyBeforeTrimming != null
+        ? keyBeforeTrimming
+        : ConfiguredTargetKey.fromConfiguredTarget(configuredTarget);
   }
 
   public ConfiguredTarget getConfiguredTarget() {
@@ -314,7 +369,13 @@ public class ConfiguredTargetAndData {
   }
 
   public ConfiguredTargetAndData copyWithTransitionKeys(ImmutableList<String> keys) {
-    return new ConfiguredTargetAndData(configuredTarget, target, configuration, keys);
+    return new ConfiguredTargetAndData(
+        configuredTarget,
+        target,
+        configuration,
+        keys,
+        keyBeforeTrimming,
+        /* checkConsistency= */ true);
   }
 
   /**

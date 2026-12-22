@@ -77,8 +77,7 @@ public class RemoteActionLookupValueSerializationTest extends AnalysisTestCase {
     tester.runTests();
   }
 
-  @Test
-  public void ruleConfiguredTargetValue_roundTripsToRemoteConfiguredTargetValue() throws Exception {
+  private ConfiguredTargetValue ruleConfiguredTargetValue() throws Exception {
     scratch.file(
         "a/BUILD",
         "load('//test_defs:foo_binary.bzl', 'foo_binary')",
@@ -87,10 +86,13 @@ public class RemoteActionLookupValueSerializationTest extends AnalysisTestCase {
     update("//a:a");
     ConfiguredTarget target = getConfiguredTarget("//a:a");
     BuildConfigurationValue config = getConfiguration(target);
-    ConfiguredTargetValue ctValue =
-        SkyframeExecutorTestUtils.getExistingConfiguredTargetValue(
-            skyframeExecutor, Label.parseCanonical("//a:a"), config);
+    return SkyframeExecutorTestUtils.getExistingConfiguredTargetValue(
+        skyframeExecutor, Label.parseCanonical("//a:a"), config);
+  }
 
+  @Test
+  public void ruleConfiguredTargetValue_roundTripsToRemoteConfiguredTargetValue() throws Exception {
+    var ctValue = ruleConfiguredTargetValue();
     var tester = makeSerializationTester(ctValue);
 
     tester.setVerificationFunction(
@@ -114,6 +116,28 @@ public class RemoteActionLookupValueSerializationTest extends AnalysisTestCase {
           assertThat(remoteValue.isCleared()).isTrue();
         });
 
+    tester.runTests();
+  }
+
+  @Test
+  public void trimmedValue_preservesBothKeys() throws Exception {
+    var owner = ruleConfiguredTargetValue();
+    var ownerKey = owner.getPostTransitionKey();
+    var key = ownerKey.toBuilder().setConfigurationKey(getExecConfiguration().getKey()).build();
+    assertThat(key).isNotEqualTo(ownerKey);
+    var value = TrimmedConfiguredTargetValue.create(key, owner);
+
+    var tester = makeSerializationTester(value);
+    tester.setVerificationFunction((in, out) -> {
+      var decoded = (RemoteConfiguredTargetValue) out;
+      assertThat(decoded.getPostTransitionKey()).isEqualTo(key);
+      var entry = decoded.withQueryDependencies(key, ImmutableList.of(ownerKey));
+      assertThat(entry.getPostTransitionKey()).isEqualTo(key);
+      assertThat(entry.getConfiguredTarget().getLookupKey()).isEqualTo(ownerKey);
+      assertThat(entry.getTargetData().getLabel()).isEqualTo(key.getLabel());
+      assertThat(entry.getQueryDependencies(key)).containsExactly(ownerKey);
+      assertThat(entry).isNotInstanceOf(ActionLookupValue.class);
+    });
     tester.runTests();
   }
 

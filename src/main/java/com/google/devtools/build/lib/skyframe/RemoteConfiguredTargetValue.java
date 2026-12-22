@@ -145,6 +145,33 @@ public sealed class RemoteConfiguredTargetValue
     }
   }
 
+  private static final class RemoteTrimmedConfiguredTargetValue
+      extends RemoteConfiguredTargetValue {
+    private final ConfiguredTargetKey key;
+
+    RemoteTrimmedConfiguredTargetValue(
+        ConfiguredTargetKey key,
+        ConfiguredTarget target,
+        TargetData targetData,
+        @Nullable SkyKey queryKey,
+        @Nullable ImmutableList<SkyKey> queryDependencies) {
+      super(target, targetData, queryKey, queryDependencies);
+      this.key = key;
+    }
+
+    @Override
+    public ConfiguredTargetKey getKeyBeforeTrimming() {
+      return key;
+    }
+
+    @Override
+    RemoteConfiguredTargetValue withQueryDependencies(
+        SkyKey queryKey, ImmutableList<SkyKey> dependencies) {
+      return new RemoteTrimmedConfiguredTargetValue(
+          key, getConfiguredTarget(), getTargetData(), queryKey, dependencies);
+    }
+  }
+
   public static ConfiguredTargetValueCodec codec() {
     return ConfiguredTargetValueCodec.INSTANCE;
   }
@@ -154,9 +181,9 @@ public sealed class RemoteConfiguredTargetValue
    *
    * <p>This codec is crafted to serialize the minimal amount of data needed by its rdeps.
    *
-   * <p>The serialized constituents are: the {@link ConfiguredTarget}, followed by its (compact)
-   * {@link TargetData}, if it already exists. Otherwise, the {@link TargetData} will be constructed
-   * from the {@link Target} in the {@link Package} dep.
+   * <p>The serialized constituents are: the {@link ConfiguredTarget}, its key before trimming if
+   * shared, and its (compact) {@link TargetData}, if it already exists. Otherwise, the {@link
+   * TargetData} will be constructed from the {@link Target} in the {@link Package} dep.
    */
   @Keep // Accessed reflectively.
   private static class ConfiguredTargetValueCodec
@@ -179,6 +206,7 @@ public sealed class RemoteConfiguredTargetValue
       return ImmutableSet.of(
           RuleConfiguredTargetValue.class,
           NonRuleConfiguredTargetValue.class,
+          TrimmedConfiguredTargetValue.class,
           RemoteConfiguredTargetValue.class);
     }
 
@@ -192,6 +220,7 @@ public sealed class RemoteConfiguredTargetValue
               "tried to serialize a cleared ConfiguredTargetValue? %s",
               obj);
       context.serialize(configuredTarget, codedOut);
+      context.serialize(obj.getKeyBeforeTrimming(), codedOut);
       TargetData targetData = obj.getTargetData();
       if (targetData != null) {
         context.serialize(targetData, codedOut);
@@ -228,6 +257,7 @@ public sealed class RemoteConfiguredTargetValue
         throws SerializationException, IOException {
       var value = new DeserializationBuilder();
       context.deserialize(codedIn, value, DeserializationBuilder::setConfiguredTarget);
+      context.deserialize(codedIn, value, DeserializationBuilder::setKeyBeforeTrimming);
       context.deserialize(codedIn, value, DeserializationBuilder::setTargetData);
       return value;
     }
@@ -236,6 +266,11 @@ public sealed class RemoteConfiguredTargetValue
         implements DeferredValue<RemoteConfiguredTargetValue> {
       private ConfiguredTarget configuredTarget;
       private TargetData targetData;
+      @Nullable private ConfiguredTargetKey keyBeforeTrimming;
+
+      private static void setKeyBeforeTrimming(DeserializationBuilder builder, Object value) {
+        builder.keyBeforeTrimming = (ConfiguredTargetKey) value;
+      }
 
       /**
        * Returns a new {@link RemoteConfiguredTargetValue} instance for every retrieval.
@@ -248,6 +283,10 @@ public sealed class RemoteConfiguredTargetValue
       public RemoteConfiguredTargetValue call() {
         checkNotNull(configuredTarget);
         checkNotNull(targetData);
+        if (keyBeforeTrimming != null) {
+          return new RemoteTrimmedConfiguredTargetValue(
+              keyBeforeTrimming, configuredTarget, targetData, null, null);
+        }
         return configuredTarget instanceof RuleConfiguredTarget ruleConfiguredTarget
             ? new RemoteRuleConfiguredTargetValue(ruleConfiguredTarget, targetData, null, null)
             : new RemoteConfiguredTargetValue(configuredTarget, targetData, null, null);

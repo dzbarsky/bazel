@@ -856,6 +856,7 @@ java_library(
     name = "configured_target_and_data",
     srcs = ["ConfiguredTargetAndData.java"],
     deps = [
+        ":configured_target_key",
         ":package_value",
         "//src/main/java/com/google/devtools/build/lib/analysis:configured_target",
         "//src/main/java/com/google/devtools/build/lib/analysis:configured_target_value",
@@ -2983,8 +2984,10 @@ java_library(
         "NonRuleConfiguredTargetValue.java",
         "RemoteConfiguredTargetValue.java",
         "RuleConfiguredTargetValue.java",
+        "TrimmedConfiguredTargetValue.java",
     ],
     deps = [
+        ":configured_target_key",
         ":prerequisite_package_function",
         "//src/main/java/com/google/devtools/build/lib/actions",
         "//src/main/java/com/google/devtools/build/lib/analysis:analysis_core",

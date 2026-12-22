@@ -109,8 +109,9 @@ public abstract class Util {
     for (ConfiguredTargetAndData dep : deps) {
       var target = dep.getConfiguredTarget();
       Label label = target.getOriginalLabel();
-      BuildConfigurationValue configuration = dep.getConfiguration();
-      BuildConfigurationKey configKey = configuration == null ? null : configuration.getKey();
+      // cquery follows the configured target returned by the lookup. When this prerequisite is
+      // shared, its owner can have a different configuration from this dependency edge.
+      BuildConfigurationKey configKey = target.getConfigurationKey();
       // A query edge uses the original label and has no execution platform override.
       if (target.unwrapIfMerged().getLookupKey() instanceof ConfiguredTargetKey key
           && key.getExecutionPlatformLabel() == null

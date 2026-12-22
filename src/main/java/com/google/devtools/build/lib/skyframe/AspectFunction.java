@@ -467,8 +467,7 @@ final class AspectFunction implements SkyFunction {
               computeDependenciesState,
               // With --trim_configured_targets, the base target can be a value shared from another
               // configuration. The aspect resolves its dependencies in its own configuration.
-              AspectBaseKeys.forPrerequisite(
-                  state.initialValues.baseConfiguredTarget, key.getBaseConfiguredTargetKey()),
+              key.getBaseConfiguredTargetKey(),
               topologicalAspectPath,
               // Relevant for exec-config deps of the aspect itself. May need to pass the actual
               // key if there's a use case for an aspect to be applied to exec-config deps of an
@@ -844,6 +843,13 @@ final class AspectFunction implements SkyFunction {
         return null;
       }
       baseConfiguredTarget = baseConfiguredTargetValue.getConfiguredTarget();
+      Preconditions.checkState(
+          Objects.equals(
+              configurationKey,
+              baseConfiguredTargetValue.getPostTransitionKey().getConfigurationKey()),
+          "Aspect not in same configuration as base configured target: %s, %s",
+          key,
+          baseConfiguredTargetValue.getPostTransitionKey());
     } catch (ConfiguredValueCreationException e) {
       throw new AspectFunctionException(
           new AspectCreationException(e.getMessage(), e.getRootCauses(), e.getDetailedExitCode()));
@@ -865,17 +871,6 @@ final class AspectFunction implements SkyFunction {
         configurationKey == null
             ? null
             : (BuildConfigurationValue) initialValues.get(configurationKey);
-    boolean trimConfiguredTargets =
-        configuration != null
-            && configuration.getOptions().get(CoreOptions.class).getTrimConfiguredTargets();
-    Preconditions.checkState(
-        trimConfiguredTargets
-            || Objects.equals(
-                key.getConfigurationKey(), baseConfiguredTarget.getConfigurationKey()),
-        "Aspect not in same configuration as base configured target: %s, %s",
-        key,
-        baseConfiguredTarget);
-
     state.targetAndConfiguration = new TargetAndConfiguration(target, configuration);
 
     ConfiguredAspectFactory aspectFactory;
@@ -1017,15 +1012,25 @@ final class AspectFunction implements SkyFunction {
       Preconditions.checkState(aliasChain.get(1).equals(nextTarget.getOriginalLabel()));
     }
 
-    // With --trim_configured_targets, nextTarget can be a value shared from another configuration.
-    // The aspect still applies in this aspect's configuration.
-    ConfiguredTargetKey nextTargetKey =
-        AspectBaseKeys.forPrerequisite(
-            nextTarget,
-            ConfiguredTargetKey.builder()
-                .setLabel(nextTarget.getOriginalLabel())
-                .setConfigurationKey(originalKey.getConfigurationKey())
-                .build());
+    ConfiguredTargetKey nextTargetKey = ConfiguredTargetKey.fromConfiguredTarget(nextTarget);
+    var config = targetAndConfiguration.getConfiguration();
+    if (config != null
+        && config.getOptions().get(CoreOptions.class).getTrimConfiguredTargets()
+        && nextTargetKey.getConfigurationKey() != null) {
+      // The alias may link to a shared target. Follow its actual dependency in the aspect's
+      // configuration so the next target's incoming rule transition is applied before the aspect.
+      var dependency =
+          ConfiguredTargetKey.builder()
+              .setLabel(nextTargetKey.getLabel())
+              .setConfigurationKey(originalKey.getConfigurationKey())
+              .setExecutionPlatformLabel(nextTargetKey.getExecutionPlatformLabel())
+              .build();
+      var value = (ConfiguredTargetValue) env.getValue(dependency);
+      if (value == null) {
+        return null;
+      }
+      nextTargetKey = value.getPostTransitionKey();
+    }
     AspectKey actualKey = AspectBaseKeys.withBaseConfiguredTargetKey(originalKey, nextTargetKey);
 
     return createAliasAspect(

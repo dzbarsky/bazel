@@ -29,7 +29,6 @@ import com.google.devtools.build.lib.skyframe.ConfiguredTargetAndData;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.ConfiguredValueCreationException;
 import com.google.devtools.build.lib.skyframe.PackageValue;
-import com.google.devtools.build.lib.skyframe.RemoteConfiguredTargetValue;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.state.StateMachine;
 import java.util.function.Consumer;
@@ -184,7 +183,7 @@ public final class ConfiguredTargetAndDataProducer
     }
 
     var configuredTarget = configuredTargetValue.getConfiguredTarget();
-    var configurationKey = configuredTarget.getConfigurationKey();
+    var configurationKey = configuredTargetValue.getPostTransitionKey().getConfigurationKey();
     if (configurationKey != null) {
       this.configurationValue =
           baseTargetPrerequisitesSupplier == null
@@ -196,8 +195,8 @@ public final class ConfiguredTargetAndDataProducer
     }
 
     boolean waitingForConfiguration = configurationKey != null && configurationValue == null;
-    if (configuredTargetValue instanceof RemoteConfiguredTargetValue) {
-      // Skips package lookup. The RemoteConfiguredTargetValue includes its own TargetData.
+    if (configuredTargetValue.getTargetData() != null) {
+      // Skips package lookup. The value already includes its own TargetData.
       return waitingForConfiguration ? this::constructResult : constructResult(tasks);
     }
 
@@ -208,7 +207,8 @@ public final class ConfiguredTargetAndDataProducer
         && localTarget.getPackageoid() instanceof Package
         && localTarget.getLabel().equals(configuredTarget.getLabel())) {
       sink.acceptConfiguredTargetAndData(
-          new ConfiguredTargetAndData(configuredTarget, localTarget, null, transitionKeys),
+          ConfiguredTargetAndData.forPrerequisite(
+              configuredTargetValue, localTarget, null, transitionKeys),
           outputIndex);
       return next;
     }
@@ -246,10 +246,11 @@ public final class ConfiguredTargetAndDataProducer
 
   private StateMachine constructResult(Tasks tasks) {
     ConfiguredTarget configuredTarget = configuredTargetValue.getConfiguredTarget();
-    if (configuredTargetValue instanceof RemoteConfiguredTargetValue remoteValue) {
+    var targetData = configuredTargetValue.getTargetData();
+    if (targetData != null) {
       sink.acceptConfiguredTargetAndData(
-          new ConfiguredTargetAndData(
-              configuredTarget, remoteValue.getTargetData(), configurationValue, transitionKeys),
+          ConfiguredTargetAndData.forPrerequisite(
+              configuredTargetValue, targetData, configurationValue, transitionKeys),
           outputIndex);
       return next;
     }
@@ -263,7 +264,8 @@ public final class ConfiguredTargetAndDataProducer
       throw new IllegalStateException("Target already verified for " + configuredTarget, e);
     }
     sink.acceptConfiguredTargetAndData(
-        new ConfiguredTargetAndData(configuredTarget, target, configurationValue, transitionKeys),
+        ConfiguredTargetAndData.forPrerequisite(
+            configuredTargetValue, target, configurationValue, transitionKeys),
         outputIndex);
     return next;
   }

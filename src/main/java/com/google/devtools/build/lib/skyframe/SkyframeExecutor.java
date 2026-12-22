@@ -305,7 +305,6 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -716,11 +715,14 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
         || !(e.toValue() instanceof ConfiguredTargetValue value)) {
       return false;
     }
-    ConfiguredTarget ct = value.getConfiguredTarget();
-    if (ct == null || Objects.equals(key.getConfigurationKey(), ct.getConfigurationKey())) {
+    if (value.isCleared()) {
+      return false;
+    }
+    var postTransitionKey = value.getPostTransitionKey();
+    if (key.equals(postTransitionKey)) {
       return false; // Common case: the value belongs to this key.
     }
-    InMemoryNodeEntry delegate = getEvaluator().getInMemoryGraph().getIfPresent(ct.getLookupKey());
+    InMemoryNodeEntry delegate = getEvaluator().getInMemoryGraph().getIfPresent(postTransitionKey);
     return delegate != null && delegate.toValue() == value;
   }
 

@@ -30,7 +30,6 @@ import com.google.devtools.build.lib.packages.AspectDescriptor;
 import com.google.devtools.build.lib.skyframe.AspectCreationException;
 import com.google.devtools.build.lib.skyframe.AspectKeyCreator.AspectKey;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetAndData;
-import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.state.StateMachine;
 import java.util.ArrayList;
@@ -52,12 +51,6 @@ final class ConfiguredAspectProducer
   private final AspectCollection aspects;
   private final ConfiguredTargetAndData prerequisite;
 
-  /**
-   * The key the parent requested for {@link #prerequisite}, before the prerequisite's rule
-   * transition. Null if unknown.
-   */
-  @Nullable private final ConfiguredTargetKey requestedKey;
-
   // -------------------- Output --------------------
   private final TransitiveDependencyState transitiveState;
   private final ResultSink sink;
@@ -70,13 +63,11 @@ final class ConfiguredAspectProducer
   ConfiguredAspectProducer(
       AspectCollection aspects,
       ConfiguredTargetAndData prerequisite,
-      @Nullable ConfiguredTargetKey requestedKey,
       ResultSink sink,
       int outputIndex,
       TransitiveDependencyState transitiveState) {
     this.aspects = aspects;
     this.prerequisite = prerequisite;
-    this.requestedKey = requestedKey;
     this.sink = sink;
     this.outputIndex = outputIndex;
     this.transitiveState = transitiveState;
@@ -84,7 +75,7 @@ final class ConfiguredAspectProducer
 
   @Override
   public StateMachine step(Tasks tasks) {
-    var baseKey = AspectBaseKeys.forPrerequisite(prerequisite.getConfiguredTarget(), requestedKey);
+    var baseKey = prerequisite.getPostTransitionKey();
     for (AspectDeps deps : aspects.getUsedAspects()) {
       tasks.lookUp(
           buildAspectKey(deps, aspectKeys, baseKey),

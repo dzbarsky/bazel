@@ -2555,7 +2555,9 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
   }
 
   @Test
-  public void trimmedAspect_splitTransitionPreservesBranchesForAspectFlag() throws Exception {
+  public void trimmedAspect_splitTransitionDeduplicatesOnlyEquivalentBranches(
+      @TestParameter boolean platformOverridesFlag, @TestParameter boolean throughAlias)
+      throws Exception {
     writeTrimmingRules();
     scratch.overwriteFile(
         "a/defs.bzl",
@@ -2580,6 +2582,16 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
 
         leaf = rule(implementation = lambda ctx: [])
 
+        set_platform = transition(
+            implementation = lambda settings, attr: {
+                "//command_line_option:platforms": ["//a:platform"],
+            },
+            inputs = [],
+            outputs = ["//command_line_option:platforms"],
+        )
+
+        platform_leaf = rule(implementation = lambda ctx: [], cfg = set_platform)
+
         split_on_aspect_flag = transition(
             implementation = lambda settings, attr: {
                 "one": {"//a:aspect_flag": "one"},
@@ -2600,10 +2612,11 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
             },
         )
         """);
+    String leaf = platformOverridesFlag ? ":platform_lib" : ":lib";
     scratch.file(
         "a/BUILD",
         """
-        load(":defs.bzl", "leaf", "reader", "splitter", "string_flag")
+        load(":defs.bzl", "leaf", "platform_leaf", "reader", "splitter", "string_flag")
 
         string_flag(
             name = "aspect_flag",
@@ -2612,13 +2625,17 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
 
         reader(name = "reader")
 
+        platform(name = "platform", flags = ["--//a:aspect_flag=forced"])
+        platform_leaf(name = "platform_lib")
         leaf(name = "lib")
+        alias(name = "alias", actual = "%s")
 
         splitter(
             name = "top",
-            dep = ":lib",
+            dep = "%s",
         )
-        """);
+        """
+            .formatted(leaf, throughAlias ? ":alias" : leaf));
     useConfiguration(
         "--include_config_fragments_provider=transitive_starlark_only",
         "--trim_configured_targets");
@@ -2629,7 +2646,15 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
                 .get(
                     new StarlarkProvider.Key(
                         keyForBuild(Label.parseCanonicalUnchecked("//a:defs.bzl")), "SplitInfo"));
-    assertThat((Map<?, ?>) info.getValue("by_key")).containsExactly("one", "one", "two", "two");
+    if (platformOverridesFlag && throughAlias) {
+      // Both branches reach the alias. Its actual target converges after the platform transition.
+      assertThat((Map<?, ?>) info.getValue("by_key"))
+          .containsExactly("one", "forced", "two", "forced");
+    } else if (platformOverridesFlag) {
+      assertThat((Map<?, ?>) info.getValue("by_key")).containsExactly("one", "forced");
+    } else {
+      assertThat((Map<?, ?>) info.getValue("by_key")).containsExactly("one", "one", "two", "two");
+    }
   }
 
   @Test
