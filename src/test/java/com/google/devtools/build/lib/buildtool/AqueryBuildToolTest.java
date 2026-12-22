@@ -335,6 +335,8 @@ public class AqueryBuildToolTest extends BuildIntegrationTestCase {
         load(":defs.bzl", "client", "mode", "tool")
         mode(name = "mode", build_setting_default = "")
         filegroup(name = "leaf")
+        filegroup(name = "plain", srcs = [":leaf"])
+        client(name = "default_mode", dep = ":leaf", modes = [""])
         client(name = "both", dep = ":leaf", modes = ["a", "b"])
         client(name = "one", dep = ":leaf", modes = ["a"])
         tool(name = "exec", dep = ":leaf")
@@ -355,6 +357,14 @@ public class AqueryBuildToolTest extends BuildIntegrationTestCase {
     assertThat(queryFileWriteContents("//pkg:both")).containsExactly("a", "b");
     // The previous query's aspect is still in Skyframe. Only the "a" application is in scope.
     assertThat(queryFileWriteContents("//pkg:one")).containsExactly("a");
+  }
+
+  @Test
+  public void testPreviousAnalysisDoesNotApplyAspectsToCurrentTargets() throws Exception {
+    setUpSplitAspectQuery();
+    addOptions("--notrim_configured_targets");
+    assertThat(queryFileWriteContents("//pkg:default_mode")).containsExactly("");
+    assertThat(queryFileWriteContents("//pkg:plain")).isEmpty();
   }
 
   @Test
