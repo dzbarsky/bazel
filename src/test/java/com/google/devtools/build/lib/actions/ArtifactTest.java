@@ -131,8 +131,13 @@ public final class ArtifactTest {
   @Test
   public void comparisonPreservesCaseSensitiveOrder(
       @TestParameter boolean materializeFirst, @TestParameter boolean materializeSecond) {
-    Artifact first = ActionsTestUtil.createArtifact(rootDir, "src/Z");
-    Artifact second = ActionsTestUtil.createArtifact(rootDir, "src/a");
+    var factory = new ArtifactFactory(execDir.getParentDirectory(), "blaze-out");
+    Artifact first =
+        factory.getDerivedArtifact(
+            PathFragment.create("src/Z"), rootDir, ActionsTestUtil.NULL_ARTIFACT_OWNER);
+    Artifact second =
+        factory.getDerivedArtifact(
+            PathFragment.create("src/a"), rootDir, ActionsTestUtil.NULL_ARTIFACT_OWNER);
     if (materializeFirst) {
       assertThat(first.getExecPath().getPathString()).isEqualTo("root/src/Z");
     }
@@ -144,6 +149,8 @@ public final class ArtifactTest {
     assertThat(Artifact.EXEC_PATH_COMPARATOR.compare(first, first)).isEqualTo(0);
     assertThat(Artifact.EXEC_PATH_COMPARATOR.compare(second, second)).isEqualTo(0);
     assertThat(Artifact.EXEC_PATH_COMPARATOR.compare(second, first)).isGreaterThan(0);
+    assertThat(first.execPathKey().prefix()).isEqualTo(materializeFirst ? "" : "root/");
+    assertThat(second.execPathKey().prefix()).isEqualTo(materializeSecond ? "" : "root/");
   }
 
   @Test
