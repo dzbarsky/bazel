@@ -148,6 +148,8 @@ public abstract sealed class Artifact
           return -1;
         } else if (b == null) {
           return 1;
+        } else if (a.path instanceof PathFragment first && b.path instanceof PathFragment second) {
+          return first.getPathString().compareTo(second.getPathString());
         } else {
           return a.execPathKey().compareTo(b.execPathKey());
         }
