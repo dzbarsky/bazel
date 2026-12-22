@@ -441,6 +441,7 @@ final class AspectFunction implements SkyFunction {
               // aspect.
               /* loadExecAspectsKey= */ null,
               buildViewProvider.getSkyframeBuildView().getStarlarkTransitionCache(),
+              /* shareSourceLists= */ false,
               starlarkExecTransition.orElse(null),
               env,
               env.getListener(),

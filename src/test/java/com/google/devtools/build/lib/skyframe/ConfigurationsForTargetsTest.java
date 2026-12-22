@@ -234,6 +234,7 @@ public final class ConfigurationsForTargetsTest extends AnalysisTestCase {
                 /* aspects= */ ImmutableList.of(),
                 /* loadExecAspectsKey= */ null,
                 stateProvider.lateBoundSkyframeBuildView().getStarlarkTransitionCache(),
+                /* shareSourceLists= */ false,
                 starlarkExecTransition.orElse(null),
                 env,
                 env.getListener(),

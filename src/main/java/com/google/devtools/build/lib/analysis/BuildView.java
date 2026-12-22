@@ -263,7 +263,7 @@ public class BuildView {
     logger.atInfo().log("Starting analysis");
     pollInterruptedStatus();
 
-    skyframeBuildView.resetProgressReceiver();
+    skyframeBuildView.startAnalysis(viewOptions.getShareSourceLists());
     // Without incremental state, the analysis graph cannot be read from Skyframe after analysis, so
     // it is recorded for analysis limit checking. This must happen before configurations are
     // created, because that already requires some analysis.

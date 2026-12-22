@@ -293,6 +293,7 @@ public final class ConfiguredTargetFunction implements SkyFunction {
           configuredTargetKey,
           ruleClassProvider,
           view.getStarlarkTransitionCache(),
+          view.shouldShareSourceLists(configuredTargetKey),
           () -> maybeAcquireSemaphoreWithLogging(key),
           env,
           env.getListener())) {

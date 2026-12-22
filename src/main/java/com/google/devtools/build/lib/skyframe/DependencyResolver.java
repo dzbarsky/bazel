@@ -346,6 +346,7 @@ public final class DependencyResolver {
       ConfiguredTargetKey configuredTargetKey,
       RuleClassProvider ruleClassProvider,
       StarlarkTransitionCache transitionCache,
+      boolean shareSourceLists,
       SemaphoreAcquirer semaphoreLocker,
       LookupEnvironment env,
       ExtendedEventHandler listener)
@@ -435,6 +436,7 @@ public final class DependencyResolver {
               /* aspects= */ ImmutableList.of(),
               loadExecAspectsKey,
               transitionCache,
+              shareSourceLists,
               starlarkExecTransition.orElse(null),
               env,
               listener,
@@ -669,6 +671,7 @@ public final class DependencyResolver {
       ImmutableList<Aspect> aspects,
       LoadAspectsKey loadExecAspectsKey,
       StarlarkTransitionCache transitionCache,
+      boolean shareSourceLists,
       @Nullable StarlarkAttributeTransitionProvider starlarkTransitionProvider,
       LookupEnvironment env,
       ExtendedEventHandler listener,
@@ -731,7 +734,8 @@ public final class DependencyResolver {
                         state.storedEvents,
                         baseTargetPrerequisitesSupplier,
                         baseTargetUnloadedToolchainContexts,
-                        requireMatchingAspectHintsProviders),
+                        requireMatchingAspectHintsProviders,
+                        shareSourceLists),
                     dependencyLabels.labels(),
                     (DependencyMapProducer.ResultSink) state));
       }

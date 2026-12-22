@@ -69,6 +69,7 @@ import com.google.devtools.build.lib.analysis.config.AdditionalConfigurationChan
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.analysis.config.ConfigConditions;
+import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.analysis.config.InvalidConfigurationException;
 import com.google.devtools.build.lib.analysis.config.OptionsDiff;
 import com.google.devtools.build.lib.analysis.config.StarlarkExecTransitionLoader;
@@ -152,6 +153,7 @@ public final class SkyframeBuildView {
   private final SkyframeExecutor skyframeExecutor;
   private final ActionKeyContext actionKeyContext;
   private boolean enableAnalysis = false;
+  private boolean shareSourceLists;
 
   // This hack allows us to see when an action lookup node has been invalidated, and thus when the
   // set of artifact conflicts needs to be recomputed (whenever an action lookup node has been
@@ -201,7 +203,16 @@ public final class SkyframeBuildView {
     this.ruleClassProvider = ruleClassProvider;
   }
 
-  public void resetProgressReceiver() {
+  boolean shouldShareSourceLists(ConfiguredTargetKey key) {
+    if (shareSourceLists || key.getConfigurationKey() == null) {
+      return shareSourceLists;
+    }
+    var options = key.getConfigurationKey().getOptions().get(CoreOptions.class);
+    return options != null && options.getTrimConfiguredTargets();
+  }
+
+  public void startAnalysis(boolean shareSourceLists) {
+    this.shareSourceLists = shareSourceLists;
     progressReceiver.reset();
   }
 

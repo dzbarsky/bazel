@@ -151,6 +151,8 @@ public class CqueryTransitionResolver {
           ConfiguredTargetKey.fromConfiguredTarget(configuredTarget),
           ruleClassProvider,
           transitionCache,
+          // This read-only recomputation cannot assume a group node exists for these sources.
+          /* shareSourceLists= */ false,
           /* semaphoreLocker= */ () -> {},
           accessor.getLookupEnvironment(),
           eventHandler)) {

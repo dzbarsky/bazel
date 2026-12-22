@@ -424,6 +424,7 @@ public class BuildViewForTesting {
           ConfiguredTargetKey.fromConfiguredTarget(configuredTarget),
           ruleClassProvider,
           skyframeBuildView.getStarlarkTransitionCache(),
+          /* shareSourceLists= */ false,
           /* semaphoreLocker= */ () -> {},
           new SkyFunctionEnvironmentForTesting(eventHandler, skyframeExecutor),
           eventHandler)) {

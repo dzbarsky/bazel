@@ -32,6 +32,17 @@ import com.google.devtools.common.options.OptionsClass;
 @OptionsClass
 public abstract class AnalysisOptions extends OptionsBase {
   @Option(
+      name = "experimental_share_source_lists",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.BUILD_TIME_OPTIMIZATION,
+      effectTags = {OptionEffectTag.HOST_MACHINE_RESOURCE_OPTIMIZATIONS},
+      help =
+          "Share identical lists of same-package source prerequisites across configured targets."
+              + " Honors --trim_configured_targets_exempt_rules. Applies to newly evaluated"
+              + " targets without changing configurations or discarding cached analysis.")
+  public abstract boolean getShareSourceLists();
+
+  @Option(
       name = "discard_analysis_cache",
       defaultValue = "false",
       documentationCategory = OptionDocumentationCategory.UNCATEGORIZED,

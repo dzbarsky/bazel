@@ -287,6 +287,7 @@ public final class ConfiguredTargetAndDataProducer
     @Nullable
     static SourceLookups create(int edgeCount, PrerequisiteParameters parameters) {
       if (edgeCount < MIN_SIZE
+          || !parameters.shareSourceLists()
           || !parameters.aspects().isEmpty()
           || !(parameters.target() instanceof Rule rule)
           || !(rule.getPackageoid() instanceof Package pkg)
@@ -296,7 +297,6 @@ public final class ConfiguredTargetAndDataProducer
       }
       var options = parameters.configurationKey().getOptions().get(CoreOptions.class);
       return options != null
-              && options.getTrimConfiguredTargets()
               && !options.getTrimConfiguredTargetsExemptRulesSet().contains(rule.getRuleClass())
           ? new SourceLookups()
           : null;

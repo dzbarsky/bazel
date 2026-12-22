@@ -72,6 +72,7 @@ public final class PrerequisiteParameters {
   @Nullable private final ToolchainCollection<UnloadedToolchainContext> baseTargetToolchainContexts;
 
   private final boolean requireMatchingAspectHintsProviders;
+  private final boolean shareSourceLists;
 
   public PrerequisiteParameters(
       ConfiguredTargetKey configuredTargetKey,
@@ -87,7 +88,8 @@ public final class PrerequisiteParameters {
       ExtendedEventHandler eventHandler,
       @Nullable BaseTargetPrerequisitesSupplier baseTargetPrerequisitesSupplier,
       @Nullable ToolchainCollection<UnloadedToolchainContext> baseTargetToolchainContexts,
-      boolean requireMatchingAspectHintsProviders) {
+      boolean requireMatchingAspectHintsProviders,
+      boolean shareSourceLists) {
     this.configuredTargetKey = configuredTargetKey;
     this.starlarkFlagDetails = starlarkFlagDetails;
     this.target = target;
@@ -102,6 +104,11 @@ public final class PrerequisiteParameters {
     this.baseTargetPrerequisitesSupplier = baseTargetPrerequisitesSupplier;
     this.baseTargetToolchainContexts = baseTargetToolchainContexts;
     this.requireMatchingAspectHintsProviders = requireMatchingAspectHintsProviders;
+    this.shareSourceLists = shareSourceLists;
+  }
+
+  boolean shareSourceLists() {
+    return shareSourceLists;
   }
 
   public boolean requireMatchingAspectHintsProviders() {
