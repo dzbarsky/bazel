@@ -614,7 +614,8 @@ public final class MerkleTreeComputer {
     Deque<Directory.Builder> directoryStack = new ArrayDeque<>();
     directoryStack.push(Directory.newBuilder());
 
-    PathFragment currentParent = PathFragment.EMPTY_FRAGMENT;
+    PathFragment lastStagedPath = PathFragment.EMPTY_FRAGMENT;
+    int previousParentEnd = 0;
     PathFragment lastSourceDirPath = null;
     PathFragment lastPath = null;
     for (T rawInput : sortedInputs) {
@@ -642,33 +643,31 @@ public final class MerkleTreeComputer {
         lastSourceDirPath = null;
       }
       ActionInput input = getInput.apply(rawInput);
-      if (!path.isChildOf(currentParent)) {
-        PathFragment newParent = checkNotNull(path.getParentDirectory());
-        String currentParentString = currentParent.getPathString();
-        String newParentString = newParent.getPathString();
-        int commonPrefixLength = currentParent.getCommonPrefixLength(newParent);
-        // Only retain complete common segments, including when one string is a prefix of the
-        // other (e.g. "a/b" and "a/bc").
-        if ((commonPrefixLength < currentParentString.length()
-                && currentParentString.charAt(commonPrefixLength) != PathFragment.SEPARATOR_CHAR)
-            || (commonPrefixLength < newParentString.length()
-                && newParentString.charAt(commonPrefixLength) != PathFragment.SEPARATOR_CHAR)) {
-          commonPrefixLength =
-              max(
-                  0,
-                  currentParentString.lastIndexOf(
-                      PathFragment.SEPARATOR_CHAR, commonPrefixLength - 1));
-        }
+      String pathString = path.getPathString();
+      int parentEnd = path.getParentDirectoryLength();
+      Preconditions.checkArgument(parentEnd != -1, "input path has no parent: %s", path);
+      int commonPrefixLength = lastStagedPath.getCommonPrefixLength(path);
+      if (parentEnd != previousParentEnd || commonPrefixLength < parentEnd) {
+        // Only the directories above the last slash in the common prefix remain open.
+        // For example, moving from a/b/one to a/bc/two closes b but leaves a open.
+        int commonParentEnd =
+            max(0, pathString.lastIndexOf(PathFragment.SEPARATOR_CHAR, commonPrefixLength - 1));
         inputBytes +=
             unwindDirectoryStack(
-                directoryStack, currentParentString, commonPrefixLength, discardScratch, blobs);
-        for (int end = newParentString.length();
-            end > commonPrefixLength;
-            end = max(0, newParentString.lastIndexOf(PathFragment.SEPARATOR_CHAR, end - 1))) {
+                directoryStack,
+                lastStagedPath.getPathString(),
+                previousParentEnd,
+                commonParentEnd,
+                discardScratch,
+                blobs);
+        for (int end = parentEnd;
+            end > commonParentEnd;
+            end = max(0, pathString.lastIndexOf(PathFragment.SEPARATOR_CHAR, end - 1))) {
           directoryStack.push(Directory.newBuilder());
         }
-        currentParent = newParent;
+        previousParentEnd = parentEnd;
       }
+      lastStagedPath = path;
 
       Directory.Builder currentDirectory = checkNotNull(directoryStack.peek());
       String name = internalToUnicode(path.getBaseName());
@@ -784,7 +783,8 @@ public final class MerkleTreeComputer {
     inputBytes +=
         unwindDirectoryStack(
             directoryStack,
-            currentParent.getPathString(),
+            lastStagedPath.getPathString(),
+            previousParentEnd,
             /* targetLength= */ 0,
             discardScratch,
             blobs);
@@ -806,20 +806,21 @@ public final class MerkleTreeComputer {
 
   private long unwindDirectoryStack(
       Deque<Directory.Builder> directoryStack,
-      String currentParentString,
+      String previousPath,
+      int previousParentEnd,
       int targetLength,
       @Nullable byte[][] discardScratch,
       @Nullable Map<FileArtifactValue, Object> blobs) {
     long addedBytes = 0;
-    for (int end = currentParentString.length(); end > targetLength; ) {
+    for (int end = previousParentEnd; end > targetLength; ) {
       Digest directoryBlobDigest =
           computeDirectoryDigest(directoryStack.pop().build(), discardScratch, blobs);
       addedBytes += directoryBlobDigest.getSizeBytes();
-      int start = currentParentString.lastIndexOf(PathFragment.SEPARATOR_CHAR, end - 1) + 1;
+      int start = previousPath.lastIndexOf(PathFragment.SEPARATOR_CHAR, end - 1) + 1;
       checkNotNull(directoryStack.peek())
           .addDirectories(
               DirectoryNode.newBuilder()
-                  .setName(internalToUnicode(currentParentString.substring(start, end)))
+                  .setName(internalToUnicode(previousPath.substring(start, end)))
                   .setDigest(directoryBlobDigest)
                   .build());
       end = max(0, start - 1);
