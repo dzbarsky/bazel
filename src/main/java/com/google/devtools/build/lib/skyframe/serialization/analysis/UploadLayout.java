@@ -73,10 +73,9 @@ import java.util.function.Predicate;
  *       selection order.
  *   <li><b>Owned keys</b>, in selection order. These are the keys that are not themselves {@link
  *       ActionLookupKey}s and so take their file dependencies from an owner (see {@link
- *       FileOpNodeMemoizingLookup#getDependencyKey}): execution keys ({@link ActionLookupData} and
- *       {@link DerivedArtifact}). Their serialized values are small and share little with each
- *       other, so their relative order does not matter, and appending them after every analysis key
- *       places each after its owner.
+ *       SkycacheKey#owner}): execution keys ({@link ActionLookupData} and {@link DerivedArtifact}).
+ *       Their serialized values are small and share little with each other, so their relative order
+ *       does not matter, and appending them after every analysis key places each after its owner.
  * </ol>
  *
  * <p>Each {@link ActionLookupSummaryKey} is emitted immediately before its owner, since readers
@@ -171,10 +170,7 @@ final class UploadLayout {
       if (isSkipped.test(key)) {
         continue;
       }
-      partition.add(
-          key,
-          resolvedNodes.computeIfAbsent(
-              FileOpNodeMemoizingLookup.getDependencyKey(key), resolveNode));
+      partition.add(key, resolvedNodes.computeIfAbsent(SkycacheKey.owner(key), resolveNode));
     }
     return partition;
   }

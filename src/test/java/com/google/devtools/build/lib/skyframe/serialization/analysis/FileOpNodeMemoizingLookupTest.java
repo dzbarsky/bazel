@@ -504,7 +504,7 @@ public final class FileOpNodeMemoizingLookupTest extends BuildIntegrationTestCas
       if (!(key instanceof ActionLookupKey parent)) {
         // Owned keys (execution and summary keys) follow every analysis key, so each follows its
         // owner.
-        ActionLookupKey owner = FileOpNodeMemoizingLookup.getDependencyKey(key);
+        ActionLookupKey owner = SkycacheKey.owner(key);
         if (position.containsKey(owner)) {
           assertWithMessage("owner %s of %s", owner, key)
               .that(position.get(owner))

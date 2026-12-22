@@ -586,7 +586,7 @@ final class SelectedEntrySerializer {
       }
       value = entry.getValue();
     }
-    ActionLookupKey dependencyKey = FileOpNodeMemoizingLookup.getDependencyKey(key);
+    ActionLookupKey dependencyKey = SkycacheKey.owner(key);
 
     // We don't pass directDeps in because the code must be tolerant to those not being available:
     // if we delete nodes as we upload them, the NodeEntry to dependencyKey might not be available

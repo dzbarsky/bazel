@@ -15,10 +15,7 @@ package com.google.devtools.build.lib.skyframe;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
-import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.ActionLookupKey;
-import com.google.devtools.build.lib.actions.ActionLookupSummaryKey;
-import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.analysis.AspectValue;
 import com.google.devtools.build.lib.clock.BlazeClock;
 import com.google.devtools.build.lib.cmdline.Label;
@@ -36,6 +33,7 @@ import com.google.devtools.build.lib.skyframe.serialization.SkyValueRetriever.Re
 import com.google.devtools.build.lib.skyframe.serialization.analysis.AnalysisCacheEntry;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.AnalysisValueWithMtsv;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCacheClient;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.SkycacheKey;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.SkycacheReaderDepsProvider;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.SkycacheUploadClient;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.proto.MissReason;
@@ -58,17 +56,9 @@ public final class SkyValueRetrieverUtils {
       return NoCachedData.of(MissReason.MISS_REASON_NOT_ATTEMPTED);
     }
 
-    Label label =
-        switch (key) {
-          case ActionLookupKey alk -> alk.getLabel();
-          case ActionLookupData ald -> ald.getLabel();
-          case ActionLookupSummaryKey summaryKey -> summaryKey.argument().getLabel();
-          case Artifact artifact -> artifact.getOwnerLabel();
-          default -> throw new IllegalStateException("unexpected key: " + key.getCanonicalName());
-        };
-
+    var owner = SkycacheKey.owner(key);
+    Label label = owner.getLabel();
     if (label == null) {
-      // If there's no label, there's no cached data.
       return NoCachedData.of(MissReason.MISS_REASON_NOT_ATTEMPTED);
     }
 

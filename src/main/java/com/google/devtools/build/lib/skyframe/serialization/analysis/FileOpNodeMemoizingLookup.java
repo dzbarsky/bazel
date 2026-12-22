@@ -27,7 +27,6 @@ import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.ActionLookupKey;
-import com.google.devtools.build.lib.actions.ActionLookupSummaryKey;
 import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
 import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
 import com.google.devtools.build.lib.analysis.configuredtargets.InputFileConfiguredTarget;
@@ -365,16 +364,6 @@ public final class FileOpNodeMemoizingLookup {
     }
   }
 
-  static ActionLookupKey getDependencyKey(SkyKey key) {
-    return switch (key) {
-      case ActionLookupKey alk -> alk;
-      case ActionLookupData ald -> ald.getActionLookupKey();
-      case DerivedArtifact artifact -> artifact.getArtifactOwner();
-      case ActionLookupSummaryKey alsk -> alsk.argument();
-      default -> throw new IllegalStateException("unexpected key: " + key.getCanonicalName());
-    };
-  }
-
   /**
    * Materializes the node graph for every key in {@code selection}.
    *
@@ -484,7 +473,7 @@ public final class FileOpNodeMemoizingLookup {
               continue;
             }
 
-            ActionLookupKey depKey = getDependencyKey(key);
+            ActionLookupKey depKey = SkycacheKey.owner(key);
             switch (computeNode(depKey)) {
               // quiescence tracks completion of node dependencies.
               case FutureFileOpNode future -> track(future);

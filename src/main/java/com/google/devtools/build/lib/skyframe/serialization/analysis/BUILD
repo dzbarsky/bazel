@@ -171,6 +171,7 @@ java_library(
         ":leaf_id_assignment",
         ":missing_skyframe_entry_exception",
         ":remote_analysis_cache_mode",
+        ":skycache_key",
         ":skycache_writer_deps_provider",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_data",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_key",
@@ -218,6 +219,21 @@ java_library(
 )
 
 java_library(
+    name = "skycache_key",
+    srcs = ["SkycacheKey.java"],
+    visibility = [
+        "//src/main/java/com/google/devtools/build/lib/skyframe:__pkg__",
+        "//src/test/java/com/google/devtools/build/lib/skyframe/serialization/analysis:__pkg__",
+    ],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_data",
+        "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_key",
+        "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+    ],
+)
+
+java_library(
     name = "file_op_node_map",
     srcs = [
         "FileOpNodeMemoizingLookup.java",
@@ -230,6 +246,7 @@ java_library(
     deps = [
         ":leaf_id_assignment",
         ":missing_skyframe_entry_exception",
+        ":skycache_key",
         ":value_or_future_map",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_data",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_key",
