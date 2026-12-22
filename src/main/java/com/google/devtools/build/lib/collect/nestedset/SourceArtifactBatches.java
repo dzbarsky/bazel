@@ -41,7 +41,7 @@ public final class SourceArtifactBatches {
     return ArtifactNestedSetKey.forSourceBatch(distinctInputs.toArray());
   }
 
-  /** Keeps child depsets and the declared input out of the batch. */
+  /** Keeps child depsets, derived inputs and the declared input out of the batch. */
   @Nullable
   public static ArtifactNestedSetKey batchDirectInputs(
       NestedSet<Artifact> inputs, @Nullable Artifact declared) {
@@ -50,10 +50,7 @@ public final class SourceArtifactBatches {
     }
     int count = 0;
     for (Object child : children) {
-      if (child instanceof Artifact input && !input.equals(declared)) {
-        if (!input.isSourceArtifact()) {
-          return null;
-        }
+      if (child instanceof SourceArtifact source && !source.equals(declared)) {
         count++;
       }
     }
