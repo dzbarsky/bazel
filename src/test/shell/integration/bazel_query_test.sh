@@ -1649,9 +1649,9 @@ EOF2
 function test_generate_hashes() {
   write_generate_hashes_workspace
 
-  bazel query --experimental_generate_hashes '//hashes:a + //hashes:b' > output \
+  bazel query --experimental_generate_hashes '//hashes:b + //hashes:a + //hashes:b' > output \
     2> $TEST_log || fail "Expected success"
-  assert_equals 2 "$(awk 'END { print NR }' output)"
+  assert_equals $'//hashes:a\n//hashes:b' "$(awk '{print $1}' output)"
   grep -Eq '^//hashes:a [0-9a-f]{64}$' output || fail "Unexpected output: $(cat output)"
   grep -Eq '^//hashes:b [0-9a-f]{64}$' output || fail "Unexpected output: $(cat output)"
   cp output before

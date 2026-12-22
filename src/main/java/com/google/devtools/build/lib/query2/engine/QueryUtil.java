@@ -29,8 +29,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -105,7 +105,8 @@ public final class QueryUtil {
 
   private static final class LexicographicallySortedTargetAggregator
       extends AggregateAllOutputFormatterCallback<Target, Set<Target>> {
-    private final Map<Label, Target> resultMap = new HashMap<>();
+    // Preserve runs of labels from the same package for the final sort.
+    private final Map<Label, Target> resultMap = new LinkedHashMap<>();
     private final boolean parallelSort;
 
     private LexicographicallySortedTargetAggregator(boolean parallelSort) {
