@@ -518,7 +518,7 @@ public class ProjectFunction implements SkyFunction {
    * <p>Note that all unspecified protolark settings default to an empty {@code StarlarkList}.
    */
   private static <T> T checkAndCast(
-      Object rawValue, Class<T> clazz, @Nullable Object defaultValue, String errorMessage)
+      @Nullable Object rawValue, Class<T> clazz, @Nullable Object defaultValue, String errorMessage)
       throws ProjectFunctionException {
     if (clazz.isInstance(rawValue)) {
       return clazz.cast(rawValue);
@@ -528,6 +528,8 @@ public class ProjectFunction implements SkyFunction {
     }
     throw new ProjectFunctionException(
         new TypecheckFailureException(
-            String.format("%s, got %s", errorMessage, rawValue.getClass())));
+            String.format(
+                "%s, got %s",
+                errorMessage, rawValue == null ? "a missing field" : rawValue.getClass())));
   }
 }

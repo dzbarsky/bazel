@@ -371,6 +371,13 @@ public class ProjectFunctionTest extends BuildViewTestCase {
   }
 
   @Test
+  public void projectFunction_missingRequiredField() throws Exception {
+    assertParseError(
+        "project = struct(project_directories = ['//app'])",
+        "buildable_units must be a list of buildable unit definitions, got a missing field");
+  }
+
+  @Test
   public void buildableUnitFieldTypeError() throws Exception {
     assertParseError(
         """
