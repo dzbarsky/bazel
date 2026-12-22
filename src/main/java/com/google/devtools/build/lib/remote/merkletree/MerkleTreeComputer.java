@@ -18,6 +18,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Predicates.alwaysFalse;
 import static com.google.common.base.Predicates.alwaysTrue;
+import static com.google.common.primitives.Ints.fromByteArray;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.Futures.transform;
@@ -197,13 +198,32 @@ public final class MerkleTreeComputer {
       inFlightComputations = new TaskDeduplicator<>();
 
   // FileArtifactValue owns the digest bytes and guarantees their immutability.
-  private record CachedFile(String name, byte[] hash, FileNode node) {}
+  private record CachedFile(String name, byte[] hash, FileNode node, int code) {
+    boolean matches(
+        int candidateCode, String file, int start, byte[] digest, long size, boolean tool) {
+      return code == candidateCode
+          && node.hasNodeProperties() == tool
+          && node.getDigest().getSizeBytes() == size
+          && name.length() == file.length() - start
+          && Arrays.equals(hash, digest)
+          && file.startsWith(name, start);
+    }
+  }
 
-  // Many concurrent spawns stage the same headers or interpreter files. Keep one entry per slot
+  private static int secondarySlot(int code, int bankSize) {
+    return bankSize + ((code >>> 16) & (bankSize - 1));
+  }
+
+  // Many concurrent spawns stage the same headers or interpreter files. Reuse a matching node
   // so a hit avoids encoding a basename and hex digest or constructing either proto. Check
   // every field that affects the FileNode, including the mapped basename and tool marker.
   private final Supplier<AtomicReferenceArray<CachedFile>> recentFiles =
-      Suppliers.memoize(() -> new AtomicReferenceArray<>(1 << 15));
+      Suppliers.memoize(
+          () -> {
+            // Allow one slot per 64 KiB of heap, up to two banks of 64K slots each.
+            long slots = Runtime.getRuntime().maxMemory() / (64 << 10);
+            return new AtomicReferenceArray<>(Integer.highestOneBit(Math.clamp(slots, 2, 1 << 17)));
+          });
 
   private final AtomicLong inFlightComputationSequence = new AtomicLong();
 
@@ -1279,15 +1299,20 @@ public final class MerkleTreeComputer {
     String file = path.getPathString();
     int start = max(path.getDriveStrLength(), file.lastIndexOf(PathFragment.SEPARATOR_CHAR) + 1);
     int length = file.length() - start;
-    int code = Arrays.hashCode(hash) + 31 * length + (isTool ? 1 : 0);
-    int index = (code ^ (code >>> 16)) & (files.length() - 1);
-    CachedFile cached = files.get(index);
-    if (cached != null
-        && cached.node().hasNodeProperties() == isTool
-        && cached.node().getDigest().getSizeBytes() == size
-        && Arrays.equals(hash, cached.hash())
-        && cached.name().length() == length
-        && file.startsWith(cached.name(), start)) {
+    // Use the digest directly to select slots. Both probes still compare the full bytes.
+    int prefix = hash.length >= Integer.BYTES ? fromByteArray(hash) : Arrays.hashCode(hash);
+    int code = prefix + 31 * length + (isTool ? 1 : 0);
+    int bankSize = files.length() / 2;
+    int index = (code ^ (code >>> 16)) & (bankSize - 1);
+    CachedFile previous = files.getAcquire(index);
+    CachedFile cached = previous;
+    if (cached != null && !cached.matches(code, file, start, hash, size, isTool)) {
+      cached = files.getAcquire(secondarySlot(code, bankSize));
+      if (cached != null && !cached.matches(code, file, start, hash, size, isTool)) {
+        cached = null;
+      }
+    }
+    if (cached != null) {
       // The proto writer re-encodes a String on every write. Materialize the memoized
       // UTF-8 form only for nodes we see again.
       var unused = cached.node().getNameBytes();
@@ -1301,7 +1326,13 @@ public final class MerkleTreeComputer {
             isTool ? TOOL_NODE_PROPERTIES : null);
     // Avoid retaining arbitrarily long names as either cache keys or proto names.
     if (length <= 512) {
-      files.set(index, new CachedFile(name, hash, node));
+      // Keep the displaced node at its own secondary slot.
+      // Every hit rechecks the name, digest, size and tool marker, so concurrent
+      // replacements only affect the hit rate.
+      if (previous != null) {
+        files.setRelease(secondarySlot(previous.code(), bankSize), previous);
+      }
+      files.setRelease(index, new CachedFile(name, hash, node, code));
     }
     return node;
   }

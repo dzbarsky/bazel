@@ -115,6 +115,7 @@ public class MerkleTreeComputerTest {
     // Equal-length names with identical content compete for the same slot.
     var first = ActionsTestUtil.createArtifact(artifactRoot, "Aa");
     var second = ActionsTestUtil.createArtifact(artifactRoot, "BB");
+    var third = ActionsTestUtil.createArtifact(artifactRoot, "CC");
     var other = ActionsTestUtil.createArtifact(artifactRoot, "sub/BB");
     var computer = createMerkleTreeComputer(/* uploader= */ null);
     record Input(Artifact file, int content, int size, boolean tool) {}
@@ -123,12 +124,16 @@ public class MerkleTreeComputerTest {
             new Input(first, 0, 1, false),
             new Input(first, 0, 1, false),
             new Input(second, 0, 1, false),
+            // Revisit the displaced node, then insert a third colliding name.
+            new Input(first, 0, 1, false),
+            new Input(third, 0, 1, false),
             new Input(other, 0, 1, false),
             new Input(second, 0, 2, false),
             new Input(second, 1, 2, false),
             new Input(second, 1, 2, true))) {
       var hash = new byte[32];
-      hash[0] = (byte) input.content();
+      // Keep the prefix identical to exercise the full content check on a slot hit.
+      hash[hash.length - 1] = (byte) input.content();
       var metadata = FileArtifactValue.createForVirtualActionInput(hash, input.size());
       var cache = new FakeActionInputFileCache();
       cache.put(input.file(), metadata);
