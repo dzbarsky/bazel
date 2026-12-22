@@ -1885,6 +1885,44 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
   }
 
   @Test
+  public void trimConfiguredTargets_wrapperReturnsRequestedGeneratorOutput(
+      @TestParameter({"via_output", "via_label_flag"}) String wrapper,
+      @TestParameter boolean exemptGenerator)
+      throws Exception {
+    writeTrimmingRules();
+    scratch.file(
+        "a/BUILD",
+        """
+        load(":defs.bzl", "simple_rule", "string_flag", "with_flag")
+        string_flag(name = "flag", build_setting_default = "default")
+        genrule(name = "gen", outs = ["gen.txt"], cmd = "touch $@")
+        filegroup(name = "via_output", srcs = [":gen.txt"])
+        label_flag(name = "via_label_flag", build_setting_default = ":gen")
+        deps = [":gen", ":via_output", ":via_label_flag"]
+        with_flag(name = "one", deps = deps, flag_val = "one")
+        with_flag(name = "two", deps = deps, flag_val = "two")
+        simple_rule(name = "top", deps = [":one", ":two"])
+        """);
+    useConfiguration(
+        "--include_config_fragments_provider=transitive_starlark_only",
+        "--trim_configured_targets",
+        "--trim_configured_targets_exempt_rules=" + (exemptGenerator ? "genrule" : "exempt_rule"));
+
+    ConfiguredTarget top = getConfiguredTarget("//a:top");
+    ConfiguredTarget one = getDirectPrerequisite(top, "//a:one");
+    ConfiguredTarget two = getDirectPrerequisite(top, "//a:two");
+    ConfiguredTarget wrapperOne = getDirectPrerequisite(one, "//a:" + wrapper);
+    ConfiguredTarget wrapperTwo = getDirectPrerequisite(two, "//a:" + wrapper);
+    assertThat(getFilesToBuild(wrapperOne).getSingleton())
+        .isEqualTo(getFilesToBuild(getDirectPrerequisite(one, "//a:gen")).getSingleton());
+    assertThat(getFilesToBuild(wrapperTwo).getSingleton())
+        .isEqualTo(getFilesToBuild(getDirectPrerequisite(two, "//a:gen")).getSingleton());
+    if (!exemptGenerator) {
+      assertThat(wrapperOne).isSameInstanceAs(wrapperTwo);
+    }
+  }
+
+  @Test
   public void trimConfiguredTargetsRequiresTransitiveFragments() throws Exception {
     reporter.removeHandler(failFastHandler);
     assertThrows(
