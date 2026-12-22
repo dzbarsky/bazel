@@ -557,7 +557,6 @@ final class AspectFunction implements SkyFunction {
                         directBaseAspectOwners),
                     key);
         if (ownerKey != null && !ownerKey.equals(key)) {
-          view.recordTrimmedDelegation(key);
           // Match ConfiguredTargetFunction by skipping tryUploadAsync for nondeterministic
           // trimmed delegations.
           AspectValue alias =
