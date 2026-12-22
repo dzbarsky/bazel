@@ -414,12 +414,6 @@ final class AspectFunction implements SkyFunction {
         return null;
       }
 
-      BaseTargetPrerequisitesSupplier prereqsSupplier =
-          Objects.equals(
-                  key.getConfigurationKey(),
-                  state.initialValues.baseConfiguredTarget.getConfigurationKey())
-              ? state.queryDependencies
-              : null;
       ToolchainCollection<UnloadedToolchainContext> baseTargetUnloadedToolchainContexts = null;
       if (target.isRule()) {
         BaseTargetUnloadedToolchainContextsResult contextOrRestart =
@@ -427,7 +421,7 @@ final class AspectFunction implements SkyFunction {
                 state,
                 targetAndConfiguration,
                 key.getBaseConfiguredTargetKey(),
-                prereqsSupplier,
+                state.queryDependencies,
                 env);
         if (contextOrRestart.needsRestart()) {
           return null; // Need Skyframe deps.
@@ -477,7 +471,7 @@ final class AspectFunction implements SkyFunction {
               starlarkExecTransition.orElse(null),
               env,
               env.getListener(),
-              prereqsSupplier,
+              state.queryDependencies,
               baseTargetUnloadedToolchainContexts);
       if (!computeDependenciesState.transitiveRootCauses().isEmpty()) {
         NestedSet<Cause> causes = computeDependenciesState.transitiveRootCauses().build();
@@ -699,7 +693,7 @@ final class AspectFunction implements SkyFunction {
       State state,
       TargetAndConfiguration targetAndConfiguration,
       ConfiguredTargetKey configuredTargetKey,
-      @Nullable BaseTargetPrerequisitesSupplier prereqsSupplier,
+      BaseTargetPrerequisitesSupplier prereqsSupplier,
       Environment env)
       throws InterruptedException, ToolchainException, InvalidExecGroupException {
 

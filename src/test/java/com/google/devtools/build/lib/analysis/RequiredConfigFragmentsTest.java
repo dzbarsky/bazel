@@ -1100,6 +1100,8 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
         )
         """);
     scratch.file(
+        "a/base/BUILD", "filegroup(name = 'dep', visibility = ['//a:__pkg__'])");
+    scratch.file(
         "a/defs.bzl",
         """
         FlagInfo = provider(fields = ["value"])
@@ -1136,7 +1138,10 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
         def _library_impl(ctx):
             return []
 
-        library = rule(implementation = _library_impl)
+        library = rule(
+            implementation = _library_impl,
+            attrs = {"dep": attr.label()},
+        )
 
         def _consumer_impl(ctx):
             return [ctx.attr.dep[AspectInfo]]
@@ -1205,12 +1210,13 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
 
         string_flag(
             name = "consumer_flag",
+            visibility = ["//a/base:__pkg__"],
             build_setting_default = "default",
         )
 
         flag_reader(name = "reader")
 
-        library(name = "lib")
+        library(name = "lib", dep = "//a/base:dep")
 
         consumer(
             name = "consumer",
@@ -1308,6 +1314,42 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
     assertThat((List<?>) info.getValue("values")).containsExactly("one", "two").inOrder();
     List<?> files = (List<?>) info.getValue("files");
     assertThat(files.get(0)).isNotEqualTo(files.get(1));
+  }
+
+  @Test
+  public void trimmedAspectDependsOnBasePrerequisitesThroughBaseTarget() throws Exception {
+    writeTrimmedAspectFiles();
+    var graph = skyframeExecutor.getEvaluator().getInMemoryGraph();
+    var info = getValuesInfo("//a:aspect_flag_differs");
+    for (Object file : (List<?>) info.getValue("files")) {
+      var aspect = (AspectKey) ((Artifact) file).getArtifactOwner();
+      var deps = graph.getIfPresent(aspect).getDirectDeps();
+      var base = aspect.getBaseConfiguredTargetKey();
+      var dep = base.toBuilder().setLabel(Label.parseCanonicalUnchecked("//a/base:dep")).build();
+      assertThat(deps).contains(base);
+      assertThat(deps)
+          .contains(base.toBuilder().setLabel(Label.parseCanonicalUnchecked("//a:reader")).build());
+      assertThat(graph.getIfPresent(base).getDirectDeps()).contains(dep);
+      assertThat(deps).doesNotContain(dep);
+    }
+  }
+
+  @Test
+  public void trimmedAspectInvalidatedByTransitiveBasePrerequisite() throws Exception {
+    writeTrimmedAspectFiles();
+
+    // A change in a transitive prerequisite must still invalidate the shared aspect.
+    var shared = (List<?>) getValuesInfo("//a:consumer_flag_differs").getValue("files");
+    assertThat(shared.get(0)).isEqualTo(shared.get(1));
+    scratch.overwriteFile(
+        "a/base/BUILD",
+        "config_setting(name = 'x', flag_values = {'//a:consumer_flag': 'x'})",
+        "filegroup(name = 'dep', visibility = ['//a:__pkg__'],",
+        "          srcs = select({':x': ['x.txt'], '//conditions:default': []}))");
+    scratch.file("a/base/x.txt");
+    invalidateFiles("a/base/BUILD");
+    var split = (List<?>) getValuesInfo("//a:consumer_flag_differs").getValue("files");
+    assertThat(split.get(0)).isNotEqualTo(split.get(1));
   }
 
   @Test
