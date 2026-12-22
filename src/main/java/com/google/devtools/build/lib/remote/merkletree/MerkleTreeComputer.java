@@ -40,6 +40,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Suppliers;
 import com.google.common.base.Throwables;
 import com.google.common.collect.Collections2;
 import com.google.common.collect.ImmutableList;
@@ -89,6 +90,7 @@ import com.google.protobuf.CodedOutputStream;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
@@ -105,6 +107,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -192,6 +195,16 @@ public final class MerkleTreeComputer {
   private final MerkleTree.Uploadable emptyTree;
   private final TaskDeduplicator<InFlightCacheKey, InFlightAttributes, MerkleTree.RootOnly>
       inFlightComputations = new TaskDeduplicator<>();
+
+  // FileArtifactValue owns the digest bytes and guarantees their immutability.
+  private record CachedFile(String name, byte[] hash, FileNode node) {}
+
+  // Many concurrent spawns stage the same headers or interpreter files. Keep one entry per slot
+  // so a hit avoids encoding a basename and hex digest or constructing either proto. Check
+  // every field that affects the FileNode, including the mapped basename and tool marker.
+  private final Supplier<AtomicReferenceArray<CachedFile>> recentFiles =
+      Suppliers.memoize(() -> new AtomicReferenceArray<>(1 << 15));
+
   private final AtomicLong inFlightComputationSequence = new AtomicLong();
 
   public MerkleTreeComputer(
@@ -671,8 +684,8 @@ public final class MerkleTreeComputer {
       }
 
       Directory.Builder currentDirectory = checkNotNull(directoryStack.peek());
-      String name = internalToUnicode(path.getBaseName());
-      var nodeProperties = isToolInput.test(path) ? TOOL_NODE_PROPERTIES : null;
+      boolean isTool = isToolInput.test(path);
+      var nodeProperties = isTool ? TOOL_NODE_PROPERTIES : null;
 
       switch (input) {
         case TreeArtifact _, RunfilesArtifact _ -> {
@@ -680,7 +693,10 @@ public final class MerkleTreeComputer {
               Preconditions.checkNotNull(
                   subTreeRoots.get(rawInput), "missing subtree for %s", input);
           currentDirectory.addDirectories(
-              DirectoryNode.newBuilder().setName(name).setDigest(subTreeRoot.digest()).build());
+              DirectoryNode.newBuilder()
+                  .setName(baseName(path))
+                  .setDigest(subTreeRoot.digest())
+                  .build());
           inputFiles += subTreeRoot.inputFiles();
           inputBytes += subTreeRoot.inputBytes();
         }
@@ -690,7 +706,7 @@ public final class MerkleTreeComputer {
                   metadataProvider.getInputMetadata(symlink), "missing metadata: %s", symlink);
           var builder =
               SymlinkNode.newBuilder()
-                  .setName(name)
+                  .setName(baseName(path))
                   .setTarget(internalToUnicode(metadata.getUnresolvedSymlinkTarget()));
           if (nodeProperties != null) {
             builder.setNodeProperties(nodeProperties);
@@ -709,7 +725,10 @@ public final class MerkleTreeComputer {
                 Preconditions.checkNotNull(
                     subTreeRoots.get(rawInput), "missing subtree for %s", input);
             currentDirectory.addDirectories(
-                DirectoryNode.newBuilder().setName(name).setDigest(subTreeRoot.digest()).build());
+                DirectoryNode.newBuilder()
+                    .setName(baseName(path))
+                    .setDigest(subTreeRoot.digest())
+                    .build());
             inputFiles += subTreeRoot.inputFiles();
             inputBytes += subTreeRoot.inputBytes();
             // The source directory subsumes all children paths, which may be staged separately as
@@ -734,8 +753,9 @@ public final class MerkleTreeComputer {
             //    in it as separate inputs.
             lastSourceDirPath = path;
           } else {
-            var digest = DigestUtil.buildDigest(metadata.getDigest(), metadata.getSize());
-            addFile(currentDirectory, name, digest, nodeProperties);
+            var node = artifactFile(path, metadata.getDigest(), metadata.getSize(), isTool);
+            currentDirectory.addFiles(node);
+            var digest = node.getDigest();
             if (blobPolicy != BlobPolicy.DISCARD && digest.getSizeBytes() != 0) {
               // Prefer uploading from the file to retaining a duplicate copy of its bytes.
               blobs.put(metadata, fileOrSourceDirectory);
@@ -746,7 +766,7 @@ public final class MerkleTreeComputer {
         }
         case VirtualActionInput virtualActionInput -> {
           var digest = digestUtil.compute(virtualActionInput);
-          addFile(currentDirectory, name, digest, nodeProperties);
+          currentDirectory.addFiles(fileNode(baseName(path), digest, nodeProperties));
           if (blobPolicy != BlobPolicy.DISCARD && digest.getSizeBytes() != 0) {
             blobs.putIfAbsent(MerkleTree.Uploadable.blobKey(digest), virtualActionInput);
           }
@@ -755,11 +775,11 @@ public final class MerkleTreeComputer {
         }
         case EmptyInputDirectory ignored ->
             currentDirectory.addDirectories(
-                DirectoryNode.newBuilder().setName(name).setDigest(emptyDigest).build());
+                DirectoryNode.newBuilder().setName(baseName(path)).setDigest(emptyDigest).build());
         case null -> {
           // This is a sentinel value for an empty file. This case only occurs when this method is
           // called from computeForRunfilesTreeIfAbsent.
-          addFile(currentDirectory, name, emptyDigest, nodeProperties);
+          currentDirectory.addFiles(fileNode(baseName(path), emptyDigest, nodeProperties));
           inputFiles++;
         }
         default -> {
@@ -771,7 +791,7 @@ public final class MerkleTreeComputer {
               input instanceof PathActionInput
                   ? digestUtil.compute(inputPath, inputPath.stat())
                   : digestUtil.compute(input.getExecPath(), inputPath, inputPath.stat());
-          addFile(currentDirectory, name, digest, nodeProperties);
+          currentDirectory.addFiles(fileNode(baseName(path), digest, nodeProperties));
           if (blobPolicy != BlobPolicy.DISCARD && digest.getSizeBytes() != 0) {
             blobs.putIfAbsent(MerkleTree.Uploadable.blobKey(digest), input);
           }
@@ -1250,11 +1270,44 @@ public final class MerkleTreeComputer {
     }
   }
 
-  private static void addFile(
-      Directory.Builder directory,
-      String name,
-      Digest digest,
-      @Nullable NodeProperties nodeProperties) {
+  private static String baseName(PathFragment path) {
+    return internalToUnicode(path.getBaseName());
+  }
+
+  private FileNode artifactFile(PathFragment path, byte[] hash, long size, boolean isTool) {
+    var files = recentFiles.get();
+    String file = path.getPathString();
+    int start = max(path.getDriveStrLength(), file.lastIndexOf(PathFragment.SEPARATOR_CHAR) + 1);
+    int length = file.length() - start;
+    int code = Arrays.hashCode(hash) + 31 * length + (isTool ? 1 : 0);
+    int index = (code ^ (code >>> 16)) & (files.length() - 1);
+    CachedFile cached = files.get(index);
+    if (cached != null
+        && cached.node().hasNodeProperties() == isTool
+        && cached.node().getDigest().getSizeBytes() == size
+        && Arrays.equals(hash, cached.hash())
+        && cached.name().length() == length
+        && file.startsWith(cached.name(), start)) {
+      // The proto writer re-encodes a String on every write. Materialize the memoized
+      // UTF-8 form only for nodes we see again.
+      var unused = cached.node().getNameBytes();
+      return cached.node();
+    }
+    String name = file.substring(start);
+    var node =
+        fileNode(
+            internalToUnicode(name),
+            DigestUtil.buildDigest(hash, size),
+            isTool ? TOOL_NODE_PROPERTIES : null);
+    // Avoid retaining arbitrarily long names as either cache keys or proto names.
+    if (length <= 512) {
+      files.set(index, new CachedFile(name, hash, node));
+    }
+    return node;
+  }
+
+  private static FileNode fileNode(
+      String name, Digest digest, @Nullable NodeProperties nodeProperties) {
     var builder =
         FileNode.newBuilder()
             .setName(name)
@@ -1268,7 +1321,7 @@ public final class MerkleTreeComputer {
     if (nodeProperties != null) {
       builder.setNodeProperties(nodeProperties);
     }
-    directory.addFiles(builder.build());
+    return builder.build();
   }
 
   private static ImmutableSortedMap<PathFragment, ActionInput> explodeDirectory(

@@ -111,6 +111,47 @@ public class MerkleTreeComputerTest {
   }
 
   @Test
+  public void recurringInputRechecksContentNameSizeAndToolMarker() throws Exception {
+    // Equal-length names with identical content compete for the same slot.
+    var first = ActionsTestUtil.createArtifact(artifactRoot, "Aa");
+    var second = ActionsTestUtil.createArtifact(artifactRoot, "BB");
+    var other = ActionsTestUtil.createArtifact(artifactRoot, "sub/BB");
+    var computer = createMerkleTreeComputer(/* uploader= */ null);
+    record Input(Artifact file, int content, int size, boolean tool) {}
+    for (var input :
+        ImmutableList.of(
+            new Input(first, 0, 1, false),
+            new Input(first, 0, 1, false),
+            new Input(second, 0, 1, false),
+            new Input(other, 0, 1, false),
+            new Input(second, 0, 2, false),
+            new Input(second, 1, 2, false),
+            new Input(second, 1, 2, true))) {
+      var hash = new byte[32];
+      hash[0] = (byte) input.content();
+      var metadata = FileArtifactValue.createForVirtualActionInput(hash, input.size());
+      var cache = new FakeActionInputFileCache();
+      cache.put(input.file(), metadata);
+      var spawn = new SpawnBuilder().withInputs(input.file()).build();
+      var tree =
+          (MerkleTree.Uploadable)
+              computer.buildForSpawn(
+                  spawn,
+                  input.tool() ? ImmutableSet.of(input.file().getExecPath()) : ImmutableSet.of(),
+                  /* scrubber= */ null,
+                  createSpawnExecutionContext(spawn, cache),
+                  MerkleTreeComputer.BlobPolicy.KEEP);
+
+      String parent = input.file().getExecPath().getParentDirectory().getPathString();
+      var file = findDirectory(tree, parent.split("/")).getFiles(0);
+      assertThat(file.getName()).isEqualTo(input.file().getFilename());
+      assertThat(file.getDigest()).isEqualTo(DigestUtil.buildDigest(hash, input.size()));
+      assertThat(file.hasNodeProperties()).isEqualTo(input.tool());
+      assertThat(tree.blobs().get(file.getDigest())).isSameInstanceAs(input.file());
+    }
+  }
+
+  @Test
   public void testSubtreeComputationCancelled_subsequentReusingCallNotAffected() throws Exception {
     var fakeFileCache = new FakeActionInputFileCache();
     var treeArtifactInput =
