@@ -76,7 +76,10 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
             toolchain = ":impl",
         )
         """);
-    useConfiguration("--platforms=//platforms:linux", "--extra_toolchains=//extra:mac_toolchain");
+    useConfiguration(
+        "--platforms=//platforms:linux",
+        "--extra_toolchains=//extra:mac_toolchain",
+        "--include_config_fragments_provider=transitive_starlark_only");
     SkyKey key = registeredToolchainsKey(testToolchainTypeLabel, /* debug= */ false);
     EvaluationResult<RegisteredToolchainsValue> result = requestToolchainsFromSkyframe(key);
     assertThatEvaluationResult(result).hasNoError();
