@@ -89,7 +89,9 @@ public abstract class CoreOptions extends FragmentOptions implements Cloneable {
       help =
           "Reduce configured-target graph edges by sharing lookups of identical lists of source"
               + " prerequisites. Each rule and aspect retains its requested configuration and"
-              + " actions.")
+              + " actions. To enable the same sharing without changing configuration checksums,"
+              + " use --experimental_share_source_lists. Both options honor"
+              + " --trim_configured_targets_exempt_rules.")
   public abstract boolean getTrimConfiguredTargets();
 
   @Option(
@@ -101,7 +103,8 @@ public abstract class CoreOptions extends FragmentOptions implements Cloneable {
       effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
       help =
           "Comma-separated list of rule classes whose prerequisites are resolved individually"
-              + " under --trim_configured_targets.")
+              + " when --trim_configured_targets or --experimental_share_source_lists is"
+              + " enabled.")
   public abstract List<String> getTrimConfiguredTargetsExemptRules();
 
   public abstract void setTrimConfiguredTargetsExemptRules(List<String> value);

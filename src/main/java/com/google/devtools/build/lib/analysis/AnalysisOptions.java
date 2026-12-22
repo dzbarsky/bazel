@@ -37,9 +37,10 @@ public abstract class AnalysisOptions extends OptionsBase {
       documentationCategory = OptionDocumentationCategory.BUILD_TIME_OPTIMIZATION,
       effectTags = {OptionEffectTag.HOST_MACHINE_RESOURCE_OPTIMIZATIONS},
       help =
-          "Share identical lists of same-package source prerequisites across configured targets."
-              + " Honors --trim_configured_targets_exempt_rules. Applies to newly evaluated"
-              + " targets without changing configurations or discarding cached analysis.")
+          "Newly evaluated targets share identical lists of same-package source prerequisites"
+              + " when either this option or --trim_configured_targets is enabled. Toggling this"
+              + " option preserves configuration checksums and cached analysis. Both options"
+              + " honor --trim_configured_targets_exempt_rules.")
   public abstract boolean getShareSourceLists();
 
   @Option(
