@@ -133,6 +133,7 @@ public abstract class PostAnalysisQueryProcessor<T> implements BuildTool.Analysi
     env.getSkyframeExecutor().applyInvalidation(env.getReporter());
     var topLevelConfigurations =
         new TopLevelConfigurations(
+            analysisResult.getRequestedKeys(),
             useAnalyzedRoots ? ImmutableList.of() : analysisResult.getTopLevelTargetsWithConfigs(),
             topLevelHashOutput ? analysisResult.getTargetsToBuild() : Set.of(),
             useAnalyzedRoots);

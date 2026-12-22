@@ -216,7 +216,7 @@ final class GenAnalysisQuery {
         throw new IllegalStateException("analyzed scope target is missing: " + label, e);
       }
     }
-    return new TopLevelConfigurations(roots.build());
+    return new TopLevelConfigurations(scope.getRootKeys(), roots.build());
   }
 
   static Label resolveLabel(

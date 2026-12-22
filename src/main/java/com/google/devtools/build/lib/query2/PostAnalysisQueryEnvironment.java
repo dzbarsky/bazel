@@ -1215,15 +1215,19 @@ public abstract class PostAnalysisQueryEnvironment<T> extends AbstractBlazeQuery
     /** Null-configured top-level targets, indexed for repeated configuration selection. */
     private final ImmutableSet<Label> nulls;
 
+    private final Iterable<? extends ActionLookupKey> requestedKeys;
     private final ImmutableSet<ActionLookupKey> configuredTopLevelKeys;
     @Nullable private final ImmutableSet<ConfiguredTarget> analyzedRoots;
 
     public TopLevelConfigurations(
+        Iterable<? extends ActionLookupKey> requestedKeys,
         Collection<TargetAndConfiguration> topLevelTargetsAndConfigurations) {
-      this(topLevelTargetsAndConfigurations, Set.of(), /* useAnalyzedRoots= */ false);
+      this(
+          requestedKeys, topLevelTargetsAndConfigurations, Set.of(), /* useAnalyzedRoots= */ false);
     }
 
     public TopLevelConfigurations(
+        Iterable<? extends ActionLookupKey> requestedKeys,
         Collection<TargetAndConfiguration> topLevelTargetsAndConfigurations,
         Set<ConfiguredTarget> configuredTopLevelTargets,
         boolean useAnalyzedRoots) {
@@ -1248,8 +1252,14 @@ public abstract class PostAnalysisQueryEnvironment<T> extends AbstractBlazeQuery
       for (ConfiguredTarget target : configuredTopLevelTargets) {
         keys.add(target.getLookupKey());
       }
+      this.requestedKeys = requestedKeys;
       configuredTopLevelKeys = keys.build();
       analyzedRoots = useAnalyzedRoots ? ImmutableSet.copyOf(configuredTopLevelTargets) : null;
+    }
+
+    /** Requested target and aspect keys, including any that failed under --keep_going. */
+    public Iterable<? extends ActionLookupKey> getRequestedKeys() {
+      return requestedKeys;
     }
 
     /** Returns the analyzed roots when the analysis scope exactly matches the hash query. */

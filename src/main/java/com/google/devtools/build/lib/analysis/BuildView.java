@@ -462,6 +462,7 @@ public class BuildView {
       }
 
       int numTargetsToAnalyze = labelToTargetMap.size();
+      Iterable<ActionLookupKey> requestedKeys = Iterables.concat(topLevelCtKeys, aspectKeys);
       int numSuccessful = skyframeAnalysisResult.getConfiguredTargets().size();
       if (0 < numSuccessful && numSuccessful < numTargetsToAnalyze) {
         String msg =
@@ -482,6 +483,7 @@ public class BuildView {
                 topLevelOptions,
                 viewOptions,
                 buildRequestOptions,
+                requestedKeys,
                 skyframeAnalysisResult,
                 /* targetsToSkip= */ ImmutableSet.of(),
                 labelToTargetMap,
@@ -527,6 +529,7 @@ public class BuildView {
                 topLevelOptions,
                 viewOptions,
                 buildRequestOptions,
+                requestedKeys,
                 skyframeAnalysisResult,
                 targetsToSkip,
                 labelToTargetMap,
@@ -683,6 +686,7 @@ public class BuildView {
       TopLevelArtifactContext topLevelOptions,
       AnalysisOptions viewOptions,
       BuildRequestOptions buildRequestOptions,
+      Iterable<ActionLookupKey> requestedKeys,
       SkyframeAnalysisResult skyframeAnalysisResult,
       Set<ConfiguredTarget> targetsToSkip,
       ImmutableMap<Label, Target> labelToTargetMap,
@@ -777,6 +781,7 @@ public class BuildView {
           exclusiveTests,
           exclusiveIfLocalTests,
           topLevelOptions,
+          requestedKeys,
           skyframeAnalysisResult.getTargetsWithConfiguration(),
           memoizedCoverageReportArtifacts);
     }
@@ -821,6 +826,7 @@ public class BuildView {
         exclusiveIfLocalTests,
         topLevelOptions,
         skyframeAnalysisResult.getPackageRoots(),
+        requestedKeys,
         skyframeAnalysisResult.getTargetsWithConfiguration(),
         memoizedCoverageReportArtifacts);
   }
