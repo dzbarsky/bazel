@@ -882,7 +882,9 @@ public abstract sealed class Artifact
   final boolean equalsWithoutOwner(Artifact other) {
     return execPathHash == other.execPathHash
         && root.equals(other.root)
-        && execPathKey().equals(other.execPathKey());
+        && (path instanceof PathFragment first && other.path instanceof PathFragment second
+            ? first.equals(second)
+            : execPathKey().equals(other.execPathKey()));
   }
 
   abstract boolean ownersEqual(Artifact other);
