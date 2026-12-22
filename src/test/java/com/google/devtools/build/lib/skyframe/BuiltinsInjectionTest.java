@@ -730,8 +730,26 @@ public class BuiltinsInjectionTest extends BuildViewTestCase {
         "pkg/BUILD", //
         "sandwich_rule(name = 'sandwich')");
 
-    getConfiguredTarget("//pkg:sandwich");
+    var target = getConfiguredTarget("//pkg:sandwich");
     assertContainsEvent("builtins_defined_symbol :: value_from_builtins");
+    var directDeps =
+        getSkyframeExecutor()
+            .getEvaluator()
+            .getExistingEntryAtCurrentlyEvaluatingVersion(target.getLookupKey())
+            .getDirectDeps();
+    assertThat(directDeps).contains(target.getLabel().getPackageIdentifier());
+    if (usesInliningBzlLoadFunction()) {
+      assertThat(directDeps).contains(StarlarkBuiltinsValue.key());
+    } else {
+      assertThat(directDeps).doesNotContain(StarlarkBuiltinsValue.key());
+    }
+
+    writeExportsBzl(
+        "exported_toplevels = {}",
+        "exported_rules = {}",
+        "exported_to_java = {'builtins_defined_symbol': 'edited'}");
+    getConfiguredTarget("//pkg:sandwich");
+    assertContainsEvent("builtins_defined_symbol :: edited");
   }
 
   @Test

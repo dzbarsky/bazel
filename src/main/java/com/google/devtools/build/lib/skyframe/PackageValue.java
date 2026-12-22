@@ -14,11 +14,14 @@
 package com.google.devtools.build.lib.skyframe;
 
 import com.google.common.base.Preconditions;
+import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.Immutable;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
 import com.google.devtools.build.lib.packages.Package;
 import com.google.devtools.build.lib.packages.Packageoid;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
+import com.google.devtools.build.skyframe.SkyFunction.LookupEnvironment;
+import javax.annotation.Nullable;
 
 /**
  * A Skyframe value representing a package.
@@ -32,8 +35,32 @@ import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
 public class PackageValue implements PackageoidValue {
   private final Package pkg;
 
+  @Nullable private final transient StarlarkBuiltinsValue builtins;
+
+  @AutoCodec.Instantiator
   public PackageValue(Package pkg) {
+    this(pkg, null);
+  }
+
+  PackageValue(Package pkg, @Nullable StarlarkBuiltinsValue builtins) {
     this.pkg = Preconditions.checkNotNull(pkg);
+    this.builtins = builtins;
+  }
+
+  // Analysis already depends on the package containing each target.
+  // Follow that edge to the exact builtins it read during loading.
+  @Nullable
+  static StarlarkBuiltinsValue builtinsForAnalysis(LookupEnvironment env, Label label)
+      throws InterruptedException {
+    var value = (PackageValue) env.getValue(label.getPackageIdentifier());
+    if (value == null) {
+      return null;
+    }
+    if (value.builtins != null) {
+      return value.builtins;
+    }
+    // Deserialized packages and inlined loads don't carry the standalone value.
+    return (StarlarkBuiltinsValue) env.getValue(StarlarkBuiltinsValue.key());
   }
 
   /**
