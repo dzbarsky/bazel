@@ -47,8 +47,10 @@ import com.google.devtools.build.lib.skyframe.FileKey;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNode;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNodeOrEmpty;
+import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNodeResult;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FutureFileOpNode;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.RemoteFileOpNode;
+import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.Unshareable;
 import com.google.devtools.build.skyframe.InMemoryGraph;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
@@ -187,7 +189,7 @@ public final class FileOpNodeMemoizingLookupTest extends BuildIntegrationTestCas
       InMemoryGraph graph, FileOpNodeMemoizingLookup fileOpDataMap, ActionLookupKey lookupKey) {
     // For action lookup values, verifies that the file dependencies are an exact match for the ones
     // in the transitive closure.
-    Function<FileOpNodeOrEmpty, Void> verify =
+    Function<FileOpNodeResult, Void> verify =
         node -> {
           var nodes = new HashSet<FileOpNode>();
           var sources = new HashSet<FileKey>();
@@ -199,7 +201,7 @@ public final class FileOpNodeMemoizingLookupTest extends BuildIntegrationTestCas
         };
     FileOpNodeOrFuture nodeOrFuture = fileOpDataMap.computeNode(lookupKey);
     switch (nodeOrFuture) {
-      case FileOpNodeOrEmpty nodeOrEmpty -> {
+      case FileOpNodeResult nodeOrEmpty -> {
         var unusedNull = verify.apply(nodeOrEmpty);
         return immediateVoidFuture();
       }
@@ -214,7 +216,7 @@ public final class FileOpNodeMemoizingLookupTest extends BuildIntegrationTestCas
     // For actions, verifies that the union of the files and sources of the file op data of the
     // action's owner is a superset of the file dependencies of the action. There's a small
     // overapproximation here.
-    Function<FileOpNodeOrEmpty, Void> verify =
+    Function<FileOpNodeResult, Void> verify =
         node -> {
           var nodes = new HashSet<FileOpNode>();
           var sources = new HashSet<FileKey>();
@@ -235,7 +237,7 @@ public final class FileOpNodeMemoizingLookupTest extends BuildIntegrationTestCas
     // Note, that this looks up the incrementality data for the action by its ActionLookupKey.
     FileOpNodeOrFuture nodeOrFuture = fileOpDataMap.computeNode(lookupData.getActionLookupKey());
     switch (nodeOrFuture) {
-      case FileOpNodeOrEmpty nodeOrEmpty -> {
+      case FileOpNodeResult nodeOrEmpty -> {
         var unusedNull = verify.apply(nodeOrEmpty);
         return immediateVoidFuture();
       }
@@ -251,11 +253,12 @@ public final class FileOpNodeMemoizingLookupTest extends BuildIntegrationTestCas
    * <p>The given sets are modified in place.
    */
   private static void flattenNodeOrEmpty(
-      FileOpNodeOrEmpty maybeNode,
+      FileOpNodeResult maybeNode,
       Set<FileOpNode> nodes,
       Set<FileKey> sources,
       Set<FileOpNode> visited) {
     switch (maybeNode) {
+      case Unshareable _ -> throw new AssertionError("expected file invalidation data");
       case EMPTY_FILE_OP_NODE -> {
         return;
       }
@@ -370,7 +373,7 @@ public final class FileOpNodeMemoizingLookupTest extends BuildIntegrationTestCas
     var futures = new ConcurrentLinkedQueue<ListenableFuture<Void>>();
     for (ActionLookupKey key : actionLookups) {
       switch (fileOpDataMap.computeNode(key)) {
-        case FileOpNodeOrEmpty nodeOrEmpty -> futures.add(Futures.immediateVoidFuture());
+        case FileOpNodeResult nodeOrEmpty -> futures.add(Futures.immediateVoidFuture());
         case FutureFileOpNode future ->
             futures.add(Futures.transform(future, unused -> null, directExecutor()));
       }
@@ -834,21 +837,10 @@ public final class FileOpNodeMemoizingLookupTest extends BuildIntegrationTestCas
     return parents;
   }
 
-  /**
-   * The materialized node for {@code key}.
-   *
-   * <p>{@link FileOpNodeMemoizingLookup#computeNode} can still return the completed future for a
-   * key after {@link FileOpNodeMemoizingLookup#materializeNodeGraph} returns: the future completes,
-   * and so releases quiescence, before its callback replaces the map entry with the node. Checking
-   * {@code computeNode(key) instanceof AbstractNestedFileOpNodes} directly would then miss the
-   * node, while {@link UploadLayout#computeLeafIdsAndUploadOrder} unwraps the future and walks it.
-   */
+  /** These tests expect file invalidation to suffice for every materialized entry. */
   private static FileOpNodeOrEmpty resolvedNode(
       FileOpNodeMemoizingLookup lookup, ActionLookupKey key) {
-    return switch (lookup.computeNode(key)) {
-      case FileOpNodeOrEmpty node -> node;
-      case FutureFileOpNode future -> Futures.getUnchecked(future);
-    };
+    return (FileOpNodeOrEmpty) lookup.resolvedNode(key);
   }
 
   private FileOpNodeMemoizingLookup newLookup(

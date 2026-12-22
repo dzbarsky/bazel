@@ -73,7 +73,6 @@ public final class SkycacheUploadClient {
             /* releaseBitmaps= */ false);
     this.writeStatuses =
         new SelectedEntrySerializer.SerializationStatus(fileDependencySerializer.getCounters());
-    var serializationStats = new SelectedEntrySerializer.SerializationStats();
 
     this.selectedEntrySerializer =
         new SelectedEntrySerializer(
@@ -89,7 +88,6 @@ public final class SkycacheUploadClient {
             eventBus,
             onNodeSerialized,
             /* profileCollector= */ null,
-            serializationStats,
             emitUploadedEvents);
   }
 

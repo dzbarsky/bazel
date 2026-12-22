@@ -17,6 +17,7 @@ import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.ActionLookupKey;
 import com.google.devtools.build.lib.actions.ActionLookupSummaryKey;
 import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
+import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.skyframe.SkyKey;
 
 /** Identifies the analysis node whose dependencies validate a Skycache entry. */
@@ -32,5 +33,19 @@ public final class SkycacheKey {
       case ActionLookupSummaryKey alsk -> alsk.argument();
       default -> throw new IllegalStateException("unexpected key: " + key.getCanonicalName());
     };
+  }
+
+  /** Whether file invalidation can establish a consistent owner for this key across invocations. */
+  public static boolean hasStableOwner(ActionLookupKey owner) {
+    // A cached parent can embed a prerequisite's artifact even when that prerequisite owned
+    // its actions at upload time. Another evaluation of the same inputs can share it with a
+    // different owner. File invalidation alone cannot establish that the two graphs agree.
+    var config = owner.getConfigurationKey();
+    if (config == null) {
+      return true;
+    }
+    var options = config.getOptions();
+    var core = options.get(CoreOptions.class);
+    return core == null || !core.getTrimConfiguredTargets();
   }
 }

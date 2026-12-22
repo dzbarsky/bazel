@@ -89,7 +89,9 @@ public abstract class CoreOptions extends FragmentOptions implements Cloneable {
       help =
           "Enable trimming of unneeded Starlark options from configured targets. Requires"
               + " --include_config_fragments_provider=transitive or"
-              + " --include_config_fragments_provider=transitive_starlark_only.")
+              + " --include_config_fragments_provider=transitive_starlark_only."
+              + " Skycache skips entries whose analysis depends on a configuration with trimming"
+              + " enabled. Remote execution and remote action caching remain available.")
   public abstract boolean getTrimConfiguredTargets();
 
   @Option(

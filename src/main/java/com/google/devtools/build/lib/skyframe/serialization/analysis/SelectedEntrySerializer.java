@@ -50,6 +50,7 @@ import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.EmptyFileOpNode;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNode;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNodeOrEmpty;
+import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNodeResult;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FutureFileOpNode;
 import com.google.devtools.build.lib.skyframe.serialization.AsyncSerializationTask;
 import com.google.devtools.build.lib.skyframe.serialization.DeserializedSkyValue;
@@ -197,12 +198,12 @@ final class SelectedEntrySerializer {
 
     SerializationStats() {}
 
-    void registerAnalysisNode() {
-      analysisNodes.incrementAndGet();
-    }
-
-    void registerExecutionNode() {
-      executionNodes.incrementAndGet();
+    private void recordSerializedNode(SkyKey key) {
+      if (isExecutionValue(key)) {
+        executionNodes.incrementAndGet();
+      } else {
+        analysisNodes.incrementAndGet();
+      }
     }
 
     long analysisNodes() {
@@ -250,7 +251,6 @@ final class SelectedEntrySerializer {
   private final EventBus eventBus;
   private final Consumer<SkyKey> onNodeSerialized;
   private final ProfileCollector profileCollector;
-  private final SerializationStats serializationStats;
   private final boolean emitUploadedEvents;
 
   /**
@@ -376,9 +376,8 @@ final class SelectedEntrySerializer {
             shouldDiscardMemory,
             packageRefcounts,
             eventBus,
-            onNodeSerialized,
+            onNodeSerialized.andThen(serializationStats::recordSerializedNode),
             profileCollector,
-            serializationStats,
             emitUploadedEvents);
 
     Map<SkyKey, ImmutableList<SkyKey>> queryDependenciesBeforeDiscard = new HashMap<>();
@@ -431,7 +430,6 @@ final class SelectedEntrySerializer {
       EventBus eventBus,
       Consumer<SkyKey> onNodeSerialized,
       ProfileCollector profileCollector,
-      SerializationStats serializationStats,
       boolean emitUploadedEvents) {
     this(
         graph,
@@ -447,7 +445,6 @@ final class SelectedEntrySerializer {
         eventBus,
         onNodeSerialized,
         profileCollector,
-        serializationStats,
         emitUploadedEvents);
   }
 
@@ -465,7 +462,6 @@ final class SelectedEntrySerializer {
       EventBus eventBus,
       Consumer<SkyKey> onNodeSerialized,
       ProfileCollector profileCollector,
-      SerializationStats serializationStats,
       boolean emitUploadedEvents) {
     this.graph = graph;
     this.directoryBindings = directoryBindings;
@@ -480,7 +476,6 @@ final class SelectedEntrySerializer {
     this.eventBus = eventBus;
     this.onNodeSerialized = Preconditions.checkNotNull(onNodeSerialized);
     this.profileCollector = profileCollector;
-    this.serializationStats = serializationStats;
     this.emitUploadedEvents = emitUploadedEvents;
   }
 
@@ -505,7 +500,6 @@ final class SelectedEntrySerializer {
           if (entry == null) {
             throw new MissingSkyframeEntryException(actionLookupKey);
           }
-          serializationStats.registerAnalysisNode();
           SkyValue value = entry.getValue();
           ImmutableList<SkyKey> queryDependencies = savedQueryDependencies;
           if (value instanceof ConfiguredObjectValue configuredValue && queryDependencies == null) {
@@ -522,20 +516,8 @@ final class SelectedEntrySerializer {
               entry.getMaxTransitiveSourceVersion(),
               queryDependencies);
         }
-        case ActionLookupData lookupData -> {
-          serializationStats.registerExecutionNode();
-          uploadExecutionEntry(lookupData, null);
-        }
-        case DerivedArtifact artifact -> {
-          // This case handles the subclasses of DerivedArtifact. DerivedArtifact itself will show
-          // up here as ActionLookupData.
-          serializationStats.registerExecutionNode();
-          uploadExecutionEntry(artifact, null);
-        }
-        case ActionLookupSummaryKey summaryKey -> {
-          serializationStats.registerExecutionNode();
-          uploadExecutionEntry(summaryKey, null);
-        }
+        case ActionLookupData _, DerivedArtifact _, ActionLookupSummaryKey _ ->
+            uploadExecutionEntry(key, null);
         default -> throw new AssertionError("Unexpected selected type: " + key.getCanonicalName());
       }
     } catch (MissingSkyframeEntryException e) {
@@ -545,7 +527,6 @@ final class SelectedEntrySerializer {
       writeStatuses.selectedEntryFailed(t);
       return;
     }
-    onNodeSerialized.accept(key);
   }
 
   /**
@@ -684,7 +665,7 @@ final class SelectedEntrySerializer {
   }
 
   private final class UploadTask
-      implements RejectionHandlingRunnable, FutureCallback<FileOpNodeOrEmpty> {
+      implements RejectionHandlingRunnable, FutureCallback<FileOpNodeResult> {
     private final SkyKey key;
     private final SkyValue value;
     private final ActionLookupKey dependencyKey;
@@ -725,13 +706,16 @@ final class SelectedEntrySerializer {
           writeStatuses.selectedEntryDone();
         } else {
           writeStatuses.counters.entriesWaitingForInvalidationInfo.incrementAndGet();
+          // Check cache eligibility before serializing the key and value. On synchronous uploads
+          // the local dependency closure is already memoized by materializeNodeGraph.
+          //
           // We pass a null value for execution entries to maintain the invariant that value is
           // non-null only for analysis entries.
           FileOpNodeOrFuture fileOpNodeOrFuture =
               fileOpNodes.computeNode(
                   dependencyKey, isExecutionValue(key) ? null : value, dependencyDeps);
           switch (fileOpNodeOrFuture) {
-            case FileOpNodeOrEmpty result -> onSuccess(result);
+            case FileOpNodeResult result -> onSuccess(result);
             case FutureFileOpNode future ->
                 fingerprintValueService.getExecutor().addCallback(future, this);
           }
@@ -772,7 +756,7 @@ final class SelectedEntrySerializer {
 
     private void discardEntryIfNeeded() {
       if (shouldDiscardMemory) {
-        // Once its value has been serialized, this entry no longer needs its package.
+        // Once its value has been serialized or skipped, this entry no longer needs its package.
         // Release the package when the last selected configured target is done with it.
         if (key instanceof ConfiguredTargetKey && value instanceof ConfiguredTargetValue ctValue) {
           PackageIdentifier pkgId = ctValue.getConfiguredTarget().getLabel().getPackageIdentifier();
@@ -807,11 +791,16 @@ final class SelectedEntrySerializer {
      * </ol>
      */
     @Override
-    public void onSuccess(FileOpNodeOrEmpty nodeOrEmpty) {
+    public void onSuccess(FileOpNodeResult result) {
       try {
         writeStatuses.counters.entriesWaitingForInvalidationInfo.decrementAndGet();
-        writeStatuses.counters.entriesWaitingForInvalidationBytes.incrementAndGet();
+        if (!(result instanceof FileOpNodeOrEmpty nodeOrEmpty)) {
+          discardEntryIfNeeded();
+          writeStatuses.selectedEntryDone();
+          return;
+        }
 
+        writeStatuses.counters.entriesWaitingForInvalidationBytes.incrementAndGet();
         startSerialization();
 
         ListenableFuture<InvalidationDataInfo> futureDataInfo =

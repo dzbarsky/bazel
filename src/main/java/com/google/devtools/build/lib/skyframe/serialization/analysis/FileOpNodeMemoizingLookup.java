@@ -41,9 +41,10 @@ import com.google.devtools.build.lib.skyframe.FileKey;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.EmptyFileOpNode;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNode;
-import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNodeOrEmpty;
+import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNodeResult;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FutureFileOpNode;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.RemoteFileOpNode;
+import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.Unshareable;
 import com.google.devtools.build.lib.skyframe.NonRuleConfiguredTargetValue;
 import com.google.devtools.build.lib.skyframe.config.BaselineOptionsFunction;
 import com.google.devtools.build.lib.skyframe.serialization.DeserializedSkyValue;
@@ -103,7 +104,7 @@ public final class FileOpNodeMemoizingLookup {
    */
   private final class FileOpNodeMap
       extends AbstractValueOrFutureMap<
-          SkyKey, FileOpNodeOrFuture, FileOpNodeOrEmpty, FutureFileOpNode> {
+          SkyKey, FileOpNodeOrFuture, FileOpNodeResult, FutureFileOpNode> {
 
     private FileOpNodeMap() {
       super(new ConcurrentHashMap<>(), FutureFileOpNode::new, FutureFileOpNode.class);
@@ -243,7 +244,14 @@ public final class FileOpNodeMemoizingLookup {
       value = checkNotNull(nodeEntry.getValue(), key);
     }
 
-    if (key instanceof ActionLookupKey) {
+    if (key instanceof ActionLookupKey lookupKey) {
+      if (!SkycacheKey.hasStableOwner(lookupKey)) {
+        collector.unshareable = true;
+        // When discarding state, visit dependencies so their graph nodes are released as usual.
+        if (!shouldDiscardMemory) {
+          return;
+        }
+      }
       // If the corresponding value is an InputFileConfiguredTarget, it indicates an execution time
       // file dependency.
       if (value instanceof NonRuleConfiguredTargetValue nonRuleConfiguredTargetValue
@@ -289,8 +297,7 @@ public final class FileOpNodeMemoizingLookup {
           default -> key;
         };
     switch (nodes.getValueOrFuture(dependencyKey)) {
-      case EmptyFileOpNode _ -> {}
-      case FileOpNode node -> collector.addNode(node);
+      case FileOpNodeResult node -> collector.addResult(node);
       // There is a graph made of futures that parallels the Skyframe dependency graph. Therefore,
       // it's a bad idea to use directExecutor() here because the amount of work that the completion
       // of the future unblocks can be quite large.
@@ -299,9 +306,10 @@ public final class FileOpNodeMemoizingLookup {
   }
 
   private final class FileOpNodeCollector
-      extends AccumulatingQuiescingFuture<FileOpNodeOrEmpty, FileOpNodeOrEmpty> {
+      extends AccumulatingQuiescingFuture<FileOpNodeResult, FileOpNodeResult> {
     private final SkyKey key;
     private final Set<FileOpNode> nodes = ConcurrentHashMap.newKeySet();
+    private volatile boolean unshareable;
     @Nullable private FileKey sourceFile = null;
 
     private FileOpNodeCollector(SkyKey key) {
@@ -310,7 +318,7 @@ public final class FileOpNodeMemoizingLookup {
     }
 
     @Override
-    protected FileOpNodeOrEmpty getValue() {
+    protected FileOpNodeResult getValue() {
       if (shouldDiscardMemory
           // PackageIdentifier keys (PackageValues) must not be discarded before any referencing
           // ConfiguredTarget is serialized. The ConfiguredTargetValueCodec uses the package to
@@ -322,7 +330,7 @@ public final class FileOpNodeMemoizingLookup {
           && !selectedKeys.contains(key)) {
         graph.removeIfDone(key);
       }
-      return AbstractNestedFileOpNodes.from(nodes, sourceFile);
+      return unshareable ? Unshareable.INSTANCE : AbstractNestedFileOpNodes.from(nodes, sourceFile);
     }
 
     private void addNode(FileOpNode node) {
@@ -343,9 +351,14 @@ public final class FileOpNodeMemoizingLookup {
     }
 
     @Override
-    protected void accumulateFutureResult(FileOpNodeOrEmpty nodeOrEmpty) {
-      switch (nodeOrEmpty) {
+    protected void accumulateFutureResult(FileOpNodeResult result) {
+      addResult(result);
+    }
+
+    private void addResult(FileOpNodeResult result) {
+      switch (result) {
         case EmptyFileOpNode _ -> {}
+        case Unshareable _ -> unshareable = true;
         case FileOpNode node -> addNode(node);
       }
     }
@@ -403,9 +416,9 @@ public final class FileOpNodeMemoizingLookup {
   }
 
   /** The node for {@code key}, which must already have been materialized. */
-  FileOpNodeOrEmpty resolvedNode(ActionLookupKey key) {
+  FileOpNodeResult resolvedNode(ActionLookupKey key) {
     return switch (nodes.getValueOrFuture(key)) {
-      case FileOpNodeOrEmpty immediate -> immediate;
+      case FileOpNodeResult immediate -> immediate;
       case FutureFileOpNode future -> {
         try {
           yield Futures.getDone(future);
@@ -423,7 +436,7 @@ public final class FileOpNodeMemoizingLookup {
    * early, so {@link #get} returns only once no work remains in flight.
    */
   private final class LookupQuiescence extends QuiescingFuture<ImmutableList<Throwable>>
-      implements FutureCallback<FileOpNodeOrEmpty> {
+      implements FutureCallback<FileOpNodeResult> {
     // Soft bound on the number of errors that we accumulate here. This bound can be exceeded due to
     // a TOCTOU race condition, but it's of no practical concern.
     private static final int MAX_ERRORS = 100;
@@ -478,7 +491,7 @@ public final class FileOpNodeMemoizingLookup {
               // quiescence tracks completion of node dependencies.
               case FutureFileOpNode future -> track(future);
               // Nothing needs to be done for already complete nodes.
-              case FileOpNodeOrEmpty _ -> {}
+              case FileOpNodeResult _ -> {}
             }
           }
         } catch (Throwable t) {
@@ -506,7 +519,7 @@ public final class FileOpNodeMemoizingLookup {
 
     @Override
     @DoNotCall("Only called via track")
-    public void onSuccess(FileOpNodeOrEmpty unused) {
+    public void onSuccess(FileOpNodeResult unused) {
       decrement();
     }
 

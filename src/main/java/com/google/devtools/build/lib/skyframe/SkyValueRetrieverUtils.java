@@ -58,7 +58,7 @@ public final class SkyValueRetrieverUtils {
 
     var owner = SkycacheKey.owner(key);
     Label label = owner.getLabel();
-    if (label == null) {
+    if (label == null || !SkycacheKey.hasStableOwner(owner)) {
       return NoCachedData.of(MissReason.MISS_REASON_NOT_ATTEMPTED);
     }
 

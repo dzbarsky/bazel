@@ -26,7 +26,7 @@ import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.skyframe.AbstractNestedFileOpNodes;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.FileKey;
-import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNodeOrEmpty;
+import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNodeResult;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
@@ -56,7 +56,7 @@ public final class UploadLayoutTest {
     ActionLookupKey bottom = key("bottom");
     ActionLookupData action = ActionLookupData.create(top, 0);
     var nodes =
-        ImmutableMap.<ActionLookupKey, FileOpNodeOrEmpty>builder()
+        ImmutableMap.<ActionLookupKey, FileOpNodeResult>builder()
             .put(empty, EMPTY_FILE_OP_NODE)
             .put(bareLeaf, fileA)
             .put(top, nested(/* depth= */ 1))
@@ -82,7 +82,7 @@ public final class UploadLayoutTest {
     ActionLookupKey third = key("third");
     AbstractNestedFileOpNodes shared = nested(/* depth= */ 2);
     var nodes =
-        ImmutableMap.<ActionLookupKey, FileOpNodeOrEmpty>of(
+        ImmutableMap.<ActionLookupKey, FileOpNodeResult>of(
             first, shared, second, nested(/* depth= */ 2), third, shared);
 
     UploadLayout partition =
@@ -99,7 +99,7 @@ public final class UploadLayoutTest {
     ActionLookupKey skipped = key("skipped");
     AbstractNestedFileOpNodes keptNode = nested(/* depth= */ 1);
     var nodes =
-        ImmutableMap.<ActionLookupKey, FileOpNodeOrEmpty>of(
+        ImmutableMap.<ActionLookupKey, FileOpNodeResult>of(
             kept, keptNode, skipped, nested(/* depth= */ 1));
 
     UploadLayout partition =
@@ -117,7 +117,7 @@ public final class UploadLayoutTest {
     ActionLookupKey owner = key("owner");
     AbstractNestedFileOpNodes ownerNode = nested(/* depth= */ 1);
     var resolved = new ArrayList<ActionLookupKey>();
-    var nodes = ImmutableMap.<ActionLookupKey, FileOpNodeOrEmpty>of(owner, ownerNode);
+    var nodes = ImmutableMap.<ActionLookupKey, FileOpNodeResult>of(owner, ownerNode);
 
     UploadLayout partition =
         UploadLayout.partition(
@@ -150,7 +150,7 @@ public final class UploadLayoutTest {
     var skippedSummary = new TestSummaryKey(skipped);
     ActionLookupData action = ActionLookupData.create(top, 0);
     var nodes =
-        ImmutableMap.<ActionLookupKey, FileOpNodeOrEmpty>of(
+        ImmutableMap.<ActionLookupKey, FileOpNodeResult>of(
             empty,
             EMPTY_FILE_OP_NODE,
             top,

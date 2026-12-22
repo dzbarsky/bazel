@@ -239,6 +239,88 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
   }
 
   @Test
+  public void trimmedOwnersAgreeAcrossCachedParents(
+      @TestParameter boolean producedByAspect,
+      @TestParameter({"upload", "async_upload"}) String uploadMode)
+      throws Exception {
+    allowExternalRepositories = false;
+    reinitializeAndPreserveOptions();
+    write(
+        "lib/rules.bzl",
+        """
+        flag = rule(build_setting = config.string(flag = True), implementation = lambda ctx: [])
+        Info = provider()
+
+        def _file(ctx):
+            out = ctx.actions.declare_file("leaf.txt")
+            ctx.actions.write(out, "data")
+            return [Info(file = out)]
+        generated = rule(implementation = _file)
+
+        generate = aspect(
+            implementation = lambda target, ctx: [] if Info in target else _file(ctx),
+            attrs = {"_mode": attr.label(default = "//lib:mode")},
+        )
+        branch = transition(
+            implementation = lambda settings, attr: {
+                "//lib:color": attr.name,
+                "//lib:mode": "on",
+                "//command_line_option:trim_configured_targets": True,
+            },
+            inputs = [],
+            outputs = ["//lib:color", "//lib:mode", "//command_line_option:trim_configured_targets"],
+        )
+        parent = rule(
+            implementation = lambda ctx: [DefaultInfo(files = depset([ctx.attr.dep[0][Info].file]))],
+            attrs = {"dep": attr.label(default = "//lib:leaf", cfg = branch, aspects = [generate])},
+        )
+        """);
+    String parents = "parent(name='red')\nparent(name='blue')";
+    write(
+        "lib/BUILD",
+        """
+        load(":rules.bzl", "flag", "generated", "parent")
+        package(default_visibility = ["//visibility:public"])
+        flag(name = "color", build_setting_default = "none")
+        flag(name = "mode", build_setting_default = "off")
+        %s(name = "leaf")
+        filegroup(name = "safe")
+        %s
+        """
+            .formatted(producedByAspect ? "filegroup" : "generated", parents));
+    write(
+        "app/BUILD",
+        "load('//lib:rules.bzl', 'parent')",
+        parents,
+        "filegroup(name='all_files', srcs=[':red', ':blue', '//lib:red', '//lib:blue',"
+            + " '//lib:safe'])");
+    addOptions(
+        "--experimental_active_directories=app",
+        "--nobuild",
+        "--include_config_fragments_provider=transitive_starlark_only");
+
+    // Upload on separate graphs, exercising both memory retention policies.
+    addOptions("--experimental_remote_analysis_cache_mode=" + uploadMode);
+    buildTarget("//lib:red", "//lib:safe");
+    getSkyframeExecutor().resetEvaluator();
+    addOptions("--nokeep_state_after_build");
+    buildTarget("//lib:blue", "//lib:safe");
+    getSkyframeExecutor().resetEvaluator();
+
+    // Locally both configurations share a single leaf. The union must still contain one file.
+    addOptions(OFF_MODE_OPTION, "--keep_state_after_build");
+    buildTarget("//app:red", "//app:blue");
+    assertDownloadSuccess("//app:all_files");
+    assertThat(getArtifacts("//app:all_files")).hasSize(1);
+    assertThat(
+            getSkycacheListener().getCacheHits().stream()
+                .filter(k ->
+                    k instanceof ConfiguredTargetKey ct
+                        && ct.getLabel().equals(parseCanonicalUnchecked("//lib:safe"))))
+        .isNotEmpty();
+  }
+
+  @Test
   public void configuredQueryAfterCacheHitPreservesUnrelatedDirtyPackage(
       @TestParameter boolean aquery) throws Exception {
     allowExternalRepositories = false;

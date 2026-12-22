@@ -21,18 +21,24 @@ import java.util.function.BiConsumer;
 import javax.annotation.Nullable;
 
 /**
- * A possibly empty nested set of file system operations.
- *
- * <p>This value represents the set of file system operation dependencies of a given Skyframe entry,
- * computed by Skyframe graph traversal.
+ * The result of walking a Skyframe entry's dependencies. A shareable entry can be invalidated by
+ * a possibly empty set of file system operations. The result may arrive asynchronously.
  */
 @SuppressWarnings("InterfaceWithOnlyStatics") // sealed hierarchy root
 public sealed interface FileOpNodeOrFuture
-    permits FileOpNodeOrFuture.FileOpNodeOrEmpty, FileOpNodeOrFuture.FutureFileOpNode {
+    permits FileOpNodeOrFuture.FileOpNodeResult, FileOpNodeOrFuture.FutureFileOpNode {
+
+  /** Describes whether and how file changes can invalidate a cached value. */
+  sealed interface FileOpNodeResult extends FileOpNodeOrFuture
+      permits FileOpNodeOrEmpty, Unshareable {}
 
   /** A possibly empty set of file system dependencies. */
-  sealed interface FileOpNodeOrEmpty extends FileOpNodeOrFuture
-      permits EmptyFileOpNode, FileOpNode {}
+  sealed interface FileOpNodeOrEmpty extends FileOpNodeResult permits EmptyFileOpNode, FileOpNode {}
+
+  /** The value also depends on local analysis state that file invalidation cannot represent. */
+  enum Unshareable implements FileOpNodeResult {
+    INSTANCE;
+  }
 
   /** A non-empty set of filesystem operations. */
   sealed interface FileOpNode extends FileOpNodeOrEmpty
@@ -87,11 +93,11 @@ public sealed interface FileOpNodeOrFuture
     }
   }
 
-  /** The in-flight computation of a {@link FileOpNodeOrEmpty}. */
+  /** The in-flight computation of a {@link FileOpNodeResult}. */
   static final class FutureFileOpNode
-      extends SettableFutureKeyedValue<FutureFileOpNode, SkyKey, FileOpNodeOrEmpty>
+      extends SettableFutureKeyedValue<FutureFileOpNode, SkyKey, FileOpNodeResult>
       implements FileOpNodeOrFuture {
-    public FutureFileOpNode(SkyKey key, BiConsumer<SkyKey, FileOpNodeOrEmpty> consumer) {
+    public FutureFileOpNode(SkyKey key, BiConsumer<SkyKey, FileOpNodeResult> consumer) {
       super(key, consumer);
     }
   }

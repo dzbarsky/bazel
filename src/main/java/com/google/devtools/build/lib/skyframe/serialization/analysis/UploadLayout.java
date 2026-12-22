@@ -29,8 +29,9 @@ import com.google.devtools.build.lib.skyframe.DirectoryListingKey;
 import com.google.devtools.build.lib.skyframe.FileKey;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.EmptyFileOpNode;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNode;
-import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNodeOrEmpty;
+import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNodeResult;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.RemoteFileOpNode;
+import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.Unshareable;
 import com.google.devtools.build.skyframe.SkyKey;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import java.util.ArrayList;
@@ -163,9 +164,9 @@ final class UploadLayout {
   static UploadLayout partition(
       Iterable<? extends SkyKey> selection,
       Predicate<SkyKey> isSkipped,
-      Function<ActionLookupKey, FileOpNodeOrEmpty> resolveNode) {
+      Function<ActionLookupKey, FileOpNodeResult> resolveNode) {
     var partition = new UploadLayout();
-    var resolvedNodes = new HashMap<ActionLookupKey, FileOpNodeOrEmpty>();
+    var resolvedNodes = new HashMap<ActionLookupKey, FileOpNodeResult>();
     for (SkyKey key : selection) {
       if (isSkipped.test(key)) {
         continue;
@@ -180,10 +181,12 @@ final class UploadLayout {
     return Collections.unmodifiableList(roots);
   }
 
-  private void add(SkyKey key, FileOpNodeOrEmpty node) {
+  private void add(SkyKey key, FileOpNodeResult node) {
     switch (node) {
       case FileOpNode fileOpNode -> roots.add(fileOpNode);
-      case EmptyFileOpNode _ -> {}
+      // Keep unshareable entries in the order below. Their upload task will still release the
+      // entry and its package when discarding state.
+      case EmptyFileOpNode _, Unshareable _ -> {}
     }
     if (key instanceof ActionLookupKey lookupKey) {
       if (node instanceof AbstractNestedFileOpNodes nested) {
