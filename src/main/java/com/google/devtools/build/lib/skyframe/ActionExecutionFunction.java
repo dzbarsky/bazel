@@ -513,7 +513,9 @@ public class ActionExecutionFunction implements SkyFunction {
           if (registerConsumed) {
             consumedArtifactsTracker.registerConsumedArtifact(leaf);
           }
-          if (sourceBatch == null || leaf.equals(sourceBatch.declared())) {
+          if (sourceBatch == null
+              || !leaf.isSourceArtifact()
+              || leaf.equals(sourceBatch.declared())) {
             result.add(Artifact.key(leaf));
           }
         },
