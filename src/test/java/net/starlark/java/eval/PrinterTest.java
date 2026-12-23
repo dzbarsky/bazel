@@ -278,6 +278,12 @@ public class PrinterTest {
     charLimited.repr("hello world this is long", DEFAULT);
     assertThat(charLimited.toString()).isEqualTo("\"hello wor...");
 
+    // The character limit can fall inside the first escape after an ordinary prefix.
+    Printer escapeLimited =
+        new Printer(new StringBuilder(), 6, Integer.MAX_VALUE, Integer.MAX_VALUE);
+    escapeLimited.repr("ab\u0001c", DEFAULT);
+    assertThat(escapeLimited.toString()).isEqualTo("\"ab\\x0...");
+
     // Element limit test
     Printer elementLimited =
         new Printer(new StringBuilder(), Integer.MAX_VALUE, Integer.MAX_VALUE, 3);
