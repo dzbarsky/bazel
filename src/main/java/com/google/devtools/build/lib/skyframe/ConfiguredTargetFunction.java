@@ -364,13 +364,8 @@ public final class ConfiguredTargetFunction implements SkyFunction {
 
       // If one of our dependencies is platform-incompatible with this build, so are we.
       Optional<RuleConfiguredTargetValue> incompatibleTarget =
-          IncompatibleTargetChecker.createIndirectlyIncompatibleTarget(
-              prereqs.getTargetAndConfiguration(),
-              configuredTargetKey,
-              prereqs.getDepValueMap(),
-              prereqs.getConfigConditions(),
-              prereqs.getPlatformInfo(),
-              computeDependenciesState.transitiveState);
+          prereqs.createIndirectlyIncompatibleTarget(
+              configuredTargetKey, ruleClassProvider, computeDependenciesState.transitiveState);
       if (incompatibleTarget.isPresent()) {
         if (analysisProgress != null) {
           analysisProgress.doneConfigureTarget();

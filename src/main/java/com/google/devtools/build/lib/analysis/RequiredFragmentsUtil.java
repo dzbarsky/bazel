@@ -230,6 +230,40 @@ public final class RequiredFragmentsUtil {
   }
 
   /**
+   * Analysis stopped at the compatibility check. The rule's transition and its declared fragments
+   * still apply. Its implementation and outgoing transitions haven't been evaluated.
+   */
+  @Nullable
+  public static RequiredConfigFragmentsProvider getDirectIncompatibilityFragmentsIfEnabled(
+      Rule rule,
+      BuildConfigurationValue configuration,
+      FragmentClassSet universalFragments,
+      ConfigConditions conditions,
+      Iterable<ConfiguredTarget> constraints) {
+    var mode = getRequiredFragmentsMode(configuration);
+    if (mode == IncludeConfigFragmentsEnum.OFF) {
+      return null;
+    }
+    var fragments =
+        getRequiredFragments(
+            mode,
+            configuration,
+            universalFragments,
+            rule.getRuleClassObject().getConfigurationFragmentPolicy(),
+            conditions,
+            constraints,
+            /* toolchainContexts= */ null);
+    addIncomingTransitionFragments(
+        conditions,
+        configuration.checksum(),
+        fragments,
+        rule,
+        configuration.getBuildOptionDetails());
+    addCustomExecScopeFlags(fragments, configuration);
+    return fragments.build();
+  }
+
+  /**
    * Variation of {@link #getRuleRequiredFragmentsIfEnabled} for aspects.
    *
    * @param aspect the aspect
@@ -377,11 +411,8 @@ public final class RequiredFragmentsUtil {
       ConfiguredAttributeMapper attributeMap,
       BuildOptionDetails optionDetails,
       @Nullable StarlarkAttributeTransitionProvider starlarkExecTransition) {
-    target
-        .getRuleClassObject()
-        .getTransitionFactory()
-        .create(RuleTransitionData.create(target, configConditions.asProviders(), configHash))
-        .addRequiredFragments(requiredFragments, optionDetails);
+    addIncomingTransitionFragments(
+        configConditions, configHash, requiredFragments, target, optionDetails);
     // We don't set the execution platform in this data because a) that doesn't affect which
     // fragments are required and b) it's one less parameter we have to pass to
     // RequiredFragmenstUtil's public interface.
@@ -401,6 +432,19 @@ public final class RequiredFragmentsUtil {
           .create(attributeTransitionData)
           .addRequiredFragments(requiredFragments, optionDetails);
     }
+  }
+
+  private static void addIncomingTransitionFragments(
+      ConfigConditions configConditions,
+      String configHash,
+      RequiredConfigFragmentsProvider.Builder requiredFragments,
+      Rule target,
+      BuildOptionDetails optionDetails) {
+    target
+        .getRuleClassObject()
+        .getTransitionFactory()
+        .create(RuleTransitionData.create(target, configConditions.asProviders(), configHash))
+        .addRequiredFragments(requiredFragments, optionDetails);
   }
 
   /**
@@ -476,6 +520,10 @@ public final class RequiredFragmentsUtil {
         requiredFragments.addStarlarkOption(buildSettingProvider.getLabel());
       }
     }
+  }
+
+  public static boolean isReportingEnabled(BuildConfigurationValue configuration) {
+    return getRequiredFragmentsMode(configuration) != IncludeConfigFragmentsEnum.OFF;
   }
 
   private static IncludeConfigFragmentsEnum getRequiredFragmentsMode(
