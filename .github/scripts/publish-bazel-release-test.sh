@@ -111,6 +111,8 @@ with tempfile.TemporaryDirectory(prefix='publication-test-', dir=root) as tempor
     publisher = scripts / 'publish-bazel-release.sh'
     selector = scripts / 'bazel-release-tag.sh'
     module = fixture / 'MODULE.bazel'
+    rolling_major = fixture / '.github/rolling-release-major'
+    rolling_major.write_text('10\n')
     module.write_text('module(\n    name = "bazel",\n    version = "10.0.0-prerelease",\n)\n')
     (temporary / 'bin').mkdir()
     (temporary / 'bin/gh').write_text(mock)
@@ -242,30 +244,32 @@ with tempfile.TemporaryDirectory(prefix='publication-test-', dir=root) as tempor
         print('PASS selection_' + name)
 
     branches = [
-        ('next_branch', 'release-10.0.0-pre.20270102.1rc1', '10.0.0-prerelease', '10.0.0-pre.20270102.1'),
-        ('next_revision', 'release-10.0.0-pre.20261021.2rc1', '10.0.0-prerelease', '10.0.0-pre.20261021.2'),
-        ('double_digit_revision', 'release-10.0.0-pre.20261021.17rc1', '10.0.0-prerelease', '10.0.0-pre.20261021.17'),
-        ('new_module_version', 'release-11.0.0-pre.20261021.1rc1', '11.0.0-prerelease', '11.0.0-pre.20261021.1'),
-        ('wrong_module_major', 'release-10.0.0-pre.20261021.1rc1', '11.0.0-prerelease', None),
-        ('nonzero_module_minor', 'release-10.0.0-pre.20261021.1rc1', '10.1.0', None),
-        ('nonzero_module_patch', 'release-10.0.0-pre.20261021.1rc1', '10.0.1', None),
-        ('invalid_branch', 'codex/bazel-9.4-jvm-buildbuddy-release', '10.0.0-prerelease', None),
-        ('master', 'master', '10.0.0-prerelease', None),
-        ('old_branch', 'dzbarsky-20.10.2026', '10.0.0-prerelease', None),
-        ('invalid_date_format', 'release-10.0.0-pre.21.10.2026.1rc1', '10.0.0-prerelease', None),
-        ('invalid_module_version', 'release-10.0.0-pre.20261021.1rc1', 'unversioned', None),
-        ('nonrolling_branch', 'release-10.1.0-pre.20261021.1rc1', '10.1.0', None),
-        ('bare_version', '10.0.0-pre.20261021.1', '10.0.0-prerelease', None),
-        ('zero_revision', 'release-10.0.0-pre.20261021.0rc1', '10.0.0-prerelease', None),
-        ('leading_zero_revision', 'release-10.0.0-pre.20261021.01rc1', '10.0.0-prerelease', None),
-        ('wrong_rc', 'release-10.0.0-pre.20261021.1rc2', '10.0.0-prerelease', None),
-        ('missing_rc', 'release-10.0.0-pre.20261021.1', '10.0.0-prerelease', None),
+        ('next_branch', 'release-10.0.0-pre.20270102.1rc1', '10', '10.0.0-pre.20270102.1'),
+        ('next_revision', 'release-10.0.0-pre.20261021.2rc1', '10', '10.0.0-pre.20261021.2'),
+        ('double_digit_revision', 'release-10.0.0-pre.20261021.17rc1', '10', '10.0.0-pre.20261021.17'),
+        ('rolling_major_ahead_of_module', 'release-11.0.0-pre.20261021.1rc1', '11', '11.0.0-pre.20261021.1'),
+        ('wrong_rolling_major', 'release-10.0.0-pre.20261021.1rc1', '11', None),
+        ('invalid_branch', 'codex/bazel-9.4-jvm-buildbuddy-release', '10', None),
+        ('master', 'master', '10', None),
+        ('old_branch', 'dzbarsky-20.10.2026', '10', None),
+        ('invalid_date_format', 'release-10.0.0-pre.21.10.2026.1rc1', '10', None),
+        ('invalid_rolling_major', 'release-10.0.0-pre.20261021.1rc1', 'unversioned', None),
+        ('nonrolling_branch', 'release-10.1.0-pre.20261021.1rc1', '10', None),
+        ('bare_version', '10.0.0-pre.20261021.1', '10', None),
+        ('zero_revision', 'release-10.0.0-pre.20261021.0rc1', '10', None),
+        ('leading_zero_revision', 'release-10.0.0-pre.20261021.01rc1', '10', None),
+        ('wrong_rc', 'release-10.0.0-pre.20261021.1rc2', '10', None),
+        ('missing_rc', 'release-10.0.0-pre.20261021.1', '10', None),
+        ('missing_rolling_major', 'release-10.0.0-pre.20261021.1rc1', None, None),
     ]
-    for name, branch, version, expected in branches:
+    for name, branch, major, expected in branches:
         directory = temporary / ('selection_' + name)
         directory.mkdir()
         output = directory / 'github-output'
-        module.write_text(f'module(\n    name = "bazel",\n    version = "{version}",\n)\n')
+        if major is None:
+            rolling_major.unlink()
+        else:
+            rolling_major.write_text(major + '\n')
         env = dict(environment, MOCK_CASE='numbering', MOCK_STATE=str(directory),
                    GITHUB_REF_NAME=branch, INPUT_RELEASE_TAG='', GITHUB_OUTPUT=str(output))
         result = subprocess.run(['bash', str(selector), 'select'], env=env, text=True,

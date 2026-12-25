@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Optional exact branch tag (for release-10.0.0-pre.20261021.1rc1, use 10.0.0-pre.20261021.1)
+        description: Optional exact tag (branch name without the release- prefix and rc1 suffix)
         required: false
         type: string
       macos_arm64_runner:

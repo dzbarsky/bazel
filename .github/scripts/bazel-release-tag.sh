@@ -7,13 +7,11 @@ if [[ ! "${GITHUB_REF_NAME}" =~ ^release-(([1-9][0-9]*)\.0\.0-pre\.([0-9]{8})\.(
   exit 1
 fi
 branch_tag="${BASH_REMATCH[1]}"
-branch_version="${BASH_REMATCH[2]}.0.0"
+branch_major="${BASH_REMATCH[2]}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-bazel_version="$(sed -n '/^module(/,/^)/{
-  s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)[^"]*".*/\1/p
-}' "${root}/MODULE.bazel")"
-if [[ "${bazel_version}" != "${branch_version}" ]]; then
-  echo "Release branch version ${branch_version} must match MODULE.bazel version MAJOR.0.0 (found ${bazel_version})." >&2
+rolling_major="$(cat "${root}/.github/rolling-release-major")"
+if [[ "${branch_major}" != "${rolling_major}" ]]; then
+  echo "${GITHUB_REF_NAME} uses major ${branch_major}, but .github/rolling-release-major specifies '${rolling_major}'." >&2
   exit 1
 fi
 

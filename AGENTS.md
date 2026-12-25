@@ -42,33 +42,47 @@ The local remote names used here are `origin` for `bazelbuild/bazel` and
 
 ## Cutting a rolling release
 
-Use upstream's rolling-release names. Get the major from the root
-`MODULE.bazel` (currently `10.0.0-prerelease`) and the release date in the
-user's time zone, America/New_York. Each release on a date gets a new positive
-integer revision. Check existing `fork` branches and tags first.
-
-For example, the first release on 2026-10-21 is:
-
-- Branch: `release-10.0.0-pre.20261021.1rc1`
-- GitHub tag, release name, and compiled `--embed_label`:
-  `10.0.0-pre.20261021.1`
-- Consumer `.bazelversion` or `USE_BAZEL_VERSION`:
-  `hermeticbuild/10.0.0-pre.20261021.1`
-- Bazelisk's fork URL:
-  `https://github.com/hermeticbuild/bazel/releases/download/10.0.0-pre.20261021.1/bazel-10.0.0-pre.20261021.1-<os>-<arch>[.exe]`
-
-`rc1` belongs only in the branch name, as in upstream rolling branches.
-Do not add a `dzbarsky` suffix to the version or stamp: `bazel_features`
-compares `native.bazel_version` to upstream `-pre.YYYYMMDD.N` values and
-Bazelisk validates the rolling syntax. Keep the root `MODULE.bazel` at the
-upstream development version; the release build supplies `--embed_label`.
-
-After updating and pushing master, cut the branch from that exact master SHA:
+Before each cut, compare upstream's highest rolling major with the major
+recorded on fork master.
 
 ```sh
-git switch -c release-10.0.0-pre.20261021.1rc1 fork/master
-git push fork HEAD:refs/heads/release-10.0.0-pre.20261021.1rc1
+git ls-remote --heads --sort=version:refname upstream 'release-*.0.0-pre.*rc1' |
+  cut -f2 | tail -n 1
+git fetch fork refs/heads/master
+git show FETCH_HEAD:.github/rolling-release-major
 ```
+
+If upstream has moved to a new major, update `.github/rolling-release-major`
+on fork master before cutting the branch. The publication workflow reads that
+file from the release commit so retries use the same version.
+
+For example, upstream's `release-11.0.0-pre.20261206.2rc1` uses major 11
+while its `MODULE.bazel` still says `10.0.0-prerelease`. Leave `MODULE.bazel`
+unchanged. Stamping that build as a 10.x rolling release makes
+`bazel_features` report that `watch` cannot accept multiple paths.
+
+Use today's date in America/New_York. Check existing fork branches, tags,
+and releases. Pick the next unused positive revision for that date.
+
+| Name | First release on December 25, 2026 |
+| --- | --- |
+| Branch | `release-11.0.0-pre.20261225.1rc1` |
+| GitHub tag, release name, and `--embed_label` | `11.0.0-pre.20261225.1` |
+| Consumer `.bazelversion` or `USE_BAZEL_VERSION` | `hermeticbuild/11.0.0-pre.20261225.1` |
+| Bazelisk URL | `https://github.com/hermeticbuild/bazel/releases/download/11.0.0-pre.20261225.1/bazel-11.0.0-pre.20261225.1-<os>-<arch>[.exe]` |
+
+Use `rc1` only in the branch name. Keep the rolling version free of fork
+suffixes so Bazelisk accepts it and `bazel_features` compares it correctly.
+
+Cut from the exact pushed master commit. For the example above, run
+
+```sh
+git fetch fork refs/heads/master
+branch=refs/heads/release-11.0.0-pre.20261225.1rc1
+git push --force-with-lease="$branch:" fork "FETCH_HEAD:$branch"
+```
+
+The empty lease rejects the push if the release branch already exists.
 
 The dated branch push starts `.github/workflows/build-and-publish-bazel.yml`.
 A push to `master` does not publish. `.github/scripts/bazel-release-tag.sh`
@@ -85,8 +99,7 @@ GitHub API to verify the release tag points to that SHA, the release is
 published and immutable, and all 18 assets exist (six binaries, six SHA256
 files, six attestation files). Verify Bazelisk downloads the fork binary and
 reports the exact rolling version. Do not overwrite a published release or
-move its tag. For another release on the same date, update master, then cut
-`release-10.0.0-pre.20261021.2rc1` for `10.0.0-pre.20261021.2`.
+move its tag. For a second release on the same date, increment the revision.
 
 # Bazel Codebase Guide for Gemini
 
