@@ -1022,12 +1022,14 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
         )
 
         def _toolchain_impl(ctx):
-            return [platform_common.ToolchainInfo()]
+            return [platform_common.ToolchainInfo(name = ctx.label.name)]
 
         my_toolchain = rule(implementation = _toolchain_impl)
 
         def _rule_impl(ctx):
-            return []
+            out = ctx.actions.declare_file(ctx.toolchains["//a:toolchain_type"].name)
+            ctx.actions.write(out, "")
+            return [DefaultInfo(files = depset([out]))]
 
         my_rule = rule(
             implementation = _rule_impl,
@@ -1068,19 +1070,42 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
             toolchain_type = ":toolchain_type",
         )
 
+        string_flag(name = "other_flag", build_setting_default = "off")
+
+        config_setting(
+            name = "other_flag_on",
+            flag_values = {":other_flag": "on"},
+        )
+
+        constraint_setting(name = "os")
+        constraint_value(name = "mac", constraint_setting = ":os")
+
+        toolchain(
+            name = "mac_toolchain",
+            target_compatible_with = [":mac"],
+            target_settings = [":other_flag_on"],
+            toolchain = ":flagged_impl",
+            toolchain_type = ":toolchain_type",
+        )
+
         my_rule(name = "consumer")
         """);
 
     useConfiguration(
-        "--extra_toolchains=//a:flagged,//a:default",
+        "--extra_toolchains=//a:default,//a:flagged,//a:mac_toolchain",
         "--include_config_fragments_provider=transitive",
         "--//a:flag=" + flag);
+    ConfiguredTarget consumer = getConfiguredTarget("//a:consumer");
+    assertThat(getFilesToBuild(consumer).getSingleton().getFilename())
+        .isEqualTo(flag.equals("on") ? "flagged_impl" : "default_impl");
     RequiredConfigFragmentsProvider requiredFragments =
-        getConfiguredTarget("//a:consumer").getProvider(RequiredConfigFragmentsProvider.class);
+        consumer.getProvider(RequiredConfigFragmentsProvider.class);
 
     // The flag picks the toolchain, so it's required whether or not the flagged toolchain matched.
     assertThat(requiredFragments.starlarkOptions())
         .contains(Label.parseCanonicalUnchecked("//a:flag"));
+    assertThat(requiredFragments.starlarkOptions())
+        .doesNotContain(Label.parseCanonicalUnchecked("//a:other_flag"));
   }
 
   /**

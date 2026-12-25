@@ -46,24 +46,28 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
 
   private SkyKey registeredToolchainsKey(Label type, boolean debug) {
     return RegisteredToolchainsValue.key(
-        targetConfigKey,
-        type,
-        targetPlatformKey(),
-        debug,
-        /* restrictToModule= */ null);
+        targetConfigKey, type, targetPlatformKey(), debug, /* restrictToModule= */ null);
   }
 
   private ConfiguredTargetKey targetPlatformKey() {
     return ConfiguredTargetKey.builder()
         .setLabel(targetConfig.getFragment(PlatformConfiguration.class).getTargetPlatform())
         .setConfigurationKey(
-            BuildConfigurationKey.create(
-                CommonOptions.noConfigOptions(targetConfig.getOptions())))
+            BuildConfigurationKey.create(CommonOptions.noConfigOptions(targetConfig.getOptions())))
         .build();
   }
 
   @Test
   public void incompatibleTargetPlatformIsNotConfigured() throws Exception {
+    checkTargetPlatformFiltering("off");
+  }
+
+  @Test
+  public void requiredFlagsSkipSettingsOfPlatformIncompatibleToolchains() throws Exception {
+    checkTargetPlatformFiltering("transitive_starlark_only");
+  }
+
+  private void checkTargetPlatformFiltering(String fragmentMode) throws Exception {
     scratch.file(
         "extra/BUILD",
         """
@@ -76,7 +80,11 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
             toolchain = ":impl",
         )
         """);
-    useConfiguration("--platforms=//platforms:linux", "--extra_toolchains=//extra:mac_toolchain");
+    useConfiguration(
+        "--platforms=//platforms:linux",
+        "--extra_toolchains=//extra:mac_toolchain",
+        "--compilation_mode=fastbuild",
+        "--include_config_fragments_provider=" + fragmentMode);
     SkyKey key = registeredToolchainsKey(testToolchainTypeLabel, /* debug= */ false);
     EvaluationResult<RegisteredToolchainsValue> result = requestToolchainsFromSkyframe(key);
     assertThatEvaluationResult(result).hasNoError();
@@ -84,6 +92,17 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
     assertThat(getKnownConfigurations("//extra:optimized")).isEmpty();
     assertToolchainLabels(result.get(key))
         .contains(Label.parseCanonicalUnchecked("//toolchain:toolchain_2_impl"));
+
+    SkyKey debugKey = registeredToolchainsKey(testToolchainTypeLabel, /* debug= */ true);
+    var debugResult = requestToolchainsFromSkyframe(debugKey);
+    assertThatEvaluationResult(debugResult).hasNoError();
+    assertThat(
+            debugResult
+                .get(debugKey)
+                .rejectedToolchains()
+                .get(
+                    testToolchainTypeLabel, Label.parseCanonicalUnchecked("//extra:mac_toolchain")))
+        .isNotNull();
   }
 
   @Test
