@@ -795,7 +795,7 @@ public class MerkleTreeComputerTest {
     @Override
     public ImmutableList<?> provideValues(Context context) {
       return ImmutableList.of(
-          "", "a", "ab", "a/b", "a/bc", "ab/c", "a/b/c", "a/b/d", "z", "a/é", "a/ê");
+          "", "a", "ab", "a/b", "a/bc", "ab/c", "a/b/c", "a/b/d", "file0.dir", "z", "a/é", "a/ê");
     }
   }
 
