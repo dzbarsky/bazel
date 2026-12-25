@@ -1000,11 +1000,7 @@ public abstract sealed class NestedSet<E> {
       if (cached != null) {
         return expandWithCachedChild(children, cached);
       }
-      CompactHashSet<E> members = CompactHashSet.createWithExpectedSize(128);
-      VisitedArraySet arrays = new VisitedArraySet();
-      arrays.add(children);
-      walk(arrays, members, children);
-      return ImmutableList.copyOf(members);
+      return NestedSetExpander.expand(children);
     }
 
     @Nullable
@@ -1038,23 +1034,6 @@ public abstract sealed class NestedSet<E> {
         }
       }
       return ImmutableList.copyOf(members);
-    }
-
-    /**
-     * Performs a depth-first traversal of {@code children}, tracking visited arrays in {@code
-     * arrays} and visited leaves in {@code members}.
-     */
-    private static <E> void walk(
-        VisitedArraySet arrays, CompactHashSet<E> members, Object[] children) {
-      for (Object child : children) {
-        if (child instanceof Object[] array) {
-          if (arrays.add(array)) {
-            walk(arrays, members, array);
-          }
-        } else {
-          members.add((E) child);
-        }
-      }
     }
   }
 }
