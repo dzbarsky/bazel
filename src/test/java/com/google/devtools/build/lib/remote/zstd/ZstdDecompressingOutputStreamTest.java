@@ -90,6 +90,17 @@ public class ZstdDecompressingOutputStreamTest {
         "28b52ffd4000007f" + "0220005a".repeat(31) + "0320005a", expected);
   }
 
+  @Test
+  public void splitHeaderDoesNotDecodeEmbeddedFrame() throws IOException {
+    // This frame decodes to a 35-byte raw block followed by 19,975 zeros.
+    // From offset 5, the same bytes encode a run of 20,010 'Q's between two skippable frames.
+    String embeddedFrame = "28b52ffd40502a4d53710251";
+    String skippableHeader = "502a4d1810000000";
+    String raw = "000000" + embeddedFrame + skippableHeader + "00".repeat(12);
+    byte[] expected = Arrays.copyOf(HexFormat.of().parseHex(raw), 20010);
+    assertDecompressesAtEverySplit("28b52ffd40502a4d180100" + raw + "3b700200", expected);
+  }
+
   private static void assertDecompressesAtEverySplit(String frame, byte[] expected)
       throws IOException {
     byte[] bytes = HexFormat.of().parseHex(frame);
