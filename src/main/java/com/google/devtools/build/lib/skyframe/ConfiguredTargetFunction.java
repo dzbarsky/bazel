@@ -45,14 +45,12 @@ import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
 import com.google.devtools.build.lib.analysis.config.ConfigConditions;
 import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.analysis.config.RunUnder.LabelRunUnder;
-import com.google.devtools.build.lib.analysis.config.StarlarkExecTransitionLoader;
 import com.google.devtools.build.lib.analysis.config.StarlarkExecTransitionLoader.StarlarkExecTransitionLoadingException;
 import com.google.devtools.build.lib.analysis.configuredtargets.OutputFileConfiguredTarget;
 import com.google.devtools.build.lib.analysis.configuredtargets.RuleConfiguredTarget;
 import com.google.devtools.build.lib.analysis.constraints.IncompatibleTargetChecker;
 import com.google.devtools.build.lib.analysis.producers.TargetAndConfigurationProducer;
 import com.google.devtools.build.lib.analysis.producers.TargetAndConfigurationProducer.TargetAndConfigurationError;
-import com.google.devtools.build.lib.analysis.starlark.StarlarkAttributeTransitionProvider;
 import com.google.devtools.build.lib.analysis.test.AnalysisFailurePropagationException;
 import com.google.devtools.build.lib.causes.AnalysisFailedCause;
 import com.google.devtools.build.lib.causes.Cause;
@@ -63,6 +61,7 @@ import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.EventKind;
 import com.google.devtools.build.lib.events.StoredEventHandler;
+import com.google.devtools.build.lib.packages.OutputFile;
 import com.google.devtools.build.lib.packages.Package;
 import com.google.devtools.build.lib.packages.RuleClassProvider;
 import com.google.devtools.build.lib.packages.Target;
@@ -328,22 +327,8 @@ public final class ConfiguredTargetFunction implements SkyFunction {
         }
       }
 
-      RequiredConfigFragmentsProvider requiredConfigFragments = null;
-      if (enableTrimming) {
-        requiredConfigFragments =
-            getRequiredConfigFragments(
-                target,
-                prereqs.getTargetAndConfiguration().getConfiguration(),
-                env,
-                prereqs.getDepValueMap(),
-                prereqs.getConfigConditions(),
-                prereqs.getUnloadedToolchainContexts(),
-                ruleClassProvider);
-
-        if (env.valuesMissing()) {
-          return null;
-        }
-      }
+      RequiredConfigFragmentsProvider requiredConfigFragments =
+          enableTrimming ? getRequiredConfigFragments(prereqs) : null;
       if (enableTrimming && requiredConfigFragments != null) {
         ConfiguredTargetKey trimmedKey = trimKey(requiredConfigFragments, configuredTargetKey);
         ConfiguredTargetKey ownerKey =
@@ -362,19 +347,20 @@ public final class ConfiguredTargetFunction implements SkyFunction {
       }
 
       // If one of our dependencies is platform-incompatible with this build, so are we.
-      Optional<RuleConfiguredTargetValue> incompatibleTarget =
-          IncompatibleTargetChecker.createIndirectlyIncompatibleTarget(
-              prereqs.getTargetAndConfiguration(),
-              configuredTargetKey,
-              prereqs.getDepValueMap(),
-              prereqs.getConfigConditions(),
-              prereqs.getPlatformInfo(),
-              computeDependenciesState.transitiveState);
-      if (incompatibleTarget.isPresent()) {
+      var incompatibility =
+          IncompatibleTargetChecker.findIndirectIncompatibility(
+              target, prereqs.getDepValueMap(), prereqs.getPlatformInfo());
+      if (incompatibility != null) {
         if (analysisProgress != null) {
           analysisProgress.doneConfigureTarget();
         }
-        return incompatibleTarget.get();
+        return IncompatibleTargetChecker.createIncompatibleRuleConfiguredTarget(
+            configuredTargetKey,
+            prereqs.getTargetAndConfiguration(),
+            prereqs.getConfigConditions(),
+            incompatibility,
+            enableTrimming ? requiredConfigFragments : getRequiredConfigFragments(prereqs),
+            computeDependenciesState.transitiveState);
       }
 
       // IF this build has a --run_under target, check it's an executable. We have to check this
@@ -516,29 +502,17 @@ public final class ConfiguredTargetFunction implements SkyFunction {
   }
 
   @Nullable
-  private static RequiredConfigFragmentsProvider getRequiredConfigFragments(
-      Target target,
-      BuildConfigurationValue configuration,
-      Environment env,
-      OrderedSetMultimap<DependencyKind, ConfiguredTargetAndData> depValueMap,
-      ConfigConditions configConditions,
-      @Nullable ToolchainCollection<UnloadedToolchainContext> toolchainContexts,
-      RuleClassProvider ruleClassProvider)
-      throws ConfiguredValueCreationException, InterruptedException {
+  private RequiredConfigFragmentsProvider getRequiredConfigFragments(DependencyResolver prereqs) {
+    TargetAndConfiguration targetAndConfiguration = prereqs.getTargetAndConfiguration();
+    Target target = targetAndConfiguration.getTarget();
+    if (target instanceof OutputFile) {
+      return Iterables.getOnlyElement(
+              prereqs.getDepValueMap().get(DependencyKind.OUTPUT_FILE_RULE_DEPENDENCY))
+          .getConfiguredTarget()
+          .getProvider(RequiredConfigFragmentsProvider.class);
+    }
+    BuildConfigurationValue configuration = targetAndConfiguration.getConfiguration();
     if (!target.isRule() || configuration == null) {
-      return null;
-    }
-    Optional<StarlarkAttributeTransitionProvider> starlarkExecTransition;
-    try {
-      starlarkExecTransition =
-          StarlarkExecTransitionLoader.loadStarlarkExecTransition(
-              configuration.getOptions(),
-              bzlKey -> (BzlLoadValue) env.getValueOrThrow(bzlKey, BzlLoadFailedException.class),
-              configuration.starlarkFlagDetails());
-    } catch (StarlarkExecTransitionLoadingException e) {
-      throw new ConfiguredValueCreationException(target, e.getMessage());
-    }
-    if (starlarkExecTransition == null) {
       return null;
     }
     return RequiredFragmentsUtil.getRuleRequiredFragmentsIfEnabled(
@@ -547,10 +521,11 @@ public final class ConfiguredTargetFunction implements SkyFunction {
         ((ConfiguredRuleClassProvider) ruleClassProvider)
             .getFragmentRegistry()
             .getUniversalFragments(),
-        configConditions,
-        Iterables.transform(depValueMap.values(), ConfiguredTargetAndData::getConfiguredTarget),
-        toolchainContexts,
-        starlarkExecTransition.orElse(null));
+        prereqs.getConfigConditions(),
+        Iterables.transform(
+            prereqs.getDepValueMap().values(), ConfiguredTargetAndData::getConfiguredTarget),
+        prereqs.getUnloadedToolchainContexts(),
+        prereqs.getStarlarkExecTransition());
   }
 
   @SuppressWarnings("LenientFormatStringValidation")

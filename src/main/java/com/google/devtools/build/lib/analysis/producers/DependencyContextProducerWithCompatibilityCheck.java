@@ -18,6 +18,7 @@ import com.google.devtools.build.lib.analysis.TargetAndConfiguration;
 import com.google.devtools.build.lib.analysis.ToolchainCollection;
 import com.google.devtools.build.lib.analysis.TransitiveDependencyState;
 import com.google.devtools.build.lib.analysis.config.ConfigConditions;
+import com.google.devtools.build.lib.analysis.config.FragmentClassSet;
 import com.google.devtools.build.lib.analysis.constraints.IncompatibleTargetChecker.IncompatibleTargetException;
 import com.google.devtools.build.lib.analysis.constraints.IncompatibleTargetChecker.IncompatibleTargetProducer;
 import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
@@ -50,6 +51,7 @@ public final class DependencyContextProducerWithCompatibilityCheck
   // -------------------- Input --------------------
   private final TargetAndConfiguration targetAndConfiguration;
   private final ConfiguredTargetKey configuredTargetKey;
+  private final FragmentClassSet universalFragments;
   private final UnloadedToolchainContextsInputs unloadedToolchainContextsInputs;
 
   private final TransitiveDependencyState transitiveState;
@@ -68,10 +70,12 @@ public final class DependencyContextProducerWithCompatibilityCheck
       TargetAndConfiguration targetAndConfiguration,
       ConfiguredTargetKey configuredTargetKey,
       UnloadedToolchainContextsInputs unloadedToolchainContextsInputs,
+      FragmentClassSet universalFragments,
       TransitiveDependencyState transitiveState,
       DependencyContextProducer.ResultSink sink) {
     this.targetAndConfiguration = targetAndConfiguration;
     this.configuredTargetKey = configuredTargetKey;
+    this.universalFragments = universalFragments;
     this.unloadedToolchainContextsInputs = unloadedToolchainContextsInputs;
     this.transitiveState = transitiveState;
     this.sink = sink;
@@ -166,6 +170,7 @@ public final class DependencyContextProducerWithCompatibilityCheck
         configuredTargetKey,
         configConditions,
         targetPlatformInfo,
+        universalFragments,
         transitiveState,
         (IncompatibleTargetProducer.ResultSink) this,
         /* runAfter= */ this::computeUnloadedToolchainContexts);

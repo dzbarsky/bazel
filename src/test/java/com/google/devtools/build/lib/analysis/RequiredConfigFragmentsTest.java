@@ -15,6 +15,7 @@ package com.google.devtools.build.lib.analysis;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static com.google.devtools.build.lib.packages.Attribute.attr;
 import static com.google.devtools.build.lib.packages.BuildType.LABEL_LIST;
 import static com.google.devtools.build.lib.skyframe.BzlLoadValue.keyForBuild;
@@ -700,9 +701,10 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
   }
 
   private ImmutableSet<Label> getRequiredStarlarkOptions(String label) throws Exception {
-    return getConfiguredTarget(label)
-        .getProvider(RequiredConfigFragmentsProvider.class)
-        .starlarkOptions();
+    var requirements =
+        getConfiguredTarget(label).getProvider(RequiredConfigFragmentsProvider.class);
+    assertWithMessage("required fragments for %s", label).that(requirements).isNotNull();
+    return requirements.starlarkOptions();
   }
 
   @Test
@@ -1711,6 +1713,82 @@ public final class RequiredConfigFragmentsTest extends BuildViewTestCase {
             },
         )
         """);
+  }
+
+  @Test
+  public void trimConfiguredTargets_keepsCompatibleAndIncompatibleParentsDistinct()
+      throws Exception {
+    writeTrimmingRules();
+    scratch.file("a/input.txt");
+    scratch.file(
+        "a/BUILD",
+        """
+        load(":defs.bzl", "simple_rule", "string_flag", "with_flag")
+        string_flag(name = "flag", build_setting_default = "on")
+        config_setting(name = "enabled", flag_values = {":flag": "on"})
+        filegroup(name = "leaf", srcs = ["input.txt"], target_compatible_with = [":enabled"])
+        filegroup(name = "parent", srcs = [":leaf"])
+        with_flag(name = "on", flag_val = "on", deps = [":parent"])
+        with_flag(name = "off", flag_val = "off", deps = [":parent"])
+        simple_rule(name = "top", deps = [":on", ":off"])
+        """);
+    useConfiguration(
+        "--trim_configured_targets",
+        "--include_config_fragments_provider=transitive_starlark_only");
+
+    var top = getConfiguredTarget("//a:top");
+    var on = getDirectPrerequisite(getDirectPrerequisite(top, "//a:on"), "//a:parent");
+    var off = getDirectPrerequisite(getDirectPrerequisite(top, "//a:off"), "//a:parent");
+    assertThat(getFilesToBuild(off).toList()).isEmpty();
+    assertThat(getFilesToBuild(on).toList().stream().map(Artifact::getFilename))
+        .containsExactly("input.txt");
+  }
+
+  @Test
+  public void incompatibleTargetRequirements(
+      @TestParameter({"direct", "transitive", "transitive_starlark_only"}) String mode)
+      throws Exception {
+    writeTrimmingRules();
+    scratch.appendFile(
+        "a/defs.bzl",
+        """
+        consumer = rule(
+            implementation = lambda ctx: [],
+            attrs = {"dep": attr.label(cfg = set_flag), "flag_val": attr.string()},
+            toolchains = ["//absent:type"],
+        )
+        """);
+    scratch.file(
+        "a/BUILD",
+        """
+        load(":defs.bzl", "consumer", "string_flag", "with_flag")
+        string_flag(name = "flag", build_setting_default = "unused")
+        string_flag(name = "feature", build_setting_default = "off")
+        config_setting(name = "enabled", flag_values = {":feature": "on"})
+        with_flag(
+            name = "leaf",
+            flag_val = "incoming",
+            deps = ["//absent:dep"],
+            target_compatible_with = [":enabled"],
+        )
+        genrule(name = "parent", srcs = [":leaf"], outs = ["output"], cmd = "true")
+        consumer(
+            name = "select",
+            dep = "//absent:dep",
+            target_compatible_with = select({":enabled": [], "//conditions:default": [":enabled"]}),
+        )
+        """);
+    useConfiguration("--include_config_fragments_provider=" + mode);
+
+    var feature = Label.parseCanonicalUnchecked("//a:feature");
+    assertThat(getRequiredStarlarkOptions("//a:select")).containsExactly(feature);
+    var incoming = Label.parseCanonicalUnchecked("//a:flag");
+    var both = ImmutableSet.of(incoming, feature);
+    boolean transitive = !mode.equals("direct");
+    assertThat(getRequiredStarlarkOptions("//a:leaf"))
+        .isEqualTo(transitive ? both : ImmutableSet.of(incoming));
+    assertThat(getRequiredStarlarkOptions("//a:output"))
+        .isEqualTo(transitive ? both : ImmutableSet.of());
   }
 
   @Test
