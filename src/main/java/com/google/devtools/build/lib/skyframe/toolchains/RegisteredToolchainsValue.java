@@ -40,9 +40,9 @@ import javax.annotation.Nullable;
  *     are the toolchain type labels, column keys are toolchain target (not implementation) labels,
  *     and cells are the reason. Only non-null if {@link RegisteredToolchainsValue.Key#debug} is
  *     {@code true}.
- * @param toolchainResolutionFlags Starlark flags read by each type's candidate toolchains,
- *     including those rejected by {@code target_settings}. Declarations ruled out by target
- *     platform filtering do not contribute flags.
+ * @param toolchainResolutionFlags Maps each toolchain type label to the Starlark flags read by the
+ *     {@code target_settings} of every registered toolchain of that type, including rejected ones.
+ *     Toolchain resolution for the type depends on these flags.
  */
 @AutoCodec
 public record RegisteredToolchainsValue(

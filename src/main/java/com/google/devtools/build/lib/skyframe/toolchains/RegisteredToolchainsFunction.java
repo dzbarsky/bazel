@@ -323,8 +323,10 @@ public class RegisteredToolchainsFunction implements SkyFunction {
 
     // Expand the registered toolchains and get the configuration-independent declarations. This
     // is shared by configurations with the same registration, filtering, and analysis flags.
-    // Only debugging needs declarations ruled out by this platform's constraints. Their
-    // target settings cannot affect resolution and contribute no required flags.
+    IncludeConfigFragmentsEnum fragmentMode =
+        configuration.getOptions().get(CoreOptions.class).getIncludeRequiredConfigFragmentsProvider();
+    // Flag reporting includes toolchains rejected by target platform constraints.
+    boolean includeRejected = key.debug() || fragmentMode != IncludeConfigFragmentsEnum.OFF;
     ToolchainDeclarationAnalysisValue declarations;
     try {
       declarations =
@@ -336,7 +338,7 @@ public class RegisteredToolchainsFunction implements SkyFunction {
                           key.restrictToModule()),
                       key.toolchainType(),
                       key.targetPlatformKey(),
-                      key.debug(),
+                      includeRejected,
                       CommonOptions.noConfigOptions(configuration.getOptions())),
                   InvalidToolchainLabelException.class,
                   ExternalDepsException.class);
@@ -401,8 +403,6 @@ public class RegisteredToolchainsFunction implements SkyFunction {
     ImmutableList.Builder<DeclaredToolchainInfo> validToolchains = new ImmutableList.Builder<>();
     // Some toolchains end up with repeated reasons, so use a HashBasedTable to handle duplicates.
     Table<Label, Label, String> rejectedToolchains = key.debug() ? HashBasedTable.create() : null;
-    IncludeConfigFragmentsEnum fragmentMode =
-        configuration.getOptions().get(CoreOptions.class).getIncludeRequiredConfigFragmentsProvider();
     boolean includeTransitiveFlags =
         fragmentMode == IncludeConfigFragmentsEnum.TRANSITIVE
             || fragmentMode == IncludeConfigFragmentsEnum.TRANSITIVE_STARLARK_ONLY;
