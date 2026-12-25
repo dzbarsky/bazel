@@ -157,6 +157,25 @@ public final class ArtifactTest {
   }
 
   @Test
+  public void retainsExecPathChecksIdentity() {
+    var artifact = ActionsTestUtil.createArtifact(rootDir, "dir/out");
+    var path = artifact.getExecPath();
+    assertThat(artifact.retainsExecPath(path)).isTrue();
+    assertThat(artifact.retainsExecPath(PathFragment.create(path.getPathString()))).isFalse();
+  }
+
+  @Test
+  public void retainsExecPathLeavesRelativePathStored() {
+    var factory = new ArtifactFactory(execDir.getParentDirectory(), "blaze-out");
+    var relative = PathFragment.create("dir/output");
+    var artifact =
+        factory.getDerivedArtifact(relative, rootDir, ActionsTestUtil.NULL_ARTIFACT_OWNER);
+    assertThat(artifact.execPathKey().prefix()).isNotEmpty();
+    assertThat(artifact.retainsExecPath(rootDir.getExecPath().getRelative(relative))).isFalse();
+    assertThat(artifact.execPathKey().prefix()).isNotEmpty();
+  }
+
+  @Test
   public void testGetFilename() throws Exception {
     ArtifactRoot root = ArtifactRoot.asSourceRoot(Root.fromPath(scratch.dir("/foo")));
     Artifact javaFile = ActionsTestUtil.createArtifact(root, scratch.file("/foo/Bar.java"));
