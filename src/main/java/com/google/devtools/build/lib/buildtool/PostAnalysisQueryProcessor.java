@@ -72,7 +72,8 @@ import java.util.function.Function;
 public abstract class PostAnalysisQueryProcessor<T> implements BuildTool.AnalysisPostProcessor {
 
   private static final Set<String> LAUNCHER_OPTIONS =
-      Set.of("config", "deleted_packages", "package_path", "override_repository", "override_module");
+      Set.of(
+          "config", "deleted_packages", "package_path", "override_repository", "override_module");
 
   private final QueryExpression queryExpression;
   protected final TargetPattern.Parser mainRepoTargetParser;
@@ -133,6 +134,7 @@ public abstract class PostAnalysisQueryProcessor<T> implements BuildTool.Analysi
     env.getSkyframeExecutor().applyInvalidation(env.getReporter());
     var topLevelConfigurations =
         new TopLevelConfigurations(
+            analysisResult.getRequestedKeys(),
             useAnalyzedRoots ? ImmutableList.of() : analysisResult.getTopLevelTargetsWithConfigs(),
             topLevelHashOutput ? analysisResult.getTargetsToBuild() : Set.of(),
             useAnalyzedRoots);

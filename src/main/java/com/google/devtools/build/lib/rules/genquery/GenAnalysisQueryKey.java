@@ -114,14 +114,18 @@ public final class GenAnalysisQueryKey
     for (SkyKey dependency : dependencies) {
       if (dependency instanceof GenAnalysisQueryKey scope) {
         result.addAll(scope.roots());
-      } else if (dependency.functionName().equals(SkyFunctions.CONFIGURED_TARGET)
-          || dependency.functionName().equals(SkyFunctions.ASPECT)
-          || dependency.functionName().equals(SkyFunctions.TOOLCHAIN_RESOLUTION)) {
+      } else if (isAnalysisQueryNode(dependency)) {
         result.add(dependency);
       }
     }
     // Retain the adjacency list without the temporary set's lookup table.
     return ImmutableList.copyOf(result.build().iterator());
+  }
+
+  public static boolean isAnalysisQueryNode(SkyKey key) {
+    return key.functionName().equals(SkyFunctions.CONFIGURED_TARGET)
+        || key.functionName().equals(SkyFunctions.ASPECT)
+        || key.functionName().equals(SkyFunctions.TOOLCHAIN_RESOLUTION);
   }
 
   @Override

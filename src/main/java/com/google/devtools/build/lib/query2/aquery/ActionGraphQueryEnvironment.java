@@ -130,10 +130,12 @@ public class ActionGraphQueryEnvironment
         walkableGraphSupplier,
         settings,
         labelPrinter);
-    this.configuredTargetKeyExtractor = ActionGraphQueryEnvironment::getConfiguredTargetKeyImpl;
+    this.configuredTargetKeyExtractor = ConfiguredTargetValueAccessor::keyOf;
     this.accessor =
         new ConfiguredTargetValueAccessor(
-            walkableGraphSupplier.get(), this::getTarget, this.configuredTargetKeyExtractor);
+            walkableGraphSupplier.get(),
+            this::getTarget,
+            topLevelConfigurations.getRequestedKeys());
     this.topLevelArtifactContext = topLevelArtifactContext;
   }
 
@@ -413,7 +415,7 @@ public class ActionGraphQueryEnvironment
   @Override
   protected ConfiguredTargetKey getConfiguredTargetKey(
       ConfiguredTargetValue configuredTargetValue) {
-    return getConfiguredTargetKeyImpl(configuredTargetValue);
+    return ConfiguredTargetValueAccessor.keyOf(configuredTargetValue);
   }
 
   @Override
@@ -511,9 +513,5 @@ public class ActionGraphQueryEnvironment
 
   public void setActionFilters(AqueryActionFilter actionFilters) {
     this.actionFilters = actionFilters;
-  }
-
-  private static ConfiguredTargetKey getConfiguredTargetKeyImpl(ConfiguredTargetValue targetValue) {
-    return ConfiguredTargetKey.fromConfiguredTarget(targetValue.getConfiguredTarget());
   }
 }
