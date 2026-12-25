@@ -29,7 +29,6 @@ import com.google.devtools.build.lib.skyframe.ConfiguredTargetAndData;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.ConfiguredValueCreationException;
 import com.google.devtools.build.lib.skyframe.PackageValue;
-import com.google.devtools.build.lib.skyframe.RemoteConfiguredTargetValue;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.state.StateMachine;
 import java.util.function.Consumer;
@@ -50,7 +49,8 @@ public final class ConfiguredTargetAndDataProducer
             InconsistentNullConfigException> {
   /** Interface for accepting values produced by this class. */
   public interface ResultSink {
-    void acceptConfiguredTargetAndData(ConfiguredTargetAndData value, int index);
+    void acceptConfiguredTargetAndData(
+        ConfiguredTargetAndData value, @Nullable ConfiguredTargetKey keyBeforeTrimming, int index);
 
     void acceptConfiguredTargetAndDataError(ConfiguredValueCreationException error);
 
@@ -196,8 +196,8 @@ public final class ConfiguredTargetAndDataProducer
     }
 
     boolean waitingForConfiguration = configurationKey != null && configurationValue == null;
-    if (configuredTargetValue instanceof RemoteConfiguredTargetValue) {
-      // Skips package lookup. The RemoteConfiguredTargetValue includes its own TargetData.
+    if (configuredTargetValue.getTargetData() != null) {
+      // The value already has TargetData, so no package lookup is needed.
       return waitingForConfiguration ? this::constructResult : constructResult(tasks);
     }
 
@@ -209,6 +209,7 @@ public final class ConfiguredTargetAndDataProducer
         && localTarget.getLabel().equals(configuredTarget.getLabel())) {
       sink.acceptConfiguredTargetAndData(
           new ConfiguredTargetAndData(configuredTarget, localTarget, null, transitionKeys),
+          configuredTargetValue.getKeyBeforeTrimming(),
           outputIndex);
       return next;
     }
@@ -246,10 +247,11 @@ public final class ConfiguredTargetAndDataProducer
 
   private StateMachine constructResult(Tasks tasks) {
     ConfiguredTarget configuredTarget = configuredTargetValue.getConfiguredTarget();
-    if (configuredTargetValue instanceof RemoteConfiguredTargetValue remoteValue) {
+    var data = configuredTargetValue.getTargetData();
+    if (data != null) {
       sink.acceptConfiguredTargetAndData(
-          new ConfiguredTargetAndData(
-              configuredTarget, remoteValue.getTargetData(), configurationValue, transitionKeys),
+          new ConfiguredTargetAndData(configuredTarget, data, configurationValue, transitionKeys),
+          configuredTargetValue.getKeyBeforeTrimming(),
           outputIndex);
       return next;
     }
@@ -264,6 +266,7 @@ public final class ConfiguredTargetAndDataProducer
     }
     sink.acceptConfiguredTargetAndData(
         new ConfiguredTargetAndData(configuredTarget, target, configurationValue, transitionKeys),
+        configuredTargetValue.getKeyBeforeTrimming(),
         outputIndex);
     return next;
   }
