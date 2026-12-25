@@ -53,6 +53,7 @@ import build.bazel.remote.execution.v2.SplitBlobResponse;
 import build.bazel.remote.execution.v2.Tree;
 import build.bazel.remote.execution.v2.UpdateActionResultRequest;
 import com.github.luben.zstd.Zstd;
+import com.github.luben.zstd.ZstdOutputStream;
 import com.google.bytestream.ByteStreamGrpc.ByteStreamImplBase;
 import com.google.bytestream.ByteStreamProto.QueryWriteStatusRequest;
 import com.google.bytestream.ByteStreamProto.QueryWriteStatusResponse;
@@ -1547,7 +1548,15 @@ public class GrpcCacheClientTest {
     options.setCacheCompressionThreshold(0);
     final GrpcCacheClient client = newClient(options);
     final Digest digest = DIGEST_UTIL.computeAsUtf8("abcdefg");
-    ByteString chunk1 = ByteString.copyFrom(Zstd.compress("abc".getBytes(UTF_8)));
+    // Interrupt the first response after "abc" is decodable but before its frame ends.
+    ByteString chunk1;
+    var compressed = new ByteArrayOutputStream();
+    try (var encoder = new ZstdOutputStream(compressed)) {
+      encoder.setCloseFrameOnFlush(false);
+      encoder.write("abc".getBytes(UTF_8));
+      encoder.flush();
+      chunk1 = ByteString.copyFrom(compressed.toByteArray());
+    }
     ByteString chunk2 = ByteString.copyFrom(Zstd.compress("def".getBytes(UTF_8)));
     ByteString chunk3 = ByteString.copyFrom(Zstd.compress("g".getBytes(UTF_8)));
     serviceRegistry.addService(

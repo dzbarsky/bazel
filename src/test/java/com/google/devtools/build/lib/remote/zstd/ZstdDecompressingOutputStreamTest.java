@@ -16,6 +16,7 @@ package com.google.devtools.build.lib.remote.zstd;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.Assert.assertThrows;
 
 import com.github.luben.zstd.Zstd;
 import com.github.luben.zstd.ZstdOutputStream;
@@ -23,6 +24,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Random;
 import org.junit.Test;
@@ -138,5 +141,162 @@ public class ZstdDecompressingOutputStreamTest {
       }
     }
     assertThat(decompressed.toByteArray()).isEqualTo(data);
+  }
+
+  @Test
+  public void largeWriteIsDecompressed() throws IOException {
+    byte[] data = new byte[4 * 1024 * 1024];
+    for (int i = 0; i < data.length; i++) {
+      data[i] = (byte) (i % 251);
+    }
+    byte[] compressed = Zstd.compress(data);
+
+    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+    try (ZstdDecompressingOutputStream zdos = new ZstdDecompressingOutputStream(baos)) {
+      zdos.write(compressed);
+    }
+
+    assertThat(baos.toByteArray()).isEqualTo(data);
+  }
+
+  @Test
+  public void streamAfterIncompleteStreamIsDecompressed() throws IOException {
+    Random rand = new Random();
+    byte[] data = new byte[1024 * 1024];
+    rand.nextBytes(data);
+    byte[] compressed = Zstd.compress(data);
+    int streams = 2 * Runtime.getRuntime().availableProcessors() + 1;
+
+    for (int i = 0; i < streams; i++) {
+      ZstdDecompressingOutputStream zdos =
+          new ZstdDecompressingOutputStream(new ByteArrayOutputStream());
+      zdos.write(compressed, 0, compressed.length / 2);
+      zdos.closeShallow();
+    }
+    for (int i = 0; i < streams; i++) {
+      ByteArrayOutputStream baos = new ByteArrayOutputStream();
+      try (ZstdDecompressingOutputStream zdos = new ZstdDecompressingOutputStream(baos)) {
+        zdos.write(compressed);
+      }
+      assertThat(baos.toByteArray()).isEqualTo(data);
+    }
+  }
+
+  @Test
+  public void corruptDataThrowsAndDoesNotAffectLaterStreams() throws IOException {
+    byte[] data = "hello world".getBytes(UTF_8);
+    byte[] compressed = Zstd.compress(data);
+    byte[] corrupt = Arrays.copyOf(compressed, compressed.length);
+    corrupt[0] ^= (byte) 0xff;
+
+    ZstdDecompressingOutputStream corruptZdos =
+        new ZstdDecompressingOutputStream(new ByteArrayOutputStream());
+    assertThrows(IOException.class, () -> corruptZdos.write(corrupt));
+    corruptZdos.closeShallow();
+
+    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+    try (ZstdDecompressingOutputStream zdos = new ZstdDecompressingOutputStream(baos)) {
+      zdos.write(compressed);
+    }
+    assertThat(baos.toByteArray()).isEqualTo(data);
+  }
+
+  @Test
+  public void writeAfterCloseShallowThrows() throws IOException {
+    ZstdDecompressingOutputStream zdos =
+        new ZstdDecompressingOutputStream(new ByteArrayOutputStream());
+    zdos.write(Zstd.compress("hello".getBytes(UTF_8)));
+    zdos.closeShallow();
+
+    assertThrows(IOException.class, () -> zdos.write(1));
+  }
+
+  @Test
+  public void closeDuringDestinationWritePreservesBytes() throws Exception {
+    var result = new ByteArrayOutputStream();
+    byte[] otherFrame = Zstd.compress(new byte[] {2});
+    class Destination extends FilterOutputStream {
+      Destination() {
+        super(result);
+      }
+
+      final ZstdDecompressingOutputStream decoder = new ZstdDecompressingOutputStream(this);
+
+      @Override
+      public void write(byte[] b, int off, int len) throws IOException {
+        decoder.closeShallow();
+        // Give another download the opportunity to reuse every idle context before we read b.
+        for (int i = 0; i < Runtime.getRuntime().availableProcessors(); i++) {
+          try (var other = new ZstdDecompressingOutputStream(OutputStream.nullOutputStream())) {
+            other.write(otherFrame);
+          }
+        }
+        result.write(b, off, len);
+      }
+    }
+
+    try (var decoder = new Destination().decoder) {
+      try {
+        decoder.write(Zstd.compress(new byte[] {1}));
+      } catch (IOException e) {
+        // The destination closed this stream. Check the bytes delivered before it closed.
+        assertThat(e).hasMessageThat().contains("closed");
+      }
+    }
+
+    assertThat(result.toByteArray()).isEqualTo(new byte[] {1});
+  }
+
+  @Test
+  public void frameAcrossReadOnlyHeapAndDirectSlices() throws Exception {
+    byte[] data = new byte[512 * 1024];
+    new Random(31).nextBytes(data);
+    byte[] frame = Zstd.compress(data);
+    int tailSize = frame.length / 2;
+    int split = frame.length - tailSize;
+    ByteBuffer head = ByteBuffer.wrap(frame, 0, split).asReadOnlyBuffer();
+    ByteBuffer tail =
+        ByteBuffer.allocateDirect(tailSize + 16)
+            .position(8)
+            .put(frame, split, tailSize)
+            .flip()
+            .position(8)
+            .asReadOnlyBuffer();
+    var result = new ByteArrayOutputStream();
+    try (var decoder = new ZstdDecompressingOutputStream(result)) {
+      decoder.write(head);
+      decoder.write(tail.slice(0, 0));
+      decoder.write(tail);
+    }
+    assertThat(head.remaining()).isEqualTo(0);
+    assertThat(tail.remaining()).isEqualTo(0);
+    assertThat(result.toByteArray()).isEqualTo(data);
+  }
+
+  @Test
+  public void corruptFrameClosesDecoderBeforeRpcCancellation() throws Exception {
+    var result = new ByteArrayOutputStream();
+    try (var decoder = new ZstdDecompressingOutputStream(result)) {
+      var corrupt = assertThrows(IOException.class, () -> decoder.write(new byte[16]));
+      assertThat(corrupt).hasMessageThat().contains("Unknown frame descriptor");
+      var error =
+          assertThrows(IOException.class, () -> decoder.write(Zstd.compress(new byte[] {1})));
+      assertThat(error).hasMessageThat().contains("closed");
+    }
+    assertThat(result.toByteArray()).isEmpty();
+  }
+
+  @Test
+  public void partialHeaderLeavesDestinationUnopened() throws IOException {
+    var destination =
+        new ByteArrayOutputStream() {
+          @Override
+          public void write(byte[] b, int off, int len) {
+            throw new AssertionError("Destination opened before any data was available");
+          }
+        };
+    try (var decoder = new ZstdDecompressingOutputStream(destination)) {
+      decoder.write(Zstd.compress(new byte[] {1}), 0, 5);
+    }
   }
 }

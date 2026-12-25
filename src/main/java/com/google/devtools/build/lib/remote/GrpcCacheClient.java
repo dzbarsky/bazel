@@ -323,6 +323,9 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
     if (closed.getAndSet(true)) {
       return;
     }
+    if (options.getCacheCompression()) {
+      ZstdDecompressingOutputStream.clearIdle();
+    }
     channel.release();
   }
 
@@ -567,12 +570,8 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
     SettableFuture<Long> future = SettableFuture.create();
     // Prevent misbehaving servers from sending more bytes than expected.
     SizeLimitingOutputStream sizeLimitedOut = new SizeLimitingOutputStream(rawOut, digest);
-    OutputStream out;
-    try {
-      out = compressed ? new ZstdDecompressingOutputStream(sizeLimitedOut) : sizeLimitedOut;
-    } catch (IOException e) {
-      return Futures.immediateFailedFuture(e);
-    }
+    OutputStream out =
+        compressed ? new ZstdDecompressingOutputStream(sizeLimitedOut) : sizeLimitedOut;
     bsAsyncStub(context, channel)
         .read(
             ReadRequest.newBuilder()
@@ -599,8 +598,9 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
                 ByteString data = readResponse.getData();
                 try {
                   if (out instanceof ZstdDecompressingOutputStream decoder) {
-                    // Let zstd read into its own buffer to avoid ByteString.writeTo's copy.
-                    decoder.writeFrom(data.newInput());
+                    for (var chunk : data.asReadOnlyByteBufferList()) {
+                      decoder.write(chunk);
+                    }
                   } else if (data.isEmpty()) {
                     data.writeTo(out);
                   } else {
@@ -665,12 +665,8 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
               }
 
               private void releaseOut() {
-                if (out instanceof ZstdDecompressingOutputStream) {
-                  try {
-                    ((ZstdDecompressingOutputStream) out).closeShallow();
-                  } catch (IOException e) {
-                    logger.atWarning().withCause(e).log("failed to cleanly close output stream");
-                  }
+                if (out instanceof ZstdDecompressingOutputStream zstdOut) {
+                  zstdOut.closeShallow();
                 }
               }
             });
