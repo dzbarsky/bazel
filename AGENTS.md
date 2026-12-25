@@ -87,17 +87,20 @@ The empty lease rejects the push if the release branch already exists.
 The dated branch push starts `.github/workflows/build-and-publish-bazel.yml`.
 A push to `master` does not publish. `.github/scripts/bazel-release-tag.sh`
 must derive the exact tag from the branch and reject a mismatched manual
-`release_tag`. The workflow tests release publication, builds and checks
-Linux, macOS, and Windows on x86_64 and ARM64, validates fork regressions,
-and publishes only when every required job passes. If GitHub repeatedly cancels the
-macOS ARM64 job before assigning a `macos-26` runner, dispatch the same
-workflow from the dated branch with `macos_arm64_runner=macos-15`. The
-macOS ARM64 job checks the binary's macOS 11 deployment target on both runners.
+`release_tag`. The workflow builds Linux and Windows for x86_64 and ARM64,
+and macOS for Apple Silicon only. It verifies and attests each binary listed
+in `.github/scripts/bazel-release-binaries.sh`. Publication requires all
+five builds and the release regressions to pass.
+
+If GitHub repeatedly cancels the macOS ARM64 job before assigning a
+`macos-26` runner, dispatch the same workflow from the dated branch with
+`macos_arm64_runner=macos-15`. Both runners check the binary's macOS 11
+deployment target.
 
 Check the Actions run against the exact source SHA. After publication, use the
 GitHub API to verify the release tag points to that SHA, the release is
-published and immutable, and all 18 assets exist (six binaries, six SHA256
-files, six attestation files). Verify Bazelisk downloads the fork binary and
+published and immutable, and all 15 assets exist (five binaries, five SHA256
+files, five attestation files). Verify Bazelisk downloads the fork binary and
 reports the exact rolling version. Do not overwrite a published release or
 move its tag. For a second release on the same date, increment the revision.
 

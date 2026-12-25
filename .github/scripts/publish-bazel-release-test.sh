@@ -40,7 +40,11 @@ if args[:2] == ['release', 'upload']:
     release = json.loads((state / 'release.json').read_text())
     assert release['draft'] is True
     files = args[3:args.index('--repo')]
-    assert len(files) == 18
+    expected = {f'bazel-{tag}-{platform}{suffix}'
+                for platform in ('linux-x86_64', 'linux-arm64', 'darwin-arm64',
+                                 'windows-x86_64.exe', 'windows-arm64.exe')
+                for suffix in ('', '.sha256', '.intoto.jsonl')}
+    assert sorted(pathlib.Path(f).name for f in files) == sorted(expected)
     release['assets'] = [dict(name=pathlib.Path(p).name, size=pathlib.Path(p).stat().st_size,
         digest='sha256:' + hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest(),
         state='uploaded') for p in files]
@@ -70,7 +74,7 @@ elif method == 'POST' and endpoint == repo + '/releases':
     assert fields['draft'] == 'true'
     assert fields['target_commitish'] == sha
     assert fields['tag_name'] == tag
-    expected_body = f'Bazel binaries for Linux, macOS, and Windows. Use USE_BAZEL_VERSION=hermeticbuild/{tag} with Bazelisk.'
+    expected_body = f'Bazel binaries for Linux and Windows on x86-64 and ARM64, and for macOS on Apple Silicon. For Bazelisk, set USE_BAZEL_VERSION=hermeticbuild/{tag}.'
     if case == 'release_notes':
         expected_body += '\n\n## Changes\n\n- Preserve `toolchain_type` aliases.'
     assert fields['body'] == expected_body, fields['body']
@@ -106,7 +110,7 @@ with tempfile.TemporaryDirectory(prefix='publication-test-', dir=root) as tempor
     fixture = temporary / 'repository'
     scripts = fixture / '.github/scripts'
     scripts.mkdir(parents=True)
-    for name in ('publish-bazel-release.sh', 'bazel-release-tag.sh'):
+    for name in ('publish-bazel-release.sh', 'bazel-release-tag.sh', 'bazel-release-binaries.sh'):
         shutil.copyfile(root / '.github/scripts' / name, scripts / name)
     publisher = scripts / 'publish-bazel-release.sh'
     selector = scripts / 'bazel-release-tag.sh'
@@ -143,21 +147,24 @@ with tempfile.TemporaryDirectory(prefix='publication-test-', dir=root) as tempor
                         'unsuffixed_exe', 'bad_checksum')
     }
     cases.extend(windows_failures)
+    cases.append('missing_apple_silicon')
     for case in cases:
         directory = temporary / case
         artifacts = directory / 'artifacts'
         artifacts.mkdir(parents=True)
-        for system in ('linux', 'darwin', 'windows'):
-            for architecture in ('x86_64', 'arm64'):
-                name = f"bazel-{environment['RELEASE_TAG']}-{system}-{architecture}"
-                if system == 'windows':
-                    name += '.exe'
-                data = f'Mock binary for {system}-{architecture}\n'.encode()
-                (artifacts / name).write_bytes(data)
-                (artifacts / (name + '.sha256')).write_text(hashlib.sha256(data).hexdigest() + '  ' + name + '\n')
-                (artifacts / (name + '.intoto.jsonl')).write_text('{"mock":"attestation"}\n')
+        for platform in ('linux-x86_64', 'linux-arm64', 'darwin-arm64',
+                         'windows-x86_64.exe', 'windows-arm64.exe'):
+            name = f"bazel-{environment['RELEASE_TAG']}-{platform}"
+            data = f'Mock binary for {platform}\n'.encode()
+            (artifacts / name).write_bytes(data)
+            (artifacts / (name + '.sha256')).write_text(hashlib.sha256(data).hexdigest() + '  ' + name + '\n')
+            (artifacts / (name + '.intoto.jsonl')).write_text('{"mock":"attestation"}\n')
         target = artifacts / f"bazel-{environment['RELEASE_TAG']}-linux-x86_64"
         if case == 'missing_local_asset': target.unlink()
+        if case == 'missing_apple_silicon':
+            (artifacts / f"bazel-{environment['RELEASE_TAG']}-darwin-arm64").unlink()
+        if case == 'release_notes':
+            (artifacts / f"bazel-{environment['RELEASE_TAG']}-darwin-x86_64").write_bytes(b'stale binary')
         if case == 'bad_checksum': target.write_text('Corrupted mock binary\n')
         if case in windows_failures:
             architecture, failure = windows_failures[case]
@@ -194,7 +201,8 @@ with tempfile.TemporaryDirectory(prefix='publication-test-', dir=root) as tempor
         assert (result.returncode == 0) == (case in ('success', 'release_notes')), (case, result.stdout)
         if case in ('success', 'release_notes'):
             assert events == ['tags', 'releases', 'create', 'upload', 'draft', 'publish', 'published', 'tag'], events
-        elif case in windows_failures or case in invalid_publisher_tags or case in ('missing_notes', 'missing_local_asset', 'bad_checksum'):
+        elif case in windows_failures or case in invalid_publisher_tags or case in (
+                'missing_notes', 'missing_local_asset', 'missing_apple_silicon', 'bad_checksum'):
             assert events == [], (case, events)
         elif case not in ('publish_error', 'mutable_release', 'wrong_tag'):
             assert 'publish' not in events, (case, events)
