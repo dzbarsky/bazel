@@ -18,6 +18,8 @@ import com.github.luben.zstd.ZstdDecompressCtx;
 import com.github.luben.zstd.ZstdException;
 import com.github.luben.zstd.ZstdIOException;
 import com.github.luben.zstd.ZstdInputStreamNoFinalizer;
+import com.google.protobuf.ByteString;
+import com.google.protobuf.UnsafeByteOperations;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
@@ -82,18 +84,18 @@ public final class ZstdDecompressingOutputStream extends OutputStream {
 
   @Override
   public void write(byte[] b, int off, int len) throws IOException {
-    write(ByteBuffer.wrap(b, off, len));
+    write(UnsafeByteOperations.unsafeWrap(b, off, len));
   }
 
-  /** Consumes the remaining bytes without retaining the input buffer. */
-  public synchronized void write(ByteBuffer input) throws IOException {
+  /** Decompresses a ByteStream response without retaining its data. */
+  public synchronized void write(ByteString input) throws IOException {
     if (closed) {
       throw new IOException("Stream closed");
     }
     if (writing) {
       throw new IOException("Reentrant write during decompression");
     }
-    if (!input.hasRemaining()) {
+    if (input.isEmpty()) {
       return;
     }
     Buffers b = idleBuffers.poll();
@@ -103,15 +105,15 @@ public final class ZstdDecompressingOutputStream extends OutputStream {
       if (b == null) {
         b = new Buffers();
       }
-      if (input.isDirect()) {
-        decompress(input, b);
-      } else {
-        while (input.hasRemaining()) {
-          int n = Math.min(input.remaining(), SRC_BUFFER_SIZE);
-          b.src.clear().put(0, input, input.position(), n).limit(n);
-          input.position(input.position() + n);
-          decompress(b.src, b);
-        }
+      // Keep the same decoder input boundaries regardless of how protobuf
+      // partitions the response. zstd can decode a complete frame in place
+      // even when its declared window exceeds the streaming memory limit.
+      for (int offset = 0; offset < input.size(); ) {
+        int end = offset + Math.min(SRC_BUFFER_SIZE, input.size() - offset);
+        var chunk = offset == 0 && end == input.size() ? input : input.substring(offset, end);
+        chunk.copyTo(b.src.clear());
+        decompress(b.src.flip(), b);
+        offset = end;
       }
       success = true;
     } finally {

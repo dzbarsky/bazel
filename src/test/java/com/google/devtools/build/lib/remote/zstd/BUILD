@@ -29,6 +29,7 @@ java_test(
         "//third_party:guava",
         "//third_party:junit4",
         "//third_party:truth",
+        "//third_party/java/protobuf",
         "@maven//:org_openjdk_jmh_jmh_core",
         "@zstd-jni",
     ],

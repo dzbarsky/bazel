@@ -20,6 +20,8 @@ import static org.junit.Assert.assertThrows;
 
 import com.github.luben.zstd.Zstd;
 import com.github.luben.zstd.ZstdOutputStream;
+import com.google.protobuf.ByteString;
+import com.google.protobuf.UnsafeByteOperations;
 import java.io.ByteArrayOutputStream;
 import java.io.FilterOutputStream;
 import java.io.IOException;
@@ -289,28 +291,17 @@ public class ZstdDecompressingOutputStreamTest {
   }
 
   @Test
-  public void frameAcrossReadOnlyHeapAndDirectSlices() throws Exception {
+  public void frameSpansTwoResponsesWithEmptyKeepalive() throws Exception {
     byte[] data = new byte[512 * 1024];
     new Random(31).nextBytes(data);
-    byte[] frame = Zstd.compress(data);
-    int tailSize = frame.length / 2;
-    int split = frame.length - tailSize;
-    ByteBuffer head = ByteBuffer.wrap(frame, 0, split).asReadOnlyBuffer();
-    ByteBuffer tail =
-        ByteBuffer.allocateDirect(tailSize + 16)
-            .position(8)
-            .put(frame, split, tailSize)
-            .flip()
-            .position(8)
-            .asReadOnlyBuffer();
+    var frame = ByteString.copyFrom(Zstd.compress(data));
+    int split = frame.size() / 2;
     var result = new ByteArrayOutputStream();
     try (var decoder = new ZstdDecompressingOutputStream(result)) {
-      decoder.write(head);
-      decoder.write(tail.slice(0, 0));
-      decoder.write(tail);
+      decoder.write(frame.substring(0, split));
+      decoder.write(ByteString.EMPTY);
+      decoder.write(frame.substring(split));
     }
-    assertThat(head.remaining()).isEqualTo(0);
-    assertThat(tail.remaining()).isEqualTo(0);
     assertThat(result.toByteArray()).isEqualTo(data);
   }
 
@@ -356,7 +347,7 @@ public class ZstdDecompressingOutputStreamTest {
           .isEqualTo(descriptor.equals("58"));
       var output = new ByteArrayOutputStream();
       try (var decoder = new ZstdDecompressingOutputStream(output)) {
-        decoder.write(input);
+        decoder.write(UnsafeByteOperations.unsafeWrap(input));
       }
       assertThat(output.toString(UTF_8)).isEqualTo("abc");
     }
@@ -374,5 +365,21 @@ public class ZstdDecompressingOutputStreamTest {
     var bytes = HexFormat.of().parseHex(header);
     return ZstdDecompressingOutputStream.canPoolAfterFrame(
         ByteBuffer.allocateDirect(bytes.length).put(bytes).flip());
+  }
+
+  @Test
+  public void decodesCompleteFrameSpanningTwoProtobufBuffers() throws IOException {
+    // zstd doesn't need to allocate the declared 256 MiB window when
+    // it can decode the complete 512-byte raw block in one call.
+    var halfBlock = "5a".repeat(256);
+    var first = ByteString.fromHex("28b52ffd40900001011000" + halfBlock);
+    var response = first.concat(ByteString.fromHex(halfBlock));
+    assertThat(response.asReadOnlyByteBufferList()).hasSize(2);
+
+    var output = new ByteArrayOutputStream();
+    try (var decoder = new ZstdDecompressingOutputStream(output)) {
+      decoder.write(response);
+    }
+    assertThat(output.toString(UTF_8)).isEqualTo("Z".repeat(512));
   }
 }
