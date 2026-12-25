@@ -133,6 +133,8 @@ import com.google.devtools.build.lib.cmdline.PackageIdentifier;
 import com.google.devtools.build.lib.cmdline.RepositoryMapping;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.cmdline.TargetParsingException;
+import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.concurrent.ExecutorUtil;
 import com.google.devtools.build.lib.concurrent.NamedForkJoinPool;
 import com.google.devtools.build.lib.concurrent.QuiescingExecutor;
@@ -309,6 +311,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountedCompleter;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -1560,7 +1563,8 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
 
     // Targets may be analyzed during execution below a remotely retrieved value, which prunes the
     // analysis-phase traversal of its dependencies. In that case, we can only perform a partial
-    // discard. See b/466388360.
+    // discard. Retained configured targets and aspects must still supply their transitive
+    // packages to analysis during execution. See b/466388360.
     boolean partialDiscard =
         discardType.discardsAnalysis()
             && skycacheReaderDepsProvider.mode().isRetrievalEnabled()
@@ -1662,7 +1666,9 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
           // no-config configuration key and will never change.
           return false;
         }
-        ctValue.clear(!topLevel && !partialDiscard);
+        if (!partialDiscard) {
+          ctValue.clear(!topLevel);
+        }
       } else if (functionName.equals(SkyFunctions.ASPECT)) {
         AspectKey aspectKey = (AspectKey) key;
         AspectValue aspectValue = (AspectValue) entry.getValue();
@@ -1678,7 +1684,9 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
           // no-config configuration key and will never change.
           return false;
         }
-        aspectValue.clear(!topLevel && !partialDiscard);
+        if (!partialDiscard) {
+          aspectValue.clear(!topLevel);
+        }
       }
     }
     return false;
@@ -2751,6 +2759,10 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
 
   /** Returns a map of collected package names to root paths. */
   private ImmutableMap<PackageIdentifier, Root> collectPackageRoots() {
+    var cachedPackages =
+        skycacheReaderDepsProvider.mode().isRetrievalEnabled()
+            ? new ConcurrentLinkedQueue<NestedSet<Package.Metadata>>()
+            : null;
     Map<PackageIdentifier, Root> roots = new ConcurrentHashMap<>();
     memoizingEvaluator
         .getInMemoryGraph()
@@ -2762,8 +2774,22 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
                 if (packageValue != null) { // Null for errors e.g. "no such package"
                   roots.put((PackageIdentifier) key, packageValue.getPackage().getSourceRoot());
                 }
+              } else if (cachedPackages != null
+                  && key instanceof ActionLookupKey
+                  && nodeEntry.isDone()
+                  && nodeEntry.getValue() instanceof ConfiguredObjectValue value
+                  && value instanceof DeserializedSkyValue
+                  && value.getTransitivePackages() != null) {
+                // Analysis hits can supply packages without evaluating their PackageValues.
+                cachedPackages.add(value.getTransitivePackages());
               }
             });
+    if (cachedPackages != null) {
+      // Visit shared children once, even when many hits depend on the same packages.
+      for (var pkg : NestedSetBuilder.fromNestedSets(cachedPackages).build().toList()) {
+        roots.putIfAbsent(pkg.packageIdentifier(), pkg.sourceRoot());
+      }
+    }
     return ImmutableMap.copyOf(roots);
   }
 

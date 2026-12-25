@@ -38,8 +38,10 @@ import com.google.devtools.build.lib.analysis.configuredtargets.OutputFileConfig
 import com.google.devtools.build.lib.analysis.configuredtargets.PackageGroupConfiguredTarget;
 import com.google.devtools.build.lib.analysis.configuredtargets.RuleConfiguredTarget;
 import com.google.devtools.build.lib.analysis.test.TestConfiguration;
+import com.google.devtools.build.lib.cmdline.ExtensionRepositoryMapping;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
+import com.google.devtools.build.lib.cmdline.RepositoryMapping;
 import com.google.devtools.build.lib.collect.nestedset.DeferredNestedSetCodec;
 import com.google.devtools.build.lib.packages.BazelStarlarkEnvironment;
 import com.google.devtools.build.lib.packages.PackageSpecification.PackageGroupContents;
@@ -173,7 +175,9 @@ public final class SerializationRegistrySetupHelpers {
             BuildConfigurationValue.class,
             InlineFileArtifactValue.class,
             AspectKeyCreator.AspectKey.class,
-            PackageGroupContents.class);
+            PackageGroupContents.class,
+            RepositoryMapping.Explicit.class,
+            ExtensionRepositoryMapping.class);
 
     private static final ImmutableList<ObjectCodec<?>> INSTANCE;
 

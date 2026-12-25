@@ -52,6 +52,8 @@ import javax.annotation.Nullable;
 public sealed class RemoteConfiguredTargetValue
     implements ConfiguredTargetValue, DeserializedSkyValue {
 
+  @Nullable private NestedSet<Package.Metadata> transitivePackages;
+
   @Nullable // Null after clearing.
   private ConfiguredTarget configuredTarget;
 
@@ -93,7 +95,9 @@ public sealed class RemoteConfiguredTargetValue
   /** Attaches the edges belonging to this cache entry without modifying a shared decoded value. */
   RemoteConfiguredTargetValue withQueryDependencies(
       SkyKey key, ImmutableList<SkyKey> dependencies) {
-    return create(getKeyBeforeTrimming(), configuredTarget, targetData, key, dependencies);
+    var value = create(getKeyBeforeTrimming(), configuredTarget, targetData, key, dependencies);
+    value.transitivePackages = transitivePackages;
+    return value;
   }
 
   @Override
@@ -108,14 +112,15 @@ public sealed class RemoteConfiguredTargetValue
     return configuredTarget;
   }
 
-  @Nullable // Never serialized.
+  @Nullable
   @Override
   public final NestedSet<Package.Metadata> getTransitivePackages() {
-    return null;
+    return transitivePackages;
   }
 
   @Override
   public final void clear(boolean clearEverything) {
+    transitivePackages = null;
     if (clearEverything) {
       configuredTarget = null;
       targetData = null;
@@ -206,7 +211,8 @@ public sealed class RemoteConfiguredTargetValue
   /**
    * Codec for {@link ConfiguredTargetValue}s.
    *
-   * <p>This codec is crafted to serialize the minimal amount of data needed by its rdeps.
+   * <p>The transitive packages, when tracked, precede the target data. They let dependents build
+   * the repo mapping manifest without loading the packages again.
    *
    * <p>The serialized constituents are: the {@link ConfiguredTarget}, its key before trimming if
    * shared, and its (compact) {@link TargetData}, if it already exists. Otherwise, the {@link
@@ -242,6 +248,7 @@ public sealed class RemoteConfiguredTargetValue
     public void serialize(
         SerializationContext context, ConfiguredTargetValue obj, CodedOutputStream codedOut)
         throws SerializationException, IOException {
+      context.serialize(obj.getOwnedTransitivePackages(), codedOut);
       ConfiguredTarget configuredTarget =
           checkNotNull(
               obj.getConfiguredTarget(),
@@ -284,6 +291,7 @@ public sealed class RemoteConfiguredTargetValue
         AsyncDeserializationContext context, CodedInputStream codedIn)
         throws SerializationException, IOException {
       var value = new DeserializationBuilder();
+      context.deserialize(codedIn, value, DeserializationBuilder::setPackages);
       context.deserialize(codedIn, value, DeserializationBuilder::setConfiguredTarget);
       context.deserialize(codedIn, value, DeserializationBuilder::setKeyBeforeTrimming);
       context.deserialize(codedIn, value, DeserializationBuilder::setTargetData);
@@ -292,6 +300,7 @@ public sealed class RemoteConfiguredTargetValue
 
     private static class DeserializationBuilder
         implements DeferredValue<RemoteConfiguredTargetValue> {
+      @Nullable private NestedSet<Package.Metadata> transitivePackages;
       private ConfiguredTarget configuredTarget;
       private TargetData targetData;
       @Nullable private ConfiguredTargetKey keyBeforeTrimming;
@@ -309,6 +318,12 @@ public sealed class RemoteConfiguredTargetValue
        */
       @Override
       public RemoteConfiguredTargetValue call() {
+        var value = createValue();
+        value.transitivePackages = transitivePackages;
+        return value;
+      }
+
+      private RemoteConfiguredTargetValue createValue() {
         checkNotNull(configuredTarget);
         checkNotNull(targetData);
         return create(keyBeforeTrimming, configuredTarget, targetData, null, null);
@@ -316,6 +331,11 @@ public sealed class RemoteConfiguredTargetValue
 
       private static void setConfiguredTarget(DeserializationBuilder builder, Object value) {
         builder.configuredTarget = (ConfiguredTarget) value;
+      }
+
+      @SuppressWarnings("unchecked")
+      private static void setPackages(DeserializationBuilder builder, Object value) {
+        builder.transitivePackages = (NestedSet<Package.Metadata>) value;
       }
 
       private static void setTargetData(DeserializationBuilder builder, Object value) {
