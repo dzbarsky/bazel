@@ -35,6 +35,7 @@
 #include "src/main/cpp/util/logging.h"
 #include "src/main/cpp/util/path_platform.h"
 #include "src/main/cpp/workspace_layout.h"
+#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
@@ -593,7 +594,7 @@ void PrepareDirectories(StartupOptions* startup_options) {
 // Prepares the environment to be suitable to start a JVM.
 // Changes made to the environment in this function *will not* be part
 // of '--client_env'.
-map<string, EnvVarValue> PrepareEnvironmentForJvm() {
+map<string, EnvVarValue> PrepareEnvironmentForJvm(bool batch) {
   map<string, EnvVarValue> result;
 
   // Make sure all existing environment variables appear as part of the
@@ -656,6 +657,12 @@ map<string, EnvVarValue> PrepareEnvironmentForJvm() {
   if (want_locale != nullptr) {
     result["LC_ALL"] = EnvVarValue(EnvVarAction::SET, want_locale);
   }
+
+  // A batch-mode `bazel run` target inherits the JVM environment.
+  if (!batch && !absl::StrContains(absl::StrCat(":", GetEnv("GLIBC_TUNABLES")),
+                                   ":glibc.malloc.arena_max=")) {
+    result.try_emplace("MALLOC_ARENA_MAX", EnvVarAction::SET, "4");
+  }
 #endif
 
   return result;
@@ -712,7 +719,7 @@ void RunServerMode(const string& install_md5,
                 startup_options.io_nice_level);
 
   {
-    WithEnvVars env_obj(PrepareEnvironmentForJvm());
+    WithEnvVars env_obj(PrepareEnvironmentForJvm(startup_options.batch));
 #ifdef __linux__
     bool run_in_user_cgroup = startup_options.run_in_user_cgroup;
 #else

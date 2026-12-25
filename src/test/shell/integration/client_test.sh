@@ -150,6 +150,67 @@ function test_server_restarted_on_explicit_heap_dump_path_change() {
   assert_not_equals "$PID1" "$PID2"
 }
 
+# Start a fresh server to exercise the launcher with the current environment.
+function assert_server_arena_max() {
+  bazel shutdown >& "$TEST_log" || fail "bazel shutdown failed"
+  local server_pid
+  server_pid=$(bazel info server_pid 2>"$TEST_log") || fail "bazel info failed"
+  local actual
+  actual=$(
+    set -o pipefail
+    sed -zn '/^MALLOC_ARENA_MAX=/p' "/proc/${server_pid}/environ" | tr -d '\0'
+  ) || fail "Could not read server environment"
+  assert_equals "${1:+MALLOC_ARENA_MAX=$1}" "$actual"
+}
+
+function test_malloc_arena_max_only_set_for_server() {
+  is_linux || return 0
+  unset MALLOC_ARENA_MAX GLIBC_TUNABLES
+  assert_server_arena_max 4
+
+  mkdir -p pkg
+  cat > pkg/BUILD <<'EOF'
+genrule(
+    name = "env",
+    local = True,
+    outs = ["arena.txt"],
+    cmd = "echo $${MALLOC_ARENA_MAX-unset} > $@",
+)
+EOF
+  bazel build --action_env=MALLOC_ARENA_MAX //pkg:env >& "$TEST_log" || fail "bazel build failed"
+  assert_equals unset "$(cat bazel-bin/pkg/arena.txt)"
+
+  MALLOC_ARENA_MAX=2 assert_server_arena_max 2
+  GLIBC_TUNABLES=glibc.malloc.trim_threshold=65536:glibc.malloc.arena_max=0 \
+    assert_server_arena_max ""
+}
+
+function test_unrelated_tunable_still_sets_arena_max() {
+  is_linux || return 0
+  unset MALLOC_ARENA_MAX
+  GLIBC_TUNABLES=glibc.malloc.arena_maximum=2 assert_server_arena_max 4
+}
+
+function test_batch_run_preserves_arena_environment() {
+  is_linux || return 0
+  unset MALLOC_ARENA_MAX GLIBC_TUNABLES
+  add_rules_shell MODULE.bazel
+  mkdir -p pkg
+  cat > pkg/BUILD <<'EOF'
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+
+sh_binary(name = "env", srcs = ["env.sh"])
+EOF
+  cat > pkg/env.sh <<'EOF'
+#!/bin/sh
+echo "${MALLOC_ARENA_MAX-unset}"
+EOF
+  chmod +x pkg/env.sh
+
+  bazel --batch run //pkg:env > batch.out 2>"$TEST_log" || fail "bazel run failed"
+  assert_equals unset "$(cat batch.out)"
+}
+
 function test_shutdown() {
   local server_pid1=$(bazel info server_pid 2>$TEST_log)
   bazel shutdown >& $TEST_log || fail "Expected success"

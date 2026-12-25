@@ -13,18 +13,48 @@
 // limitations under the License.
 package com.google.devtools.build.lib.server;
 
+import static java.lang.foreign.ValueLayout.JAVA_INT;
+import static java.lang.foreign.ValueLayout.JAVA_LONG;
+
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.concurrent.PooledInterner;
 import com.google.devtools.build.lib.profiler.GoogleAutoProfilerUtils;
+import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.util.StringUtilities;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.invoke.MethodHandle;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryMXBean;
 import java.lang.management.MemoryUsage;
 import java.time.Duration;
+import javax.annotation.Nullable;
 
-/** An {@link IdleTask} to run the garbage collector and shrink interner pools. */
+/**
+ * An {@link IdleTask} to run the garbage collector, shrink interner pools and return free native
+ * memory to the OS.
+ */
 public final class GcAndInternerShrinkingIdleTask implements IdleTask {
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
+
+  // Resolve the symbol when the idle task runs. Batch mode also constructs this task.
+  private static final class Libc {
+    // int malloc_trim(size_t pad)
+    @Nullable private static final MethodHandle MALLOC_TRIM = findMallocTrim();
+
+    @Nullable
+    private static MethodHandle findMallocTrim() {
+      if (OS.getCurrent() != OS.LINUX || !Libc.class.getModule().isNativeAccessEnabled()) {
+        return null;
+      }
+      Linker linker = Linker.nativeLinker();
+      return linker
+          .defaultLookup()
+          .find("malloc_trim")
+          .map(symbol -> linker.downcallHandle(symbol, FunctionDescriptor.of(JAVA_INT, JAVA_LONG)))
+          .orElse(null);
+    }
+  }
 
   private final boolean stateKeptAfterBuild;
 
@@ -44,6 +74,17 @@ public final class GcAndInternerShrinkingIdleTask implements IdleTask {
     return stateKeptAfterBuild ? Duration.ofSeconds(10) : Duration.ZERO;
   }
 
+  private static void trimNativeHeap() {
+    if (Libc.MALLOC_TRIM != null && !Thread.currentThread().isInterrupted()) {
+      // A command arriving during malloc_trim waits for the native call to return.
+      try (var p = GoogleAutoProfilerUtils.logged("Idle native heap trimming")) {
+        int unused = (int) Libc.MALLOC_TRIM.invokeExact(0L);
+      } catch (Throwable t) {
+        throw new AssertionError(t);
+      }
+    }
+  }
+
   @Override
   public void run() {
     MemoryMXBean memBean = ManagementFactory.getMemoryMXBean();
@@ -54,10 +95,13 @@ public final class GcAndInternerShrinkingIdleTask implements IdleTask {
     // Shrinking interner pools can take multiple seconds for large builds, and is maximally
     // effective for builds that don't keep state. Avoid running it if state was kept, or if the
     // cleanup was interrupted in any case.
-    if (!Thread.interrupted() && !stateKeptAfterBuild) {
+    if (!Thread.currentThread().isInterrupted() && !stateKeptAfterBuild) {
       try (var p = GoogleAutoProfilerUtils.logged("Idle interner shrinking")) {
         PooledInterner.shrinkAll();
       }
+    }
+    if (!Thread.currentThread().isInterrupted()) {
+      trimNativeHeap();
     }
     MemoryUsage after = memBean.getHeapMemoryUsage();
 
