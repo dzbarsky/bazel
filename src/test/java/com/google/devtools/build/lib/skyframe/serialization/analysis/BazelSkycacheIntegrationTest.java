@@ -694,7 +694,8 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
             parseCanonicalUnchecked("@@bazel_tools//tools/jdk:toolchain_type"),
             parseCanonicalUnchecked("@@bazel_tools//tools/jdk:dummy_java_toolchain"));
     assertThat(getLabels(filterKeys(serializedKeys, AspectKey.class)))
-        .containsAtLeast(parseCanonicalUnchecked("//bar:one"), parseCanonicalUnchecked("//bar:two"));
+        .containsAtLeast(
+            parseCanonicalUnchecked("//bar:one"), parseCanonicalUnchecked("//bar:two"));
   }
 
   @Test
@@ -776,5 +777,55 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
                 .filter(data -> !data.valueIsShareable())
                 .collect(toImmutableList()))
         .containsExactly(ActionLookupData.create(WorkspaceStatusValue.BUILD_INFO_KEY, 0));
+  }
+
+  @Test
+  public void changingPackagePath_invalidatesDownloadedNodes() throws Exception {
+    checkPackagePathChange(/* resetEvaluator= */ false);
+  }
+
+  @Test
+  public void changingPackagePath_withFreshEvaluator() throws Exception {
+    checkPackagePathChange(/* resetEvaluator= */ true);
+  }
+
+  private void checkPackagePathChange(boolean resetEvaluator) throws Exception {
+    String build =
+        """
+        [genrule(name = t, outs = [t + ".txt"], cmd = "printf %s > $@") for t in ["x", "fresh"]]
+        """;
+    write("p/BUILD", build.formatted("one"));
+    write("shadow/p/BUILD", build.formatted("two"));
+    String target = "//p:x";
+    addOptions("--nobuild", "--experimental_active_directories=");
+    assertUploadSuccess(target);
+    getSkyframeExecutor().resetEvaluator();
+    addOptions("--build");
+    assertDownloadSuccess(target);
+    assertThat(readOutput(target)).isEqualTo("one");
+    if (resetEvaluator) {
+      getSkyframeExecutor().resetEvaluator();
+    }
+    addOptions("--package_path=%workspace%/shadow:%workspace%");
+    buildTarget(target);
+    assertThat(readOutput(target)).isEqualTo("two");
+    assertThat(getSkycacheListener().getCacheHits()).isEmpty();
+
+    // An upload from shadow/p/BUILD must not populate the workspace cache.
+    String fresh = "//p:fresh";
+    addOptions(UPLOAD_MODE_OPTION);
+    buildTarget(fresh);
+    assertThat(readOutput(fresh)).isEqualTo("two");
+    assertThat(getSkycacheListener().getSerializedKeys()).isEmpty();
+    getSkyframeExecutor().resetEvaluator();
+    addOptions("--package_path=%workspace%");
+    assertDownloadSuccess(target);
+    assertThat(readOutput(target)).isEqualTo("one");
+    buildTarget(fresh);
+    assertThat(readOutput(fresh)).isEqualTo("one");
+  }
+
+  private String readOutput(String target) throws Exception {
+    return readContentAsByteArray(getArtifacts(target).iterator().next()).toStringUtf8();
   }
 }
