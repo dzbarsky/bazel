@@ -28,6 +28,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.ActionLookupKey;
+import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
 import com.google.devtools.build.lib.actions.FileStateValue;
 import com.google.devtools.build.lib.analysis.AnalysisProtosV2.ActionGraphContainer;
@@ -677,6 +678,48 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     // Fallback has cold prerequisites and restarts; the rejected payload must not be retried.
     assertThat(getSkycacheListener().getSerializationExceptionCounts()).isEqualTo(1);
     assertThat(getSkycacheListener().getCacheHits()).isEmpty();
+  }
+
+  private void writeExternalAssets() throws Exception {
+    write(
+        "MODULE.bazel",
+        "bazel_dep(name = 'assets')",
+        "local_path_override(module_name = 'assets', path = 'assets')");
+    write("assets/MODULE.bazel", "module(name = 'assets')");
+    write("assets/BUILD", "filegroup(name = 'files', srcs = ['data'])");
+    write("assets/data", "contents");
+    write("pkg/BUILD", "filegroup(name = 'unrelated')");
+  }
+
+  @Test
+  public void cachedExternalArtifact_pointsIntoReaderOutputBase() throws Exception {
+    writeExternalAssets();
+    addOptions("--nobuild", "--experimental_active_directories=");
+    assertUploadSuccess("@assets//:files");
+    Artifact source = getArtifacts("@assets//:files").getFirst();
+    var writer = getLastSkycacheReaderDeps();
+    var encoded =
+        writer
+            .getObjectCodecs()
+            .serializeMemoizedAndBlocking(writer.getFingerprintValueService(), source);
+    if (encoded.getFutureToBlockWritesOn() != null) {
+      encoded.getFutureToBlockWritesOn().get();
+    }
+
+    outputBaseName = "readerOutputBase";
+    reinitializeAndPreserveOptions();
+    writeExternalAssets();
+    // Initialize the reader's codecs without interning a local copy of the artifact.
+    assertUploadSuccess("//pkg:unrelated");
+    var reader = getLastSkycacheReaderDeps();
+    var artifact =
+        (Artifact)
+            reader
+                .getObjectCodecs()
+                .deserializeMemoizedAndBlocking(
+                    reader.getFingerprintValueService(), encoded.getObject());
+
+    assertThat(artifact.getPath()).isEqualTo(outputBase.getRelative("external/assets+/data"));
   }
 
   @Test
