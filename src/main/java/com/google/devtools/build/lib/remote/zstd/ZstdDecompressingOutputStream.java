@@ -23,20 +23,28 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Semaphore;
 import javax.annotation.Nullable;
 
 /** An {@link OutputStream} that decompresses zstd data as it is written. */
 public final class ZstdDecompressingOutputStream extends OutputStream {
   private static final int SRC_BUFFER_SIZE = (int) ZstdInputStreamNoFinalizer.recommendedDInSize();
-  private static final int DST_BUFFER_SIZE = (int) ZstdInputStreamNoFinalizer.recommendedDOutSize();
+  private static final int DST_BUFFER_SIZE = 16 * 1024;
 
-  private static final int IDLE_LIMIT = Math.min(32, Runtime.getRuntime().availableProcessors());
-  private static final int MAX_POOLED_FRAME_BYTES = 1 << 20;
+  private static final int IDLE_BUFFER_LIMIT = 32;
+  private static final int MAX_WINDOW_LOG = 21;
+  // RFC 8878 §3.1.1.1.2. Higher descriptors always encode larger windows.
+  private static final int MAX_WINDOW_DESCRIPTOR = (MAX_WINDOW_LOG - 10) << 3;
+  private static final int CHECKSUM_FLAG = 1 << 2;
   private static final int FRAME_MAGIC = Zstd.magicNumber();
+  private static final int CONTEXT_LIMIT = 16;
+  // A stalled download can keep the history buffer from a previous frame alive.
+  // Count a pooled context until we close it, including while it is busy.
+  private static final Semaphore contextSlots = new Semaphore(CONTEXT_LIMIT);
   private static final ArrayBlockingQueue<ZstdDecompressCtx> idleContexts =
-      new ArrayBlockingQueue<>(IDLE_LIMIT);
+      new ArrayBlockingQueue<>(CONTEXT_LIMIT);
   private static final ArrayBlockingQueue<Buffers> idleBuffers =
-      new ArrayBlockingQueue<>(IDLE_LIMIT);
+      new ArrayBlockingQueue<>(IDLE_BUFFER_LIMIT);
 
   private static final class Buffers {
     final ByteBuffer src = ByteBuffer.allocateDirect(SRC_BUFFER_SIZE);
@@ -47,18 +55,19 @@ public final class ZstdDecompressingOutputStream extends OutputStream {
   /** Releases currently idle contexts. Active downloads keep their unfinished frames. */
   public static void clearIdle() {
     idleBuffers.clear();
-    for (int i = 0; i < IDLE_LIMIT; i++) {
+    for (int i = 0; i < CONTEXT_LIMIT; i++) {
       var idle = idleContexts.poll();
       if (idle == null) {
         break;
       }
       idle.close();
+      contextSlots.release();
     }
   }
 
   private final OutputStream out;
   @Nullable private ZstdDecompressCtx ctx;
-  private boolean reusable;
+  private boolean pooled;
   private boolean writing;
   private boolean closed;
 
@@ -117,19 +126,30 @@ public final class ZstdDecompressingOutputStream extends OutputStream {
     }
   }
 
-  // For modern frames, zstd caps the output history buffer at the declared content size.
-  // Without this bound, even a tiny download could leave a large native window in the pool.
-  private static boolean hasBoundedFrameSize(ByteBuffer src) {
-    if (src.remaining() < Integer.BYTES) {
+  // Bound the native history buffer that a completed frame leaves in the pool.
+  static boolean canPoolAfterFrame(ByteBuffer src) {
+    // Magic, frame header descriptor, and at least one byte of window or content size.
+    if (src.remaining() < 6) {
       return false;
     }
-    int magic = src.getInt(src.position());
+    int pos = src.position();
+    int magic = src.getInt(pos);
     if ((src.order() == ByteOrder.LITTLE_ENDIAN ? magic : Integer.reverseBytes(magic))
         != FRAME_MAGIC) {
       return false;
     }
+    // Bazel's streaming compressor writes six-byte headers with no content size or dictionary.
+    int descriptor = Byte.toUnsignedInt(src.get(pos + 4));
+    if ((descriptor & ~CHECKSUM_FLAG) == 0) {
+      return Byte.toUnsignedInt(src.get(pos + 5)) <= MAX_WINDOW_DESCRIPTOR;
+    }
+    // zstd-jni stores the size in a size_t, which can truncate it on 32-bit JVMs.
+    if ((descriptor >>> 6) == 3) {
+      return false;
+    }
+    // zstd caps the output history buffer at the declared content size.
     long size = Zstd.getFrameContentSize(src);
-    return size >= 0 && size <= MAX_POOLED_FRAME_BYTES;
+    return size >= 0 && size <= (1 << MAX_WINDOW_LOG);
   }
 
   private void decompress(ByteBuffer src, Buffers b) throws IOException {
@@ -140,19 +160,20 @@ public final class ZstdDecompressingOutputStream extends OutputStream {
         throw new IOException("Stream closed");
       }
       if (ctx == null) {
-        reusable = hasBoundedFrameSize(src);
-        ctx = idleContexts.poll();
+        pooled = canPoolAfterFrame(src);
+        ctx = pooled ? idleContexts.poll() : null;
         if (ctx == null) {
           ctx = new ZstdDecompressCtx();
+          pooled = pooled && contextSlots.tryAcquire();
         }
       }
       b.dst.clear();
       try {
         if (ctx.decompressDirectByteBufferStream(b.dst, src)) {
-          if (reusable) {
-            ctx.reset();
-          }
-          if (!reusable || !idleContexts.offer(ctx)) {
+          // At end of frame zstd is ready to decode the next frame.
+          if (pooled) {
+            idleContexts.add(ctx);
+          } else {
             ctx.close();
           }
           ctx = null;
@@ -181,6 +202,9 @@ public final class ZstdDecompressingOutputStream extends OutputStream {
     if (ctx != null) {
       ctx.close();
       ctx = null;
+      if (pooled) {
+        contextSlots.release();
+      }
     }
   }
 }

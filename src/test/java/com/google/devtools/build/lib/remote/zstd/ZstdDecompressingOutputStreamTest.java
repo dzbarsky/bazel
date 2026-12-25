@@ -333,4 +333,39 @@ public class ZstdDecompressingOutputStreamTest {
       decoder.write(Zstd.compress(new byte[] {1}), 0, 5);
     }
   }
+
+  @Test
+  public void poolUnknownSizeFrameOnlyWithBoundedWindow() throws IOException {
+    for (String descriptor : new String[] {"58", "59", "80"}) {
+      // No content size. Last block is three uncompressed bytes, "abc".
+      byte[] frame = HexFormat.of().parseHex("28b52ffd00" + descriptor + "190000616263");
+      var input =
+          ByteBuffer.allocateDirect(1 + frame.length).put((byte) 0).put(frame).flip().position(1);
+      for (int n = 0; n < 6; n++) {
+        assertThat(ZstdDecompressingOutputStream.canPoolAfterFrame(input.limit(1 + n))).isFalse();
+      }
+      input.limit(input.capacity());
+      assertThat(ZstdDecompressingOutputStream.canPoolAfterFrame(input))
+          .isEqualTo(descriptor.equals("58"));
+      var output = new ByteArrayOutputStream();
+      try (var decoder = new ZstdDecompressingOutputStream(output)) {
+        decoder.write(input);
+      }
+      assertThat(output.toString(UTF_8)).isEqualTo("abc");
+    }
+  }
+
+  @Test
+  public void poolRequiresCompleteModernHeader() {
+    assertThat(canPool("28b52ffd0458")).isTrue(); // Complete header with checksum flag.
+    assertThat(canPool("28b52ffd0158")).isFalse(); // Dictionary ID has not arrived yet.
+    assertThat(canPool("28b52ffde00100000000000000")).isFalse(); // Eight-byte size.
+    assertThat(canPool("27b52ffd0070")).isFalse(); // Legacy format.
+  }
+
+  private static boolean canPool(String header) {
+    var bytes = HexFormat.of().parseHex(header);
+    return ZstdDecompressingOutputStream.canPoolAfterFrame(
+        ByteBuffer.allocateDirect(bytes.length).put(bytes).flip());
+  }
 }
