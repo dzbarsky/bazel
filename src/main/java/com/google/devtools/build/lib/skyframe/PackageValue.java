@@ -21,6 +21,7 @@ import com.google.devtools.build.lib.packages.Package;
 import com.google.devtools.build.lib.packages.Packageoid;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
 import com.google.devtools.build.skyframe.SkyFunction.LookupEnvironment;
+import java.lang.ref.WeakReference;
 import javax.annotation.Nullable;
 
 /**
@@ -35,8 +36,8 @@ import javax.annotation.Nullable;
 public class PackageValue implements PackageoidValue {
   private final Package pkg;
 
-  // Set only when PackageFunction records a Skyframe dependency on StarlarkBuiltinsValue.
-  @Nullable private final transient StarlarkBuiltinsValue builtins;
+  // Inlined loads, packages assembled from pieces and deserialized packages omit this field.
+  @Nullable private final transient WeakReference<StarlarkBuiltinsValue> builtins;
 
   @AutoCodec.Instantiator
   public PackageValue(Package pkg) {
@@ -45,7 +46,7 @@ public class PackageValue implements PackageoidValue {
 
   PackageValue(Package pkg, @Nullable StarlarkBuiltinsValue builtins) {
     this.pkg = Preconditions.checkNotNull(pkg);
-    this.builtins = builtins;
+    this.builtins = builtins == null ? null : builtins.referenceForPackages;
   }
 
   /**
@@ -62,10 +63,10 @@ public class PackageValue implements PackageoidValue {
     if (value == null) {
       return null;
     }
-    if (value.builtins != null) {
-      return value.builtins;
+    var builtins = value.builtins == null ? null : value.builtins.get();
+    if (builtins != null) {
+      return builtins;
     }
-    // Inlined loads, packages assembled from pieces and deserialized packages omit this field.
     return (StarlarkBuiltinsValue) env.getValue(StarlarkBuiltinsValue.key());
   }
 
