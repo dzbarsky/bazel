@@ -55,13 +55,17 @@ final class AspectScope {
     var children = new HashMap<SkyKey, List<SkyKey>>();
     children.put(aspect, new ArrayList<>());
 
-    // Walk back to known requesters in batches. Save only the edges we examined so a
-    // positive answer doesn't require enumerating the rest of a large rule's direct deps.
+    // Walk back to known requesters, batching lookups when there are several keys at the
+    // same depth. Save only the edges we examined so a positive answer doesn't require
+    // enumerating the rest of a large rule's direct deps.
     while (!pending.isEmpty()) {
       var next = new ArrayList<SkyKey>();
-      for (var entry : graph.getReverseDeps(pending).entrySet()) {
-        var child = entry.getKey();
-        var parents = entry.getValue();
+      var batch = pending.size() == 1 ? null : graph.getReverseDeps(pending);
+      for (var child : pending) {
+        var parents =
+            batch == null
+                ? graph.getReverseDepsOrEmpty(child)
+                : batch.getOrDefault(child, ImmutableList.of());
         if (hasKnownRequester(parents, child)) {
           reachable.add(child);
           continue;

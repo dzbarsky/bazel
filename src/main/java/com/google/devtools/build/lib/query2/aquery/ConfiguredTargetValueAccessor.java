@@ -13,7 +13,6 @@
 // limitations under the License.
 package com.google.devtools.build.lib.query2.aquery;
 
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.devtools.build.lib.actions.ActionLookupKey;
 import com.google.devtools.build.lib.analysis.AspectValue;
@@ -38,6 +37,7 @@ import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 /**
  * A {@link TargetAccessor} for {@link ConfiguredTargetValue} objects.
@@ -161,34 +161,52 @@ public class ConfiguredTargetValueAccessor implements TargetAccessor<ConfiguredT
   public Set<AspectValue> getAspectValues(ConfiguredTargetValue configuredTargetValue)
       throws InterruptedException {
     var base = keyOf(configuredTargetValue);
-    var result = new HashSet<AspectValue>();
-    var visited = new HashSet<ConfiguredTargetKey>();
-    var pending = new ArrayDeque<ConfiguredTargetKey>(1);
-    pending.add(base);
-    while (!pending.isEmpty()) {
-      var incoming = pending.removeLast();
-      var parents =
-          graph
-              .getReverseDeps(ImmutableList.of(incoming))
-              .getOrDefault(incoming, ImmutableList.of());
-      for (var parent : parents) {
+    Set<AspectValue> result = null;
+    // Most targets have no delegates, so examine the base key without a worklist.
+    DelegateTraversal delegates = null;
+    var incoming = base;
+    do {
+      for (var parent : graph.getReverseDepsOrEmpty(incoming)) {
         if (parent instanceof AspectKey aspect
             && aspect.getBaseConfiguredTargetKey().equals(incoming)) {
           var value = (AspectValue) graph.getValue(aspect);
           if (value != null && !value.getActions().isEmpty() && scope.get().contains(aspect)) {
+            if (result == null) {
+              result = new HashSet<>();
+            }
             result.add(value);
           }
         } else if (parent instanceof ConfiguredTargetKey key
             && key.getLabel().equals(base.getLabel())) {
           // The aspect's base key may delegate to the key that owns this target.
           var value = (ConfiguredTargetValue) graph.getValue(key);
-          if (value != null && base.equals(keyOf(value)) && visited.add(key)) {
-            pending.add(key);
+          if (value != null && base.equals(keyOf(value))) {
+            if (delegates == null) {
+              delegates = new DelegateTraversal();
+            }
+            delegates.add(key);
           }
         }
       }
+      incoming = delegates == null ? null : delegates.next();
+    } while (incoming != null);
+    return result == null ? ImmutableSet.of() : result;
+  }
+
+  private static final class DelegateTraversal {
+    private final Set<ConfiguredTargetKey> visited = new HashSet<>();
+    private final ArrayDeque<ConfiguredTargetKey> pending = new ArrayDeque<>(1);
+
+    private void add(ConfiguredTargetKey key) {
+      if (visited.add(key)) {
+        pending.add(key);
+      }
     }
-    return result;
+
+    @Nullable
+    private ConfiguredTargetKey next() {
+      return pending.pollLast();
+    }
   }
 
   static ConfiguredTargetKey keyOf(ConfiguredTargetValue targetValue) {

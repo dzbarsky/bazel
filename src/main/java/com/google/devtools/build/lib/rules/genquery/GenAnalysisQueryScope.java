@@ -186,7 +186,9 @@ final class GenAnalysisQueryScope implements WalkableGraph {
   public Map<SkyKey, Iterable<SkyKey>> getReverseDeps(Iterable<? extends SkyKey> keys) {
     ImmutableMap.Builder<SkyKey, Iterable<SkyKey>> result = ImmutableMap.builder();
     for (SkyKey key : keys) {
-      result.put(key, reverseDeps().getOrDefault(key, ImmutableList.of()));
+      if (values.containsKey(key)) {
+        result.put(key, reverseDeps().getOrDefault(key, ImmutableList.of()));
+      }
     }
     return result.buildKeepingLast();
   }
