@@ -41,6 +41,7 @@ import com.google.devtools.build.lib.buildeventstream.BuildEventStreamProtos.Bui
 import com.google.devtools.build.lib.buildtool.BuildRequestOptions;
 import com.google.devtools.build.lib.clock.Clock;
 import com.google.devtools.build.lib.cmdline.Label;
+import com.google.devtools.build.lib.cmdline.RepositoryMapping;
 import com.google.devtools.build.lib.concurrent.QuiescingExecutors;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.EventBusEventHandler;
@@ -78,6 +79,7 @@ import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.build.lib.vfs.XattrProvider;
 import com.google.devtools.common.options.OptionAndRawValue;
+import com.google.devtools.common.options.OptionsParsingException;
 import com.google.devtools.common.options.OptionsParsingResult;
 import com.google.devtools.common.options.OptionsProvider;
 import com.google.protobuf.Any;
@@ -133,6 +135,7 @@ public class CommandEnvironment {
   private final Command command;
   private final OptionsParsingResult options;
   private final InvocationPolicy invocationPolicy;
+  @Nullable private QueryRcDigestResolver queryRcDigestResolver;
   @Nullable private byte[] queryRcOptionsDigest;
   private PathPackageLocator packageLocator;
   private final Path workingDirectory;
@@ -547,11 +550,28 @@ public class CommandEnvironment {
     return options;
   }
 
-  void setQueryRcOptionsDigest(@Nullable byte[] digest) {
-    queryRcOptionsDigest = digest;
+  @FunctionalInterface
+  interface QueryRcDigestResolver {
+    byte[] resolve(RepositoryMapping repoMapping)
+        throws OptionsParsingException, InterruptedException;
   }
 
-  /** Returns the rc digest collected by BlazeOptionHandler for the query command. */
+  void setQueryRcDigestResolver(QueryRcDigestResolver resolver) {
+    queryRcDigestResolver = resolver;
+  }
+
+  /**
+   * Resolves the active query, build and test rc options once query has loaded its repo mapping.
+   */
+  public void resolveQueryRcDigest(RepositoryMapping repoMapping)
+      throws OptionsParsingException, InterruptedException {
+    if (queryRcDigestResolver != null) {
+      queryRcOptionsDigest = queryRcDigestResolver.resolve(repoMapping);
+      queryRcDigestResolver = null;
+    }
+  }
+
+  /** Returns the digest computed by {@link #resolveQueryRcDigest}. */
   public byte[] getQueryRcOptionsDigest() {
     return checkNotNull(queryRcOptionsDigest);
   }
